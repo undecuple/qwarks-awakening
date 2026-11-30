@@ -145,7 +145,10 @@ struct LinuxInfo {
 struct App {
     SDL_Window* win = nullptr; SDL_Renderer* ren = nullptr;
     Library lib; std::string libPath, fontDir;
-    float scale = 1.f;
+    // UI scale = the desktop's display scale for this window, in window coordinates, times the Interface size choice
+    // (Settings > Appearance). Never from the window's size: a larger window shows more, not bigger glyphs.
+    float scale = 1.f, displayScale = 1.f;
+    std::string sizePref = "normal";        // "small", "normal", "large": library.json prefs.interface_size (engine set-pref)
     // fonts: Adwaita Sans Regular / SemiBold / Bold, Adwaita Mono for paths and versions, Russo One for the About wordmark
     ImFont *fBody = nullptr, *fBodySemi = nullptr, *fHead = nullptr, *fHeadBold = nullptr, *fMono = nullptr, *fMark = nullptr;
     std::string themePref = "system";       // "system", "light", "dark": library.json prefs.theme (engine set-pref), or --theme
@@ -1435,7 +1438,8 @@ static void AddDrawer(float W, float H) {
         ImGui::Indent(A.S(36.f));
         Wrapped(("The game's disc (a folder or an ISO)" + std::string(g.titleId.empty() ? "" : " (title ID " + g.titleId + ")") + ". For a digital copy, install it in RPCS3 first; the launcher finds games RPCS3 installed."  ).c_str(), T->windowFg, 16.f);
         if (needUpd) Wrapped(("The update " + g.needsUpdate + " (the installed update folder, game/<title ID>).").c_str(), T->windowFg, 16.f);
-        Wrapped("The decrypted EBOOT.elf, made from your own copy of the game. The launcher looks for it itself; the Files page lets you choose it.", T->dimFg, 15.f);
+        if (g.children.empty()) Wrapped("The decrypted EBOOT.elf, made from your own copy of the game. The launcher looks for it itself; the Files page lets you choose it.", T->dimFg, 15.f);
+        else Wrapped("One decrypted program per game inside, made from your own copy; the disc's own EBOOT is only the Collection's menu. The launcher matches each program to its game; the Files page lets you choose them.", T->dimFg, 15.f);
         ImGui::Unindent(A.S(36.f));
     }
     ImGui::Dummy(ImVec2(0, A.S(6.f)));
@@ -1474,7 +1478,10 @@ static void AddDrawer(float W, float H) {
     bool draft = (*A.discBuf && A.addDisc0 != A.discBuf) || (needUpd && *A.updBuf && A.addUpd0 != A.updBuf);
     bool handing = !A.addQueue.empty() || (EngineBusy() && A.busyKey.compare(0, 2, "g|") == 0);
     bool attention = g.state == State::NeedsAttention && !draft;
-    bool canBuild = c1.ok && c2.ok && !building && !TaskRunning() && !draft && !handing && !attention;
+    // Build follows the engine's state (catalog.py scan / build_targets), not only the path check: a Collection whose
+    // games cannot be built is never offered a build the engine would refuse.
+    bool engineOk = g.state == State::ReadyToBuild || g.state == State::Built || g.state == State::PortUpdated;
+    bool canBuild = c1.ok && c2.ok && engineOk && !building && !TaskRunning() && !draft && !handing && !attention;
     if (!building && !justDone) {
         if (draft || handing) {   // the engine does not know these paths yet: hand them over first
             ImGui::BeginDisabled(!c1.ok || !c2.ok || handing || EngineBusy());
@@ -1494,8 +1501,9 @@ static void AddDrawer(float W, float H) {
         if (Btn(g.state == State::Built || g.state == State::PortUpdated ? "Rebuild##go" : "Build##go", ImVec2(A.S(180.f), A.S(48.f)), true)) StartBuild(g);
         ImGui::EndDisabled();
         if (!canBuild && TaskRunning()) Dim(A.task.kind == "build" ? "Another build is running; start this one when it is done." : "A game is running.");
-        else if (attention) Dim(g.reason.empty() ? "The game files need attention: choose them on the Files page." : g.reason.c_str());
+        else if (attention) Wrapped(g.reason.empty() ? "The game files need attention: choose them on the Files page." : g.reason.c_str(), T->dimFg, 15.f);   // a Collection names each game: wrap
         else if (draft || handing) Dim("Use these files first; Build then starts from them.");
+        else if (!canBuild && !engineOk && !g.reason.empty()) Wrapped(g.reason.c_str(), T->dimFg, 15.f);   // the engine's own reason
         else if (!canBuild) Dim("Fix the files above to enable Build.");
         else Dim("Builds on this PC from your files; the Details page shows its log.");
     } else {
@@ -1760,6 +1768,12 @@ static void DrawUnofficialCard(const Unofficial& u, ImVec2 size) {
     ImGui::SetCursorScreenPos(p);
     ImGui::Dummy(size);
 }
+// Card grid columns: as many as keep each card near 300 (scaled) wide and never under `minW`, so a larger window shows
+// more cards per row rather than wider ones (no fixed column cap).
+static int GridCols(float availW, float gap, float minW) {
+    int most = std::max(1, (int)((availW + gap) / (minW + gap)));
+    return std::clamp((int)std::lround((availW + gap) / (A.S(300.f) + gap)), 1, most);
+}
 static void UnofficialGroup(float availW, float pad) {
     ImGui::Dummy(ImVec2(0, A.S(24.f))); ImGui::SetCursorPosX(pad);
     Heading("Unofficial (other projects)", 22.f);
@@ -1767,7 +1781,7 @@ static void UnofficialGroup(float availW, float pad) {
             "from its own folder. Nothing is downloaded, built or changed.", T->dimFg, 15.f);
     ImGui::Dummy(ImVec2(0, A.S(8.f)));
     float gap = A.S(16.f), minW = A.S(260.f);
-    int cols = std::max(1, std::min(4, (int)((availW + gap) / (minW + gap))));
+    int cols = GridCols(availW, gap, minW);
     float cw = (availW - gap * (cols - 1)) / cols, ch = 0;
     for (auto& u : A.lib.unofficial) ch = std::max(ch, UnofficialCardH(u, cw));
     int n = 0;
@@ -1815,7 +1829,7 @@ static void LibraryScreen(float W) {
     A.inBody = true;
     ImGui::Dummy(ImVec2(0, A.S(16.f)));
     float gap = A.S(16.f), minW = A.S(260.f);
-    int cols = std::max(1, std::min(4, (int)((availW + gap) / (minW + gap))));
+    int cols = GridCols(availW, gap, minW);
     float cw = (availW - gap * (cols - 1)) / cols, maxTitle = A.S(42.f);
     for (auto& g : A.lib.games) maxTitle = std::max(maxTitle, A.fHeadBold->CalcTextSizeA(A.S(18.f), FLT_MAX, cw - A.S(36.f), g.title.c_str()).y);
     float ch = A.S(72.f + 8.f + 24.f + 56.f) + maxTitle;
@@ -2605,6 +2619,22 @@ static void SetThemePref(const std::string& v) {
     A.themePref = v; ApplyTheme();
     RunEngine("l|theme", {"set-pref", "--library", A.libPath, "theme", v});
 }
+// Interface size: the desktop's own scale for this window (SDL_GetWindowDisplayScale, which counts device pixels) over
+// the window's pixel density (device pixels per window coordinate, the unit ImGui lays out in). Wayland and macOS with
+// SDL_WINDOW_HIGH_PIXEL_DENSITY: both carry the scale, so 1 here and the renderer draws at the full density (ImGui
+// bakes the glyphs at the framebuffer scale, so text stays sharp). X11 and Windows (SDL3 is per-monitor DPI aware
+// there): window coordinates are pixels, density 1, so the scale is the desktop's (Xft.dpi / the monitor's DPI).
+// Re-read on SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, _DISPLAY_CHANGED and _PIXEL_SIZE_CHANGED.
+static void ReadDisplayScale() {
+    float ds = SDL_GetWindowDisplayScale(A.win), pd = SDL_GetWindowPixelDensity(A.win);
+    A.displayScale = ds > 0 && pd > 0 ? std::clamp(ds / pd, 0.5f, 4.f) : 1.f;
+}
+static float SizeFactor(const std::string& v) { return v == "small" ? 0.85f : v == "large" ? 1.25f : 1.f; }
+static void SetSizePref(const std::string& v) {
+    if (v == A.sizePref) return;
+    A.sizePref = v;   // Frame applies it (ApplyStyle at the new scale) on the next frame
+    RunEngine("l|interface_size", {"set-pref", "--library", A.libPath, "interface_size", v});
+}
 
 static std::string LauncherExe() {   // the running launcher: the release zip's name, else the build's own
     SDL_PathInfo pi; std::string b = BaseDir();
@@ -2967,6 +2997,18 @@ static void SettingsScreen() {
             if (ToggleGroup("style", kLabels, &cur, std::max(A.S(40.f), gList.w - A.S(28.f)))) SetThemePref(kModes[cur]);
         }, col);
     }
+    {
+        static const char* kSizes[3] = {"small", "normal", "large"};
+        static const std::vector<std::string> kLabels = {"Small", "Normal", "Large"};
+        int cur = A.sizePref == "small" ? 0 : A.sizePref == "large" ? 2 : 1;
+        std::string msg; unsigned col = 0;
+        bool has = RowMsg("l|interface_size", msg, col);
+        Row("Interface size", has ? msg : std::string("Follows your desktop's display scale; this makes text and controls smaller or larger."),
+            ToggleGroupW(kLabels), [&] {
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - A.S(1.f));
+            if (ToggleGroup("uisize", kLabels, &cur, std::max(A.S(40.f), gList.w - A.S(28.f)))) SetSizePref(kSizes[cur]);
+        }, col);
+    }
     EndBoxedList();
 
     SettingGroups("shared", w);   // All games: display and controls
@@ -3251,7 +3293,7 @@ static void Frame(float dt) {
     ImGuiIO& io = ImGui::GetIO();
     static bool popupWasOpen = false;
     float W = io.DisplaySize.x, H = io.DisplaySize.y;
-    float ns = std::clamp(H / 720.f, 0.75f, 3.f);
+    float ns = A.displayScale * SizeFactor(A.sizePref);   // never from the window's size (ReadDisplayScale)
     if (std::fabs(ns - A.scale) > 0.01f) { A.scale = ns; ApplyStyle(); }
     PumpDialog();
     PumpEngine();
@@ -3360,7 +3402,7 @@ int main(int argc, char** argv) {
         else if (a == "--replay") replay = next();   // screenshots: feed a recorded engine output (build or play) into the selected game's task
         else if (a == "--fonts") A.fontDir = next();
         else if (a == "--engine") engine = next();
-        else if (a == "--scroll") A.shotScroll = (float)atof(next().c_str());   // screenshots: scroll the screen down by this many px (at 720 high)
+        else if (a == "--scroll") A.shotScroll = (float)atof(next().c_str());   // screenshots: scroll the screen down by this many px (at interface scale 1)
         else if (a == "--keys") keyList = next();
         else if (a == "--shared-dir") A.sharedDir = next();   // the shared online folder for the engine (tests, screenshots)
         else if (a == "--kit-root") A.kit.root = next();      // where the build kit goes (default: the exe's folder)
@@ -3388,6 +3430,11 @@ int main(int argc, char** argv) {
 #endif
         A.fontDir = SDL_GetPathInfo((d + "/AdwaitaSans-Regular.ttf").c_str(), &pi) ? d : LAUNCHER_FONT_DIR;
     }
+#ifdef _WIN32
+    // Per-monitor DPI aware (v2), so windows stay sharp and SDL_GetWindowDisplayScale follows the monitor the window is
+    // on (ReadDisplayScale). SDL3's own default; the hint (read by SDL's Windows video init) states it explicitly.
+    SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::string why = std::string("SDL could not start (") + SDL_GetError() + ").";
 #ifdef __linux__
@@ -3403,6 +3450,15 @@ int main(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     A.win = SDL_CreateWindow("Qwark's Awakening", W, H, SDL_WINDOW_RESIZABLE | (A.shotMode ? 0 : SDL_WINDOW_HIGH_PIXEL_DENSITY));
     if (!A.win) return StartupFail(std::string("The window could not be created (") + SDL_GetError() + ").");
+    if (!A.shotMode) {   // the start size is at scale 1: where window coordinates are pixels (X11, Windows), grow it by the
+        ReadDisplayScale();   // desktop's scale so the first window shows as much as at 100 %, within the usable screen
+        if (A.displayScale > 1.01f) {
+            int w = (int)std::lround(W * A.displayScale), h = (int)std::lround(H * A.displayScale);
+            SDL_Rect r; SDL_DisplayID d = SDL_GetDisplayForWindow(A.win);
+            if (d && SDL_GetDisplayUsableBounds(d, &r)) { w = std::min(w, r.w); h = std::min(h, r.h); }
+            SDL_SetWindowSize(A.win, w, h); SDL_SetWindowPosition(A.win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
+    }
     A.ren = SDL_CreateRenderer(A.win, nullptr);
     if (!A.ren) return StartupFail(std::string("The graphics could not be started (") + SDL_GetError() + ").");
     SDL_SetRenderVSync(A.ren, A.shotMode ? 0 : 1);
@@ -3424,6 +3480,9 @@ int main(int argc, char** argv) {
     // light / dark: --theme (not stored) > library.json prefs.theme > system
     A.themePref = !themeArg.empty() ? themeArg : (A.lib.theme == "light" || A.lib.theme == "dark") ? A.lib.theme : "system";
     ApplyTheme();
+    // interface size: library.json prefs.interface_size (the shot of a fixture library shows it too), times the display's
+    A.sizePref = (A.lib.interfaceSize == "small" || A.lib.interfaceSize == "large") ? A.lib.interfaceSize : "normal";
+    ReadDisplayScale();
     {   // first start: no library.json at all (an unreadable or broken one is shown as it is, never overwritten)
         SDL_PathInfo lpi;
         if (!A.shotMode && !SDL_GetPathInfo(A.libPath.c_str(), &lpi)) EngineFirstScan();
@@ -3510,6 +3569,8 @@ int main(int argc, char** argv) {
             ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) run = false;
             else if (e.type == SDL_EVENT_SYSTEM_THEME_CHANGED && A.themePref == "system") ApplyTheme();
+            else if (e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED
+                     || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) ReadDisplayScale();   // Frame restyles on a change
         }
         PadTestFrame();
         ImGui_ImplSDLRenderer3_NewFrame(); ImGui_ImplSDL3_NewFrame();

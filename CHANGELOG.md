@@ -12,6 +12,20 @@ project is a pre-release (early work, not playable yet): see [RELEASE-CRITERIA.m
   overflow in *Tools of Destruction*'s Metropolis physics jobs on native Windows. Checked here with a host test only;
   not yet confirmed in a game run.
 
+### [Launcher]
+- *Ratchet & Clank Collection*: a disc folder or ISO chosen on the Collection's card (Add game or the Files page) is
+  now used by each of its three games; before, the games ignored it and Build stopped with "No game inside this entry
+  can be built yet" ([#52](https://github.com/undecuple/qwarks-awakening/issues/52)). A game's decrypted program chosen
+  there goes to the game it belongs to (matched by its hash), so the three programs can be chosen one after another;
+  the Collection's menu program, or a file that is none of its games, is named as such.
+- Build in the Add game panel follows the launcher's check of the game files, so it is never offered when the build
+  would be refused; the Collection says what each game is still missing (for example "Ratchet & Clank 2: decrypted
+  program not found").
+- The launcher's text and controls follow your desktop's display scale instead of the window's height, so a maximised
+  window on a large screen no longer draws everything oversized: it shows more game cards per row instead. Settings >
+  Appearance > Interface size (Small, Normal, Large) makes them smaller or larger; on Windows the launcher is
+  per-monitor DPI aware and follows the scale of the monitor it is on.
+
 ## [0.4.1] - 2026-11-23 (pre-release)
 
 Summary: The builds that stopped with a missing file in 0.4.0 have their files again, and the games' code moves on: *All 4 One* runs on in its first level past the point where it froze and draws its busiest scenes faster, *Into the Nexus* reaches its first level and Ratchet stands in it, *Full Frontal Assault* reaches its first level and keeps drawing there, and two levels of *Tools of Destruction* that stopped drawing now run on.

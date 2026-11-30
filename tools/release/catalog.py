@@ -27,7 +27,9 @@ warning: the whole-file hash can depend on the program that made the file). Libr
 Launcher preferences live in library.json's top-level `prefs` block, kept across rescans like `locations`;
 `set-pref` changes one and rewrites the file without a rescan. Keys and values: PREFS below (theme: system, light or
 dark; absent = system; debug_info off|on: `build` writes split debug information next to the exe; update_check
-off|on: the launcher's opt-in check for new releases, which kit.py makes; this file never connects anywhere).
+off|on: the launcher's opt-in check for new releases, which kit.py makes; this file never connects anywhere;
+interface_size normal|small|large: the launcher's interface size, 1.0 / 0.85 / 1.25 times the desktop's own display
+scale; absent = normal).
 
 Launcher phase 4 (D30-): every entry carries its catalogue playability (`playability`, `playability_note`,
 `playability_checked`, `badge_name`: the disclaimer shown beside Build, the same source as badges.py). A build record
@@ -56,7 +58,11 @@ Locations (launcher-plan.md "Locations"): detection is the default, every locati
 keeps per game `overrides` {disc, update, eboot, saves} and a top-level `locations` {library_folders, excluded,
 rpcs3_folders, rpcs3_auto, build, saves, logs, art_cache}; absent key = detection / default. An override wins over
 anything found, is checked like a found item, and when it is missing or wrong the game is needs_attention with the
-reason and the found candidate in `suggested`; a found item never replaces it silently.
+reason and the found candidate in `suggested`; a found item never replaces it silently. On the Collection entry (issue #52)
+its disc and update overrides are used by every game inside that has none of its own (`inherited` on the game, never
+stored in its `overrides`); an EBOOT override there goes to the game whose catalogue hash it matches (`override`
+stores it on that game; a match for no game is the Collection's needs_attention), and the Collection's reason names
+what each game is missing ('Ratchet & Clank 2: decrypted program not found.').
 
     load()                      the catalogue (data/titles/catalog.json)
     read_param_sfo(data)        PARAM.SFO bytes -> {TITLE_ID, APP_VER, VERSION, CATEGORY, TITLE, ...}
@@ -93,6 +99,7 @@ LOCATION_LISTS = ("library_folders", "excluded", "rpcs3_folders")
 LOCATION_PATHS = ("build", "saves", "logs", "art_cache")
 LOCATION_KEYS = LOCATION_LISTS + ("rpcs3_auto",) + LOCATION_PATHS
 PREFS = {"theme": ("system", "light", "dark"),   # launcher preferences: key -> allowed values (first = default)
+         "interface_size": ("normal", "small", "large"),   # the launcher's UI size, times the display's own scale
          "debug_info": ("off", "on"), "update_check": ("off", "on"),
          "unofficial": ("off", "on")}   # ENHANCEMENT: show other projects' recompiled games (launch only)
 PLAYABILITY_KEYS = ("playability", "playability_note", "playability_checked", "badge_name")
@@ -1023,10 +1030,14 @@ def _check_override(entry, slot, path, known=()):
     return {"path": p}, None
 
 
-def _resolve(entry, items, prior, port_version, saves=(), known=()):
+def _resolve(entry, items, prior, port_version, saves=(), known=(), inherit=None):
     """_resolve_found with the player's overrides on top. An override replaces what was found for its slot; a bad
-    one makes the game needs_attention (reason + `suggested` = the found candidate), it is never swapped silently."""
-    ov = _clean_overrides(prior)
+    one makes the game needs_attention (reason + `suggested` = the found candidate), it is never swapped silently.
+    `inherit`: overrides chosen on the Collection entry for a game inside it (_collection_overrides); the game's own
+    override of a slot wins. They are used like its own but kept under `inherited`, never stored in its `overrides`."""
+    own = _clean_overrides(prior)
+    ov = {k: v for k, v in (inherit or {}).items() if k in OVERRIDE_SLOTS and isinstance(v, str) and v}
+    ov.update(own)
     if not ov:
         return _resolve_found(entry, items, prior, port_version, saves, known)
     ids = set(_flat_ids(entry))
@@ -1051,7 +1062,10 @@ def _resolve(entry, items, prior, port_version, saves=(), known=()):
     detected = _resolve_found(entry, items, prior, port_version, saves, known) if bad else None
     items2 = [i for i in items if not replaced(i)] + [good[k] for k in ("disc", "update", "eboot") if k in good]
     r = _resolve_found(entry, items2, prior, port_version, saves, known)
-    r["overrides"] = dict(ov)
+    if own:
+        r["overrides"] = dict(own)
+    if len(ov) > len(own):
+        r["inherited"] = {k: v for k, v in ov.items() if k not in own}
     src = r.setdefault("sources", {})
     sug = {}
     for slot in ov:
@@ -1068,6 +1082,55 @@ def _resolve(entry, items, prior, port_version, saves=(), known=()):
     if sug:
         r["suggested"] = sug
     return r
+
+
+def _short_title(entry):
+    """'Ratchet & Clank 2 (Collection)' -> 'Ratchet & Clank 2': a game inside the Collection named on the Collection."""
+    return re.sub(r"\s*\([^)]*\)$", "", entry["title"]) or entry["title"]
+
+
+def _games_list(entry):
+    """'Ratchet & Clank 1, Ratchet & Clank 2 and Ratchet & Clank 3' for the games inside a Collection entry."""
+    n = [_short_title(c) for c in entry.get("children", [])]
+    return ", ".join(n[:-1]) + " and " + n[-1] if len(n) > 1 else "".join(n)
+
+
+def _children_why(kids, states=("needs_attention",)):
+    """The Collection's reason from the games inside it whose state is in `states`: one sentence per game ('Ratchet &
+    Clank 2: decrypted program not found.'), or the shared reason once when every game has the same one (a disc
+    chosen for the whole Collection that is another game). '' when no game is in those states."""
+    bad = [k for k in kids if k.get("state") in states]
+    if not bad:
+        return ""
+    why = ["decrypted program not found" if k.get("reason") == "EBOOT.elf missing" else (k.get("reason") or k["state"])
+           for k in bad]
+    if len(set(why)) == 1 and why[0] != "decrypted program not found" and len(bad) == len(kids):
+        return why[0]
+    return " ".join(f"{_short_title(k)}: {w.rstrip('.')}." for k, w in zip(bad, why))
+
+
+def _collection_overrides(entry, pov, known=()):
+    """The files chosen on a Collection entry (the launcher's Add drawer and Files page act on it) handed to the games
+    inside -> (inherit {slot: path} for every game, eboot_game id or None, problem or None). The disc and the update
+    are shared by every game (one disc holds them all). A program (EBOOT.elf) belongs to one game only: it goes to the
+    game whose catalogue `eboots` hash it matches (check_eboot, like a found file); the Collection's own EBOOT (its
+    menu) or a file matching none of its games is a problem named on the Collection, never guessed onto a game."""
+    inh = {k: pov[k] for k in ("disc", "update") if k in pov}
+    p = pov.get("eboot")
+    if not p:
+        return inh, None, None
+    every = f"Each game needs its own decrypted program: {_games_list(entry)}."
+    if _forbidden(p):
+        return inh, None, "The program you chose is in a place that is never read (licence or firmware files)"
+    if os.path.isdir(p) or not os.path.isfile(p):
+        return inh, None, "The program you chose for the Collection is missing. " + every
+    chk = check_eboot(entry, p, known) or {}
+    hit = (chk.get("match") or {}).get("game")
+    if hit in {c["id"] for c in entry["children"]}:
+        return inh, hit, None
+    if hit == entry["id"]:
+        return inh, None, "The program you chose is the Collection's menu (its EBOOT.BIN), not a game. " + every
+    return inh, None, "The program you chose is none of the Collection's games. " + every
 
 
 def rpcs3_folders_for(library=None, extra=(), find=False):
@@ -1109,10 +1172,14 @@ def scan(paths, library=None, catalog=None, depth=DEFAULT_DEPTH, rpcs3=None, fin
     out = []
     for entry in cat["games"]:
         if entry.get("children"):
+            # what the player chose on the Collection itself (disc, update, a game's program) feeds the games inside
+            pov = _clean_overrides(prior.get(entry["id"]))
+            inh, eb_game, eb_why = _collection_overrides(entry, pov, known)
+            pk = {g["id"]: g for g in (prior.get(entry["id"]) or {}).get("children", [])}
             kids = []
             for c in entry["children"]:
-                pc = {g["id"]: g for g in (prior.get(entry["id"]) or {}).get("children", [])}.get(c["id"])
-                kids.append(_resolve(c, items, pc, pv, saves, known))
+                ci = dict(inh, eboot=pov["eboot"]) if c["id"] == eb_game else inh
+                kids.append(_resolve(c, items, pk.get(c["id"]), pv, saves, known, ci))
             r = _empty(entry, "not_added", "Game files not found")
             found = [k for k in kids if k["state"] != "not_added"]
             if found:
@@ -1127,10 +1194,11 @@ def scan(paths, library=None, catalog=None, depth=DEFAULT_DEPTH, rpcs3=None, fin
                     # a game inside can be built (catalog "builds"): the entry offers Build (each game in turn)
                     r.update(state="ready_to_build", reason="Ready to build")
                 elif any(k["state"] == "needs_attention" for k in kids):
-                    k0 = next(k for k in kids if k["state"] == "needs_attention")
-                    r.update(state="needs_attention", reason=k0["reason"])
+                    r.update(state="needs_attention", reason=_children_why(kids))   # what each game is missing
+            if eb_why and not any(k["state"] == "building" for k in kids):
+                r["files"]["eboot"] = pov["eboot"]
+                r.update(state="needs_attention", reason=eb_why)
             r["children"] = kids
-            pov = _clean_overrides(prior.get(entry["id"]))
             if pov:
                 r["overrides"] = pov
             out.append(r)
@@ -2298,7 +2366,9 @@ def build_targets(lib, gid):
         return None
     ok = ("ready_to_build", "built", "port_updated", "needs_attention")   # needs_attention: firstrun's check says why
     if g.get("children"):
-        return [c["id"] for c in g["children"] if c.get("state") in ok]
+        # the Collection builds the games inside it that can be built; one that needs attention would stop the run
+        # before the next game, and its own Build (or run_build's REASON line) says what it is missing
+        return [c["id"] for c in g["children"] if c.get("state") in ok[:3]]
     return [gid] if g.get("state") in ok else []
 
 
@@ -2366,8 +2436,12 @@ def run_build(library, gid, extra=(), out=sys.stdout, python=None, firstrun=FIRS
         return 2
     if not targets:
         g = _find_game(lib, gid)
-        why = "No game inside this entry can be built yet." if g.get("children") else \
-            (g.get("reason") or "This game cannot be built yet.")
+        if g.get("children"):     # what each game inside is missing ('Ratchet & Clank 2: decrypted program not found.')
+            why = (g.get("reason") if g.get("state") == "needs_attention" else "") or \
+                _children_why(g["children"], ("needs_attention", "not_added", "not_ported", "wrong_version")) or \
+                "No game inside this entry can be built yet."
+        else:
+            why = g.get("reason") or "This game cannot be built yet."
         print(f"REASON {why}", file=out, flush=True)
         print("RESULT ok=0 step=check elapsed=0", file=out, flush=True)
         return 2
@@ -2759,15 +2833,34 @@ def main(argv=None):
             g = _find_game(lib, a.game)
             if g is None:
                 return f"Unknown game id: {a.game}"
-            ov = dict(g.get("overrides") or {})
-            if a.cmd == "override":
-                ov[a.slot] = os.path.abspath(a.path)
-            else:
-                ov.pop(a.slot, None)
-            if ov:
-                g["overrides"] = ov
-            else:
-                g.pop("overrides", None)
+            def put(g, slot, path):
+                ov = dict(g.get("overrides") or {})
+                if path:
+                    ov[slot] = path
+                else:
+                    ov.pop(slot, None)
+                if ov:
+                    g["overrides"] = ov
+                else:
+                    g.pop("overrides", None)
+            entry = next((e for e in cat["games"] if e["id"] == a.game), None)
+            if a.slot == "eboot" and (entry or {}).get("children"):
+                # the Collection has one program slot but each game inside needs its own program: one that matches a
+                # game (by hash) becomes that game's choice, so RC1, RC2 and RC3 can be chosen in turn on the
+                # Collection; one that matches none stays on the Collection, where the scan names the problem.
+                # Clearing it on the Collection clears the games' programs too.
+                if a.cmd == "override":
+                    p = os.path.abspath(a.path)
+                    _, hit, _ = _collection_overrides(entry, {"eboot": p}, eboot_index(cat))
+                    kid = next((c for c in g.get("children", []) if c["id"] == hit), None)
+                    if kid is not None:
+                        put(kid, "eboot", p)
+                        put(g, "eboot", None)
+                        return None
+                else:
+                    for c in g.get("children", []):
+                        put(c, "eboot", None)
+            put(g, a.slot, os.path.abspath(a.path) if a.cmd == "override" else None)
             return None
         rc, lib = _edit_library(a.library, edit)
         if rc == 0:

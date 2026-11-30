@@ -68,6 +68,7 @@ compiler come with it; nothing else needs to be installed.
 |---|---|---|
 | **Your game** | Your own copy of each game, as a decrypted folder or ISO | Title IDs and updates per game: the table below |
 | **Decrypted EBOOT** | `EBOOT.elf`, made from your own copy | This project gives no decryption tools or instructions. [RPCS3](https://rpcs3.net) and its documentation are the place to start. |
+| **Collection programs** | One decrypted program per game: Ratchet & Clank 1, 2 and 3 | The *Ratchet & Clank Collection* needs one for each of its three games; the disc's own `EBOOT` is only the Collection's menu and builds nothing. |
 | **Windows** | Windows 10 or 11, 64-bit | Not tested on Windows itself; tested under Proton on Linux |
 | **Linux** | x86-64 with glibc 2.34 or newer, Python 3.10 or newer and a 64-bit Vulkan driver | The launcher runs natively (Linux download, or built from source) and starts each game through Proton. The download was installed, started and removed in an Ubuntu 22.04 container (2026-11-16); on NixOS the download built *Tools of Destruction* and started it to its title screen (2026-11-17): [docs/LINUX.md](docs/LINUX.md) |
 | **GPU** | Direct3D 12 | Tested only on an NVIDIA GeForce RTX 4060 |
