@@ -70,6 +70,7 @@ struct Library {
     Locations loc;
     std::string theme;   // library.json "prefs.theme": "system" (or absent), "light", "dark" (written by the engine's set-pref)
     std::string debugInfo, updateCheck;   // prefs.debug_info and prefs.update_check: "on" or off (absent)
+    std::string interfaceSize;           // prefs.interface_size: "small", "large" or normal (absent); times the display's scale
     std::vector<Game> games;
     bool unofficialOn = false;               // prefs.unofficial == "on": the extra group is shown
     std::vector<Unofficial> unofficial;
@@ -124,6 +125,7 @@ inline Library loadLibrary(const std::string& path) {
     lib.loc.build = l["build"].str(); lib.loc.saves = l["saves"].str(); lib.loc.logs = l["logs"].str(); lib.loc.artCache = l["art_cache"].str();
     lib.theme = root["prefs"]["theme"].str();
     lib.debugInfo = root["prefs"]["debug_info"].str(); lib.updateCheck = root["prefs"]["update_check"].str();
+    lib.interfaceSize = root["prefs"]["interface_size"].str();
     lib.unofficialOn = root["prefs"]["unofficial"].str() == "on";
     if (lib.unofficialOn) for (auto& e : root["unofficial"].a) {
         Unofficial u;

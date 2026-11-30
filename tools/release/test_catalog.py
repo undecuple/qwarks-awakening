@@ -4,6 +4,7 @@ shared / per-game display and control settings files (get-settings, set-setting)
 
     python3 -I tools/release/test_catalog.py
 """
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import shutil
 import struct
 import sys
 import tempfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -498,6 +500,7 @@ def run(tmp):
     run_online(tmp)
     run_phase4_scan(tmp)
     run_unofficial(tmp)
+    run_collection_choice(tmp)
 
 
 # ------------------------------------------------------------------------------------------------- RPCS3 source
@@ -1627,6 +1630,136 @@ def run_unofficial(tmp):
     cli("unofficial-clear", "--library", lf, "--game", "unofficial-nexus")
     check(json.loads(json.dumps(catalog.read_library(lf)["games"])) == json.loads(base)["games"]
           and set(catalog.read_library(lf)) == set(json.loads(base)), "unofficial: after reset, library.json has the same keys and games as before")
+
+
+# ------------------------------------------------------------------------------------------ Collection chosen by hand
+def run_collection_choice(tmp):
+    """Issue #52: files chosen on the Collection entry (the launcher's Add drawer and Files page act on it) reach the
+    games inside it; a program chosen there goes to the game whose hash it matches; the build's REASON and the
+    Collection's reason name what each game is missing. Synthetic catalogue hashes (deep copy of the real catalogue,
+    the games' `eboots` sha256 replaced by those of fixture ELFs); no game data."""
+    import contextlib
+    import copy
+    root = os.path.join(tmp, "colpick")
+    picked = disc(os.path.join(root, "elsewhere"), "col_disc", "BCUS98282")     # never scanned: only chosen by hand
+    iso = os.path.join(root, "elsewhere", "col.iso")
+    iso_with_sfo(iso, "BCUS98282")
+    progs = {gid: elf64(os.path.join(root, "progs", gid + ".elf"), [(0x10000, bytes([n]) * 512, 512)])
+             for n, gid in enumerate(("collection", "rc1", "rc2", "rc3", "other"), 1)}
+    cat2 = copy.deepcopy(catalog.load())
+    col_e = by_id(cat2["games"], "collection")
+    for x in [col_e] + col_e["children"]:
+        x["eboots"][0].update(sha256=catalog._sha256(progs[x["id"]]), segment_sha256="", self_sha256="")
+
+    def lib_with(ov, kid_ov=None):
+        lib = catalog.make_library(catalog.scan([], None, cat2), cat2)
+        col = by_id(lib["games"], "collection")
+        col["overrides"] = dict(ov)
+        for gid, o in (kid_ov or {}).items():
+            by_id(col["children"], gid)["overrides"] = dict(o)
+        return lib
+
+    def col_of(lib):
+        return guard(lambda: by_id(catalog.scan([], lib, cat2), "collection"), {"state": "?", "reason": "", "children": []})
+
+    # a disc folder chosen on the Collection: every game inside resolves its disc from it
+    c = col_of(lib_with({"disc": picked}))
+    kids = {k["id"]: k for k in c["children"]}
+    check(len(kids) == 3 and all(k["files"]["disc"] == os.path.abspath(picked) and k["state"] == "needs_attention"
+                                 and k["reason"] == "EBOOT.elf missing" for k in kids.values()),
+          "Collection pick: a disc folder chosen on the Collection is used by rc1, rc2 and rc3")
+    check(all("overrides" not in k and (k.get("inherited") or {}).get("disc") == os.path.abspath(picked)
+              and (k.get("sources") or {}).get("disc") == "override" for k in kids.values()),
+          "Collection pick: the games inside keep it as inherited, not as their own override")
+    check(c["state"] == "needs_attention" and "Ratchet & Clank 1: decrypted program not found." in c["reason"]
+          and "Ratchet & Clank 2: decrypted program not found." in c["reason"]
+          and "Ratchet & Clank 3: decrypted program not found." in c["reason"],
+          "Collection pick: the Collection's reason names what each game is missing")
+    # the build refuses with the per-game reason (no generic line), and nothing is started
+    lf = os.path.join(root, "a", "library.json")
+    lib = catalog.make_library(catalog.scan([], lib_with({"disc": picked}), cat2), cat2)
+    catalog.write_library(lf, lib)
+    out = io.StringIO()
+    rc = guard(lambda: catalog.run_build(lf, "collection", out=out, firstrun=os.path.join(root, "no_firstrun.py")))
+    check(rc == 2 and "REASON Ratchet & Clank 1: decrypted program not found. Ratchet & Clank 2: decrypted program not found." in out.getvalue()
+          and "No game inside" not in out.getvalue() and "GAME id=" not in out.getvalue(),
+          "Collection pick: build --game collection says what each game is missing and starts nothing")
+    check(catalog.build_targets(lib, "collection") == [], "Collection pick: no game inside is a build target without its program")
+
+    # a disc ISO chosen on the Collection
+    c = col_of(lib_with({"disc": iso}))
+    check(len(c["children"]) == 3 and all(k["files"]["disc"] == os.path.abspath(iso) and k["title_id"] == "BCUS98282"
+                                          for k in c["children"]),
+          "Collection pick: a disc ISO chosen on the Collection is used by every game inside")
+
+    # a game's program chosen on the Collection goes to that game, by hash
+    c = col_of(lib_with({"disc": picked, "eboot": progs["rc2"]}))
+    kids = {k["id"]: k for k in c["children"]}
+    check(kids.get("rc2", {}).get("state") == "ready_to_build" and kids["rc2"]["files"]["eboot"] == os.path.abspath(progs["rc2"])
+          and kids["rc2"]["eboot_check"]["match"]["game"] == "rc2"
+          and kids["rc1"]["state"] == kids["rc3"]["state"] == "needs_attention" and not kids["rc1"]["files"]["eboot"],
+          "Collection pick: RC2's program chosen on the Collection goes to rc2 only (matched by hash)")
+    check(c["state"] == "ready_to_build" and catalog.build_targets({"games": [c]}, "collection") == ["rc2"],
+          "Collection pick: the Collection then builds rc2 (the one game that can be built)")
+    # one that matches none of its games, or the Collection's own menu program, is named on the Collection
+    c = col_of(lib_with({"disc": picked, "eboot": progs["other"]}))
+    check(c["state"] == "needs_attention" and "none of the Collection's games" in c["reason"]
+          and "Ratchet & Clank 1, Ratchet & Clank 2 and Ratchet & Clank 3" in c["reason"]
+          and all(not k["files"]["eboot"] for k in c["children"]),
+          "Collection pick: a program matching none of its games is reported on the Collection, given to no game")
+    c = col_of(lib_with({"disc": picked, "eboot": progs["collection"]}))
+    check(c["state"] == "needs_attention" and "Collection's menu" in c["reason"],
+          "Collection pick: the Collection's menu program is named as the menu, not a game")
+
+    # a game's own choice wins; clearing the Collection's choice leaves nothing behind
+    gone = os.path.join(root, "gone")
+    c = col_of(lib_with({"disc": picked}, {"rc1": {"disc": gone}}))
+    kids = {k["id"]: k for k in c["children"]}
+    check(kids.get("rc1", {}).get("overrides") == {"disc": gone} and kids["rc1"]["state"] == "needs_attention"
+          and "missing" in kids["rc1"]["reason"] and kids["rc2"]["files"]["disc"] == os.path.abspath(picked),
+          "Collection pick: a game's own override wins over the Collection's")
+    again = catalog.make_library(catalog.scan([], lib_with({"disc": picked}), cat2), cat2)
+    by_id(again["games"], "collection").pop("overrides", None)
+    c = col_of(again)
+    check(c["state"] == "not_added" and all(k["state"] == "not_added" and not k.get("inherited") for k in c["children"]),
+          "Collection pick: clearing the Collection's choice returns its games to detection")
+
+    # the same through the CLI the launcher calls (real catalogue)
+    lf2 = os.path.join(root, "cli", "library.json")
+    o = io.StringIO()
+    with contextlib.redirect_stdout(o), contextlib.redirect_stderr(io.StringIO()):
+        rc = catalog.main(["override", "--library", lf2, "--game", "collection", "--slot", "disc", picked])
+    col = by_id(catalog.read_library(lf2)["games"], "collection")
+    check(rc == 0 and [k["state"] for k in col["children"]] == ["needs_attention"] * 3
+          and all(k["files"]["disc"] == os.path.abspath(picked) for k in col["children"])
+          and col["reason"].startswith("Ratchet & Clank 1: decrypted program not found."),
+          "Collection pick: CLI override --game collection --slot disc reaches rc1..rc3")
+
+    # programs chosen in turn on the Collection's one EBOOT slot: each one becomes its own game's choice
+    def cli(*args):
+        with patch.object(catalog, "load", return_value=cat2), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return guard(lambda: catalog.main(list(args)))
+    for gid in ("rc1", "rc3"):
+        cli("override", "--library", lf2, "--game", "collection", "--slot", "eboot", progs[gid])
+    lib = catalog.read_library(lf2)
+    col = by_id(lib["games"], "collection")
+    kids = {k["id"]: k for k in col["children"]}
+    check("eboot" not in (col.get("overrides") or {}) and (kids["rc1"].get("overrides") or {}).get("eboot") == progs["rc1"]
+          and (kids["rc3"].get("overrides") or {}).get("eboot") == progs["rc3"] and "eboot" not in (kids["rc2"].get("overrides") or {}),
+          "Collection pick: RC1 then RC3 chosen on the Collection each become that game's own program")
+    check(kids["rc1"]["state"] == kids["rc3"]["state"] == "ready_to_build" and col["state"] == "ready_to_build"
+          and catalog.build_targets(lib, "collection") == ["rc1", "rc3"],
+          "Collection pick: the Collection then builds rc1 and rc3; rc2 still needs its program")
+    cli("override", "--library", lf2, "--game", "collection", "--slot", "eboot", progs["other"])
+    col = by_id(catalog.read_library(lf2)["games"], "collection")
+    check((col.get("overrides") or {}).get("eboot") == progs["other"] and col["state"] == "needs_attention"
+          and "none of the Collection's games" in col["reason"],
+          "Collection pick: a program matching no game stays on the Collection and is named there")
+    cli("clear-override", "--library", lf2, "--game", "collection", "--slot", "eboot")
+    col = by_id(catalog.read_library(lf2)["games"], "collection")
+    check("eboot" not in (col.get("overrides") or {}) and all("eboot" not in (k.get("overrides") or {}) for k in col["children"]),
+          "Collection pick: clearing the Collection's program clears its games' programs too")
 
 
 def wr_ret(path, data):

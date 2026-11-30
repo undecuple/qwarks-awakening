@@ -14,6 +14,8 @@
 - theme: main.cpp takes its colours from the generated theme_tokens.h (current with data/theme.json), follows
   SDL_GetSystemTheme and its change event, stores the choice with the engine's set-pref; every font it loads is in
   launcher/fonts with the OFL texts, and Barlow/Rajdhani are gone.
+- UI scale (2026-11-30): the desktop's display scale over the window's pixel density, re-read on its events, times the
+  Interface size pref (prefs.interface_size, catalog.py PREFS); never derived from the window's size; no fixed column cap.
 Exit 0 = PASS.
 """
 import ast
@@ -241,8 +243,39 @@ def test_firstrun_ux(code=None):
     check("If that was not expected, the log is here" in code, "main.cpp: an unexpected game exit shows the log path")
 
 
+def test_interface_scale():
+    """2026-11-30: the UI scale is the desktop's display scale for the window times the Interface size choice, never
+    the window's height (a maximised window on a 1440p screen drew everything twice as big)."""
+    with open(os.path.join(ROOT, "launcher", "src", "main.cpp"), encoding="utf-8") as f:
+        code = re.sub(r"//[^\n]*", "", f.read())
+    check(re.search(r"\b[HW]\s*/\s*720", code) is None and "io.DisplaySize.y / " not in code,
+          "main.cpp: the UI scale is not derived from the window's size")
+    check("SDL_GetWindowDisplayScale(A.win)" in code and "SDL_GetWindowPixelDensity(A.win)" in code,
+          "main.cpp: the UI scale is the window's display scale over its pixel density")
+    check(all(e in code for e in ("SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED", "SDL_EVENT_WINDOW_DISPLAY_CHANGED",
+                                   "SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED")),
+          "main.cpp: the display scale is re-read when it or the window's display changes")
+    m = re.search(r"float ns = ([^;]+);", code)
+    check(m is not None and "displayScale" in m.group(1) and "SizeFactor" in m.group(1) and "H" not in m.group(1),
+          "main.cpp: Frame's scale = display scale x Interface size", m.group(1) if m else "no 'float ns'")
+    check('"set-pref", "--library", A.libPath, "interface_size"' in code and 'Row("Interface size"' in code,
+          "main.cpp: Settings > Appearance > Interface size, stored by the engine (set-pref interface_size)")
+    check(re.search(r"int cols = std::max\(1, std::min\(", code) is None and code.count("GridCols(") >= 3,
+          "main.cpp: the card grid has no fixed column cap (a wider window shows more cards per row)")
+    with open(os.path.join(ROOT, "launcher", "src", "model.h"), encoding="utf-8") as f:
+        check('root["prefs"]["interface_size"]' in f.read(), "model.h: reads library.json prefs.interface_size")
+    sys.path.insert(0, HERE)
+    try:
+        import catalog
+        check(catalog.PREFS.get("interface_size") == ("normal", "small", "large"),
+              "catalog.py: pref interface_size normal (default) | small | large")
+    finally:
+        sys.path.remove(HERE)
+
+
 def main():
     test_catalog_imports()
+    test_interface_scale()
     test_firstrun_ux()
     test_main_cpp()
     test_theme()
