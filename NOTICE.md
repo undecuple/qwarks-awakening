@@ -46,6 +46,8 @@ author's sister ports. Each patch header names its source.
   (`tools/release/check_site.py`, `test_site.py`) and the divider drawer's renderer and PNG writer
   (`tools/release/draw_dividers.py`, `test_draw_dividers.py`), adapted here to an inline script, the self-hosted fonts and
   this port's own look and drawings (header blocks name the source). Most of the entries below reach this port through that series.
+  The native Linux build (`nix develop .#linux` shell, and the Linux/Vulkan patches, build and run scripts carried
+  from that port's Linux branch as they land) follows that port's Linux work.
 - **Project Pyrrhus** ([undecuple/project-pyrrhus](https://github.com/undecuple/project-pyrrhus), the author's
   Killzone 2 port, MIT), through the Killzone 3 series: patches 1059 (design of the per-waiter `sys_lwcond` FIFO),
   1139 (console `sys_fs_open` flag values), 1143 (kernel wake events under Wine), 2088 and 2089 (`WPOS` and the clear

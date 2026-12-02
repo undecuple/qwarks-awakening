@@ -1,10 +1,10 @@
-R&C patch 2173 (a4o-gpuwait, 2026-11-24): chunk submits split an open ZPASS query into host segments.
+R&C patch 2173 (2026-11-24): chunk submits split an open ZPASS query into host segments.
 
 Patch 2029 submits the walker's command list every LD_SUBMIT_CHUNK (128) draws so the GPU runs behind the walker, but it
 refused while an occlusion query was open (D3D12 needs Begin and End in one list; a split query made patch 2025 count
 two segments, which a GET_REPORT turns into OQ_ALWAYS). A4O Luminopolis fires 25-31 chunks per frame against ~70
-expected and one list holds 31-60 ms of GPU work ([perf-gpu] longest, gpuprof-1124 run): the GPU idles while the walker
-records, then the walker waits for the whole list (design: work/coord/blockers-1124/a4o-gpuwait/design.md).
+expected and one list holds 31-60 ms of GPU work ([perf-gpu] longest, a GPU-profile run on 2026-11-24): the GPU idles while the walker
+records, then the walker waits for the whole list.
 
 Now (LD_OQ_SPLIT=1, default) a chunk submit ends the open query, submits, and begins a new query ("host segment") in the
 next list. The title's game segment (2025's segment) is the contiguous run of host segments [first_serial, last_serial];

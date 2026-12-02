@@ -1,3 +1,6 @@
+v0.19.0 rebase: keep #636 relocation support, save the relocated caller return
+PC before dispatch, and restore the caller relocation when a frame unwinds.
+
 SPU: unwindable frame for the ig job kernel's job call (bisl lifted with --framed-bisl).
 
 All 4 One 1.03 stalls at luminopolis: ig lane 0's host_depth (live lifted call brackets) rises ~386 per HUD reload
@@ -16,7 +19,7 @@ new file mode 100644
 index 0000000..84568b0
 --- /dev/null
 +++ b/runtime/spu/spu_call_frame.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,42 @@
 +/* R&C patch 7099: unwindable call frames for a job kernel's job call.
 + *
 + * A lifted `bisl` is a host call bracket: host_depth++, the callee, then a drain that waits for the guest to come back
@@ -44,6 +47,7 @@ index 0000000..84568b0
 +    uint32_t               return_pc;     /* LS address, masked */
 +    uint32_t               depth;         /* host_depth inside the bracket (after its ++) */
 +    int                    image_id;
++    int32_t                reloc_delta;
 +    void*                  irq_frame;     /* ctx->irq_frame at entry: deeper drains' frames die with the unwind */
 +    uint32_t               drain_ret_pc;  /* ctx->drain_ret_pc at entry */
 +} spu_call_frame;
@@ -136,7 +140,7 @@ diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
 index 8aa3043..da20410 100644
 --- a/runtime/spu/spu_drain.c
 +++ b/runtime/spu/spu_drain.c
-@@ -757,6 +757,48 @@ void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
+@@ -757,6 +757,50 @@ void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
          kz3_jobcall_close(ctx, return_pc);
      }
  }
@@ -149,6 +153,7 @@ index 8aa3043..da20410 100644
 +    f.return_pc = return_pc & SPU_LS_MASK;
 +    f.depth = (uint32_t)ctx->host_depth;
 +    f.image_id = ctx->image_id;
++    f.reloc_delta = ctx->reloc_delta;
 +    f.irq_frame = ctx->irq_frame;
 +    f.drain_ret_pc = ctx->drain_ret_pc;
 +    ctx->call_frame = &f;
@@ -161,6 +166,7 @@ index 8aa3043..da20410 100644
 +         * already left. Registers and LS are the guest's; restore the host bookkeeping this frame owns. */
 +        ctx->host_depth = f.depth;
 +        ctx->image_id = f.image_id;
++        ctx->reloc_delta = f.reloc_delta;
 +        ctx->irq_frame = f.irq_frame;
 +        ctx->drain_ret_pc = f.drain_ret_pc;
 +        ctx->pc = f.return_pc;
@@ -363,34 +369,40 @@ index 0000000..c95305e
 +    return fails ? 1 : 0;
 +}
 diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
-index 773c5db..d132dab 100644
+index 8c6c9fb..7a50200 100644
 --- a/tools/spu_lifter.py
 +++ b/tools/spu_lifter.py
-@@ -46,6 +46,8 @@ Usage:
- import argparse
- import json
- import os
-+
-+FRAMED_BISL = False   # R&C patch 7099: --framed-bisl
- import re
+@@ -50,6 +50,8 @@ import re
  import sys
  from dataclasses import dataclass, field
-@@ -1041,11 +1043,13 @@ class SPULifter:
+
++FRAMED_BISL = False   # R&C patch 7099: --framed-bisl
++
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+ try:
+@@ -1067,12 +1069,16 @@ class SPULifter:
              # Indirect call: nested dispatch bracketed like brsl (host_depth +
              # SPU_DRAIN + image save/restore) so the callee's tail-chains drain
              # here and its `bi $r0` returns via host return.
-+            # R&C patch 7099: --framed-bisl calls through an unwindable frame (spu_call_frame.h).
-+            _call = f"spu_bisl_framed(ctx, 0x{addr + 4:X})" if FRAMED_BISL else "spu_indirect_branch(ctx)"
-             return (f"{{ const uint32_t _bisl_target = {g(tgt_reg)}._u32[0]; "
-                     f"{g(link_rt)} = spu_link(0x{addr + 4:X}); int32_t _si = (int32_t)ctx->image_id; "
-                     f"{_ied}ctx->pc = _bisl_target; const uint32_t _hr = ctx->hop_ret_pc; "
-                     f"ctx->hop_ret_pc = 0x{addr + 4:X}; ctx->host_depth++; "
--                    f"spu_indirect_branch(ctx); ctx->hop_ret_pc = _hr; spu_drain_call(ctx, 0x{addr + 4:X}); "
-+                    f"{_call}; ctx->hop_ret_pc = _hr; spu_drain_call(ctx, 0x{addr + 4:X}); "
-                     f"ctx->host_depth--; spu_img_restore(ctx, _si); }}")
+-            # read the target BEFORE writing the link: rt may be the same register as ra
++            # Read the target before writing the link, and pin the relocated
++            # return PC before dispatch can change ctx->reloc_delta.
+             rs, rr = ("const int32_t _rd = ctx->reloc_delta; ", " ctx->reloc_delta = _rd;") if self.reloc else ("", "")
++            ret = "_ret" if self.reloc else self._pc(addr + 4)
++            save_ret = f"const uint32_t _ret = {self._pc(addr + 4)}; " if self.reloc else ""
++            call = f"spu_bisl_framed(ctx, {ret})" if FRAMED_BISL else "spu_indirect_branch(ctx)"
+             return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
+-                    f"int32_t _si = (int32_t)ctx->image_id; {rs}const uint32_t _hr = ctx->hop_ret_pc; "
+-                    f"{_ied}ctx->pc = _tg; ctx->hop_ret_pc = {self._pc(addr + 4)}; ctx->host_depth++; "
+-                    f"spu_indirect_branch(ctx); ctx->hop_ret_pc = _hr; spu_drain_call(ctx, {self._pc(addr + 4)}); "
++                    f"int32_t _si = (int32_t)ctx->image_id; {rs}{save_ret}const uint32_t _hr = ctx->hop_ret_pc; "
++                    f"{_ied}ctx->pc = _tg; ctx->hop_ret_pc = {ret}; ctx->host_depth++; "
++                    f"{call}; ctx->hop_ret_pc = _hr; spu_drain_call(ctx, {ret}); "
+                     f"ctx->host_depth--; spu_img_restore(ctx, _si);{rr} }}")
          # bisled: set link, branch to RA only if an external event is pending.
          if mn in ("bisled",):
-@@ -1263,7 +1267,13 @@ def main() -> None:
+@@ -1300,7 +1306,13 @@ def main() -> None:
                          "dispatch table at 0x1BD8, `br` into a fallthrough chain, "
                          "dispatched blocks later -- classified as a return, which "
                          "silently skipped every job-command handler).")

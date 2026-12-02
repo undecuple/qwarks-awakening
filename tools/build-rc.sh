@@ -76,8 +76,41 @@ if [[ -f "$ann" && "${RC_ALLOW_STALE_LIFT:-0}" != 1 ]]; then
   have="$( (grep -oE 'PPU_OVERRIDE_[0-9A-Fa-f]{8}' "$ann" || true) | cut -c14- | tr a-f A-F | sort -u)"
   [[ "$want" == "$have" ]] || { echo "build-rc: the lift in $recomp_l does not match ${ovr_list#$ROOT/}: run tools/lift.sh" >&2; exit 3; }
 fi
+# RC_SPU_SSE41_IMAGES (2026-11-30; the two arms of an SPU SSE4.1 A/B from one commit, tools/remote/rcremote.py
+# --spu-sse41): unset = the build dir's cache as it is (cmake/rc_spu_sse41_images.cmake: a hand-set list stays);
+# default = the title default again (the cache entry is removed, so a hand-set list or NONE does not stay);
+# NONE, ALL or image names (',' or ';' between them) = that value (-D). The cached value is printed in every build
+# log, and a requested value the cache does not hold after configure stops the build.
+sse41_re='^(default|NONE|ALL|[A-Za-z0-9_]+([,;][A-Za-z0-9_]+)*)$'
+if [[ -n "${RC_SPU_SSE41_IMAGES+x}" && ! "${RC_SPU_SSE41_IMAGES}" =~ $sse41_re ]]; then
+  echo "build-rc: RC_SPU_SSE41_IMAGES '$RC_SPU_SSE41_IMAGES' is not default, NONE, ALL or image names" >&2; exit 3
+fi
 # Guards only: the checks above passed, build nothing here.
 [[ "${RC_BUILD_GUARDS_ONLY:-0}" == 1 ]] && { echo "build-rc: guards ok" >&2; exit 0; }
+cache_val() { sed -n "s/^$1:[A-Z]*=//p" "$DIR/CMakeCache.txt" 2>/dev/null | head -1 || true; }
+cache_has() { grep -q "^$1:" "$DIR/CMakeCache.txt" 2>/dev/null; }
+if [[ -n "${RC_SPU_SSE41_IMAGES+x}" ]]; then
+  if [[ "$RC_SPU_SSE41_IMAGES" == default ]]; then
+    if ! cache_has RC_SPU_SSE41_IMAGES_AUTO || [[ "$(cache_val RC_SPU_SSE41_IMAGES)" != "$(cache_val RC_SPU_SSE41_IMAGES_AUTO)" ]]; then
+      cmake -S "$ROOT/port/rc" -B "$DIR" -U RC_SPU_SSE41_IMAGES >>"$DIR.configure.log" 2>&1 || { tail -20 "$DIR.configure.log" >&2; exit 4; }
+    fi
+  elif [[ "$(cache_val RC_SPU_SSE41_IMAGES)" != "${RC_SPU_SSE41_IMAGES//,/;}" ]]; then
+    cmake -S "$ROOT/port/rc" -B "$DIR" "-DRC_SPU_SSE41_IMAGES=${RC_SPU_SSE41_IMAGES//,/;}" >>"$DIR.configure.log" 2>&1 \
+      || { tail -20 "$DIR.configure.log" >&2; exit 4; }
+  fi
+fi
+sse41_have="$(cache_val RC_SPU_SSE41_IMAGES)"; sse41_kind="no cache entry"
+if cache_has RC_SPU_SSE41_IMAGES; then
+  sse41_kind=hand-set
+  cache_has RC_SPU_SSE41_IMAGES_AUTO && [[ "$sse41_have" == "$(cache_val RC_SPU_SSE41_IMAGES_AUTO)" ]] && sse41_kind=default
+fi
+echo "build-rc: RC_SPU_SSE41_IMAGES=${sse41_have//;/,} ($sse41_kind)" >&2
+if [[ -n "${RC_SPU_SSE41_IMAGES+x}" ]]; then
+  if [[ "$RC_SPU_SSE41_IMAGES" == default && "$sse41_kind" != default ]] \
+     || [[ "$RC_SPU_SSE41_IMAGES" != default && "$sse41_have" != "${RC_SPU_SSE41_IMAGES//,/;}" ]]; then
+    echo "build-rc: RC_SPU_SSE41_IMAGES=$RC_SPU_SSE41_IMAGES requested, but the cache holds the above" >&2; exit 4
+  fi
+fi
 # Build slots across checkouts (tools/agents/slotlock.sh, private tooling): skipped when it is not there.
 SLOTS="${RC_BUILD_SLOTS:-1}"; [[ "$SLOTS" =~ ^[1-9][0-9]*$ ]] || SLOTS=1; SLOT=none; in_use=1
 if [[ -f "$ROOT/tools/agents/slotlock.sh" ]]; then

@@ -12,6 +12,9 @@ tree="${RC_P3R_TREE:-$main/work/ps3recomp-patched}"; rec="${RC_RECOMP:-$main/wor
 tmp="${TMPDIR:-/tmp}/fsstat_$$"; mkdir -p "$tmp/t/runtime/ppu"; trap 'rm -rf "$tmp"' EXIT
 cp "$tree/runtime/ppu/ppu_fs.cpp" "$tmp/t/runtime/ppu/"
 cxx="${CXX:-g++}"
+# v0.19.0 moved the dev_flash path into runtime/platform/ps3_dev_flash.c (C): compiled as C and linked in.
+extra=(); if [[ -f "$tree/runtime/platform/ps3_dev_flash.c" ]]; then
+  "${CC:-cc}" -std=gnu17 -O0 -w -I"$tree/include" -c "$tree/runtime/platform/ps3_dev_flash.c" -o "$tmp/ps3_dev_flash.o"; extra=("$tmp/ps3_dev_flash.o"); fi
 "$cxx" -std=gnu++20 -O0 -w -I"$tree/runtime/ppu" -I"$rec" -I"$tree/include" -I"$tree" -I"$tree/runtime" \
-   -DFS_SRC="\"$tmp/t/runtime/ppu/ppu_fs.cpp\"" -o "$tmp/test" "$here/test_fs_stat_times.cpp"
+   -DFS_SRC="\"$tmp/t/runtime/ppu/ppu_fs.cpp\"" -o "$tmp/test" "$here/test_fs_stat_times.cpp" "${extra[@]}"
 echo "== tree ($cxx)"; "$tmp/test"

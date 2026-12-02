@@ -127,6 +127,21 @@ for cc in "${compilers[@]}"; do
   # ---- sha256 against the system tool
   mine="$("$tmp/t" sha "$tmp/t" | cut -d' ' -f1)"; theirs="$(sha256sum "$tmp/t" | cut -d' ' -f1)"
   [[ "$mine" == "$theirs" ]] && ok || bad "sha256 differs: $mine vs $theirs"
+  # ---- printf lines whose routing word is a %s argument (patch 7132's cellPad "%s: ..." lines; exe e0b7a930 lost all
+  #      [cellPad] pad-script lines because the fast path routed the FORMAT "[cellPad] %s..." to cellPad's debug entry)
+  d="$tmp/fmtword_$cc"; mkdir -p "$d"; EXTRA_ENV=(RC_LOG_STDOUT=1)
+  run_mode "$d" fmtword "$d" >"$d/stdout.txt" 2>/dev/null; f="$(ls "$d"/logs/tods/*.log | head -1)"
+  for g in "$f" "$d/stdout.txt"; do
+    has "$g" '\[cellPad\] PAD_SCRIPT: 102 event\(s\)' fmtword-load
+    has "$g" "\\[cellPad\\] PAD_SCRIPT: anchor 1/3 '@fs:a\\.bik', 4 event" fmtword-anchor-report
+    has "$g" "\\[cellPad\\] script anchor '@fs:hud\\.gfx' fired at 50\\.0 s" fmtword-anchor-fired
+    has "$g" '\[cellPad\] script2 t=@\+5\.0s press 0x4000 for 40 polls \(at 55\.0s\)' fmtword-press
+    has "$g" '\[cellPad\] script t=1\.0s literal-split' fmtword-split
+    has "$g" '\[fiber\] S=7 deadlock seen' fmtword-fiber
+    hasnt "$g" 'hidden' fmtword-debug-still-hidden
+  done
+  EXTRA_ENV=()
+
   # ---- router levels
   "$tmp/t" route >"$tmp/route.txt"
   has "$tmp/route.txt" '^\[mfc-list\] x -> 4 tag=.mfc-list.' route-trace

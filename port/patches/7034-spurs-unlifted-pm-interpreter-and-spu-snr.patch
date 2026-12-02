@@ -25,10 +25,11 @@ ToD: every policy module of ToD is lifted (no change), it never calls write_snr 
 from GetInfo passed to any other SPU-thread syscall fails with ESRCH as 0 did.
 Host test: port/rc/tests/run_spurs_pm_interp_test.sh.
 
-diff -ruN a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
---- a/libs/spurs/cellSpurs.c	2026-11-03 21:01:47.662977053 -0600
-+++ b/libs/spurs/cellSpurs.c	2026-11-03 21:03:07.740874419 -0600
-@@ -459,6 +459,20 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 5511ef8..41ddc2f 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -488,6 +488,20 @@ static struct SpursInst {
      volatile long kernel_live; /* poll thread started */
      int           nthreads;    /* kernel threads (KZ3_SPURS_THREADS, patch 1006) */
  } s_inst[MAX_SPURS_INST];
@@ -49,7 +50,7 @@ diff -ruN a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
  static DWORD WINAPI spurs_watch_thread(LPVOID p);   /* KZ3 patch 1013 */
  /* KZ3 patch 1011: the policy-module run in progress per instance (kernel thread 0). */
  /* KZ3 patch 1047 (SPU pass 34, RE pass 70): run state per (instance, kernel thread), not per instance: with
-@@ -773,6 +787,8 @@
+@@ -841,6 +855,8 @@ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix,
            si->nspus = (u32)s_ns; } }
      memset(si->prefix, 0, sizeof(si->prefix));
      if (prefix) memcpy(si->prefix, prefix, 15);
@@ -58,9 +59,9 @@ diff -ruN a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
  
      /* Real BE instance: zero it, then the few live fields. (The global
       * workload table is NOT wiped here — the title may init several SPURS
-@@ -2083,6 +2099,14 @@
+@@ -2274,6 +2290,14 @@ typedef struct {
  } WklPm;
- static WklPm s_wkl_pm[CELL_SPURS_MAX_WORKLOAD];
+ static WklPm s_wkl_pm[SPURS_MAX_WID];
  
 +/* R&C patch 7034: an unlifted policy module runs in the interpreter (default on; RC_SPURS_PM_INTERP=0 restores the
 + * old refusal). */
@@ -73,7 +74,7 @@ diff -ruN a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
  static WklPm* spurs_resolve_pm(u32 wid)
  {
      WklPm* r = &s_wkl_pm[wid];
-@@ -2095,7 +2119,15 @@
+@@ -2286,7 +2310,15 @@ static WklPm* spurs_resolve_pm(u32 wid)
      if (r->fn)
          printf("[cellSpurs] wid=%u PM resolved (fp=0x%016llX image=%d)\n",
                 wid, (unsigned long long)fp, r->image_id);
@@ -90,7 +91,7 @@ diff -ruN a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
          printf("[cellSpurs] wid=%u PM NOT LIFTED (fp=0x%016llX size=%u) -- workload will not run\n",
                 wid, (unsigned long long)fp, w->sizePm);
          /* SPU_DUMP_MISS=<dir>: write the PM exactly as fingerprinted, like the
-@@ -4167,6 +4199,14 @@
+@@ -4363,6 +4395,14 @@ s32 cellSpursGetInfo(u64 spurs_ea, u64 info_ea)
      if (info_ea) {
          vm_write32((u32)info_ea, si ? si->nspus : 1);   /* nSpus */
          for (int o = 4; o < 0x28; o += 4) vm_write32((u32)info_ea + o, 0);
@@ -105,10 +106,11 @@ diff -ruN a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
      }
      return CELL_OK;
  }
-diff -ruN a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
---- a/runtime/spu/spurs_policy.c	2026-11-03 21:01:47.675977351 -0600
-+++ b/runtime/spu/spurs_policy.c	2026-11-03 21:02:30.431829176 -0600
-@@ -58,6 +58,93 @@
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index f8fefe9..2f6952f 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -58,6 +58,93 @@ void* spu_pm_ctx_peek(uint32_t wid, uint32_t spu_num)
  {
      return (wid < 16 && spu_num < 6) ? (void*)g_pm_ctx_tab[wid][spu_num] : NULL;
  }
@@ -202,7 +204,7 @@ diff -ruN a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
  void spu_pm_ctx_describe(void* p, char* out, int n)
  {
      spu_context* c = (spu_context*)p;
-@@ -464,7 +551,9 @@
+@@ -471,7 +558,9 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      g_kz3_pm_run_t0 = kz3_pm_run_budget_ms() ? kz3_pm_now_ms() : 0;   /* patch 1048 */
      kz3_pm_select_run_begin();                                        /* patch 1058 */
      if (g_kz3_run_ctx_hook) g_kz3_run_ctx_hook(ctx, 1, 1, wid, spu_num);   /* KZ3 patch 1081 */
@@ -212,10 +214,11 @@ diff -ruN a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
      if (g_kz3_run_ctx_hook) g_kz3_run_ctx_hook(ctx, 0, 1, wid, spu_num);   /* KZ3 patch 1081 */
      g_kz3_pm_run_t0 = 0;
      kz3_pm_select_run_end(ctx, wid);                                  /* patch 1058 */
-diff -ruN a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
---- a/runtime/syscalls/lv2_register.c	2026-11-03 21:01:47.669977214 -0600
-+++ b/runtime/syscalls/lv2_register.c	2026-11-03 21:03:07.742585928 -0600
-@@ -2383,6 +2383,11 @@
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index e3f33e4..02d2601 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -2424,6 +2424,11 @@ static int64_t sys_process_is_spu_lock_line_reservation_address(ppu_context* ctx
      return rc;
  }
  
@@ -227,8 +230,8 @@ diff -ruN a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
  /* sys_spu_thread_write_snr (sc-184): write an SPU Signal Notification Register.
   * In OR mode (spu_cfg bit 0/1) the value is ORed into the pending register;
   * in overwrite mode (default) it replaces it. The SPU reads via RdSigNotify1/2
-@@ -2397,6 +2402,10 @@
-         return -1;
+@@ -2438,6 +2443,10 @@ static int64_t sys_spu_thread_write_snr_handler(ppu_context* ctx)
+         return (int64_t)ctx->gpr[3];
      }
      spu_thread_t* t = spu_find_thread(tid);
 +    if (!t && g_spurs_snr_hook && g_spurs_snr_hook(tid, num, val) == 0) {   /* R&C patch 7034: a SPURS instance's SPU */
@@ -237,4 +240,4 @@ diff -ruN a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
 +    }
      if (!t) {
          ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005;
-         return -1;
+         return (int64_t)ctx->gpr[3];

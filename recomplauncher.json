@@ -1,36 +1,306 @@
 {
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "repo": "undecuple/qwarks-awakening",
-  "game": {
-    "kind": "iso_or_folder",
-    "label": "Your own copy of a Ratchet & Clank game for the PS3: the game's PS3_GAME folder or its disc image. The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher lists the games it knows and builds each one on your PC.",
-    "check": {
-      "ids": [
-        "BCUS98127",
-        "BCES00301",
-        "BCUS98124",
-        "BCUS98175",
-        "BCES01141",
-        "BCES01142",
-        "BCAS20200",
-        "BCJS30081",
-        "BCUS98380",
-        "BCES01594",
-        "BCES01626",
-        "BCUS99245",
-        "BCES01908",
-        "BCES01949",
-        "BCUS98282",
-        "NPUA80646"
+  "inputs": [
+    {
+      "id": "a4o",
+      "label": "Your own copy of Ratchet & Clank: All 4 One for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "BCUS98175",
+          "BCES01141",
+          "BCES01142",
+          "BCAS20200",
+          "BCJS30081"
+        ]
+      }
+    },
+    {
+      "id": "ffa",
+      "label": "Your own copy of Ratchet & Clank: Full Frontal Assault for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "BCUS98380",
+          "BCES01594",
+          "BCES01626"
+        ]
+      }
+    },
+    {
+      "id": "nexus",
+      "label": "Your own copy of Ratchet & Clank: Into the Nexus for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "BCUS99245",
+          "BCES01908",
+          "BCES01949"
+        ]
+      }
+    },
+    {
+      "id": "acit",
+      "label": "Your own copy of Ratchet & Clank Future: A Crack in Time (the US release) for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "BCUS98124"
+        ]
+      }
+    },
+    {
+      "id": "dlhd",
+      "label": "Your own copy of Ratchet: Deadlocked HD for the PS3 (the US PlayStation Store release): the installed game's folder, the one that holds PARAM.SFO and USRDIR. The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "NPUA80646"
+        ]
+      }
+    },
+    {
+      "id": "collection",
+      "label": "Your own copy of the Ratchet & Clank Collection (the US release, one disc for Ratchet & Clank 1, 2 and 3) for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "BCUS98282"
+        ]
+      }
+    },
+    {
+      "id": "qfb",
+      "label": "Your own copy of Ratchet & Clank Future: Quest for Booty (the European release) for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "BCES00301"
+        ]
+      }
+    },
+    {
+      "id": "tods",
+      "label": "Your own copy of Ratchet & Clank Future: Tools of Destruction (the US release) for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "BCUS98127"
+        ]
+      }
+    }
+  ],
+  "games": [
+    {
+      "id": "a4o",
+      "name": "Ratchet & Clank: All 4 One",
+      "inputs": [
+        "a4o"
+      ],
+      "saves": [
+        "{install}/games/a4o/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/a4o/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "ffa",
+      "name": "Ratchet & Clank: Full Frontal Assault",
+      "inputs": [
+        "ffa"
+      ],
+      "saves": [
+        "{install}/games/ffa/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/ffa/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "nexus",
+      "name": "Ratchet & Clank: Into the Nexus",
+      "inputs": [
+        "nexus"
+      ],
+      "saves": [
+        "{install}/games/nexus/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/nexus/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "acit",
+      "name": "Ratchet & Clank Future: A Crack in Time",
+      "inputs": [
+        "acit"
+      ],
+      "saves": [
+        "{install}/games/acit/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/acit/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "dlhd",
+      "name": "Ratchet: Deadlocked HD",
+      "inputs": [
+        "dlhd"
+      ],
+      "saves": [
+        "{install}/games/dlhd/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/dlhd/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "rc1",
+      "name": "Ratchet & Clank 1 (Collection)",
+      "inputs": [
+        "collection"
+      ],
+      "saves": [
+        "{install}/games/rc1/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/rc1/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "rc2",
+      "name": "Ratchet & Clank 2 (Collection)",
+      "inputs": [
+        "collection"
+      ],
+      "saves": [
+        "{install}/games/rc2/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/rc2/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "rc3",
+      "name": "Ratchet & Clank 3 (Collection)",
+      "inputs": [
+        "collection"
+      ],
+      "saves": [
+        "{install}/games/rc3/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/rc3/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "qfb",
+      "name": "Ratchet & Clank Future: Quest for Booty",
+      "inputs": [
+        "qfb"
+      ],
+      "saves": [
+        "{install}/games/qfb/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/qfb/dev_hdd0/home"
+      ]
+    },
+    {
+      "id": "tods",
+      "name": "Ratchet & Clank Future: Tools of Destruction",
+      "inputs": [
+        "tods"
+      ],
+      "saves": [
+        "{install}/games/tods/gamedata/dev_hdd0/home",
+        "{local}/qwarks-awakening/saves/tods/dev_hdd0/home"
       ]
     }
-  },
+  ],
   "start": {
     "program": [
       "Qwarks-Awakening-launcher.exe",
       "qwarks-awakening",
       "qwarks-awakening-launcher.AppImage"
     ]
+  },
+  "exit_codes": {
+    "1": "The game may have run out of memory or failed to load. Check the game log for details.",
+    "3": "The game stopped unexpectedly. Check any processor warning or launcher message first, then the game log if available.",
+    "4": "The game stopped unexpectedly. If the game window did not open, check your graphics driver and the game log.",
+    "70": "The game stopped with an error. Check the game log and any text crash report for details.",
+    "90": "The launcher could not start the game or finish its task. Check any error message it showed, and make sure the download was unpacked completely.",
+    "91": "The launcher did not recognize or could not use a launch option. Remove any extra launch options and try again.",
+    "92": "The game ended with an error. Check the game log and any text crash report for details."
   },
   "config": [
     {

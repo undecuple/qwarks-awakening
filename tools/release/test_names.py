@@ -54,7 +54,16 @@ def main():
             check(use in art, f"installer_art.py takes {use} from names.py")
     # release assets
     z = names.launcher_zip_name("1.2.3")
-    check(z == "Qwarks-Awakening-1.2.3-launcher-windows-x64.zip", "launcher_zip_name shape", )
+    check(z == "Qwarks-Awakening-1.2.3-launcher-only.zip", "launcher_zip_name shape", )
+    # RecompLauncher picks a release's Windows file by the words in its name (its developer docs, 2026-11-26): exactly
+    # one asset names Windows and x64 in a zip, the full build zip; the bare launcher zip names no system at all
+    bz = names.build_zip_name("1.2.3")
+    check(bz == "Qwarks-Awakening-1.2.3-Windows-x64.zip", "build_zip_name is the RecompLauncher shape")
+    assets = [z, bz, names.symbols_zip_name("1.2.3"), names.setup_exe_name("1.2.3"), names.linux_tar_name("1.2.3"),
+              names.linux_appimage_name("1.2.3")]
+    winzips = [a for a in assets if a.endswith(".zip") and "windows" in a.lower() and "x64" in a.lower()
+               and not any(w in a.lower() for w in ("debug", "symbols", "pdb", "source"))]
+    check(winzips == [bz], "only the build zip reads as the Windows x64 zip")
     check(names.ASSET_STEM == "-".join(names.PRODUCT.replace("'", "").split()), "ASSET_STEM is PRODUCT without the apostrophe")
     check(all(c.isalnum() or c in "-._" for c in z + names.LAUNCHER_EXE + names.launcher_zip_top("1.2.3")),
           "asset, exe and zip folder names are plain ASCII (no spaces or quotes)")

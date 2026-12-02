@@ -1,5 +1,5 @@
 /* Into the Nexus 1.01: collision-query probe (DIAGNOSTIC, default off; 2026-11-19, prison_transport fall,
- * work/coord/nexus-fall-1119/static-1119.md). No behaviour change: the overrides in nexus101_ppu_overrides.cpp call the
+ * after a static read of the lifted collision code). No behaviour change: the overrides in nexus101_ppu_overrides.cpp call the
  * lifted bodies unchanged and only read guest memory around them. Plain C so the host test can include it.
  *
  *   RC_COLLPROBE=1            one [collq] summary line per second per caller of the sync-query finaliser func_00591B88

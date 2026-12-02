@@ -2,8 +2,8 @@
 
 > Ratchet & Clank (PS3) // Unofficial PC Port (static recompilation): an unofficial fan port that turns the PS3 games into native Windows programs, built from your own copy.
 
-Status: early work, not playable yet. Version 0.4.1, a fix release: the build files that
-0.4.0 lacked for five games are back, and the games' code is new since 0.3.1 (CHANGELOG). The launcher builds the games on your PC from your own copy. Every test so far ran the
+Status: early work, not playable yet. Version 0.4.2: All 4 One runs faster and draws its
+fourth location without ghost frames, and the games' code moves to ps3recomp 0.19.0 (CHANGELOG). The launcher builds the games on your PC from your own copy. Every test so far ran the
 Windows programs under Proton on Linux; the project has not tested on Windows itself (a contributor's report of a
 native Windows build is in the status table). The current focus is Ratchet & Clank: All 4 One: a scripted new game reaches its first level, luminopolis, and runs there to the end of a 600-second run (scripted runs, 2026-11-19 and 2026-11-20); it is not in the player's control yet. Tools of Destruction, the earlier focus, was played by hand from its first level, with known bugs; its work continues in another port effort and its results stay recorded here. Nobody
 has played either through. How far each other game gets in scripted runs is in the status table. No game is

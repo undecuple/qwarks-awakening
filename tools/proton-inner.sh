@@ -12,7 +12,15 @@ if [[ -n "${RC_REAL_DISPLAY:-}" ]]; then
   export DISPLAY="$RC_REAL_DISPLAY"; XVFB=""          # user's display (proton-test.sh --real-display)
 else
   export DISPLAY=:99
-  Xvfb :99 -screen 0 "${RC_XVFB_SCREEN:-1280x720}x24" -nolisten tcp >/dev/null 2>&1 &
+  # Hosts other than NixOS (a test host, 2026-11-26, after Killzone 3 e703f4ec): nix's Xvfb looks for its GL driver only in
+  # /run/opengl-driver/lib/dri (NixOS; also hidden by that host's sandbox tmpfs on /run). Without it Xvfb starts with no GLX
+  # and the NVIDIA Vulkan driver faults in vkGetPhysicalDeviceSurfaceSupportKHR at swap-chain creation (A4O exit 3,
+  # 2026-11-26). RC_XVFB_DRI (set it to mesa's lib/dri on such a host) gives it a driver then.
+  # When /run/opengl-driver/lib/dri exists (the main PC) Xvfb starts exactly as before.
+  XENV=()
+  [[ ! -d "${RC_TEST_HOST_DRI:-/run/opengl-driver/lib/dri}" && -n "${RC_XVFB_DRI:-}" ]] \
+    && XENV=(env "LIBGL_DRIVERS_PATH=$RC_XVFB_DRI")   # RC_TEST_HOST_DRI: host test only (tools/test_proton_inner.sh)
+  "${XENV[@]}" Xvfb :99 -screen 0 "${RC_XVFB_SCREEN:-1280x720}x24" -nolisten tcp >/dev/null 2>&1 &
   XVFB=$!
   for _ in $(seq 50); do [[ -e /tmp/.X11-unix/X99 ]] && break; sleep 0.1; done
 fi
@@ -21,12 +29,16 @@ export STEAM_COMPAT_DATA_PATH="$RUN/compat"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$RUN/steam"
 export WINEDLLOVERRIDES="winepulse.drv,winealsa.drv,wineoss.drv=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export PROTON_LOG=1 PROTON_LOG_DIR="$RUN"
+# Proton writes its own log ($RUN/steam-$SteamGameId.log) and keeps a set WINEDEBUG only when SteamGameId is set; without
+# it there is no log file and WINEDEBUG becomes -all (GE-Proton11-7 proton, 2026-11-26: a test host's +seh/+loaddll never ran).
+# So a run that asks for WINEDEBUG gets SteamGameId=rcdiag (not a Steam app id: no per-game Proton fixes). Others: as before.
+[[ -n "${WINEDEBUG:-}" && -z "${SteamGameId:-}" ]] && export SteamGameId=rcdiag
 export VK_ICD_FILENAMES="${RC_VK_ICD:-/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json}"
-# Hosts other than NixOS (peach, tools/peach/peach-remote.sh, 2026-11-17): RC_VK_ICD names the distribution's ICD and
+# Hosts other than NixOS (a test host, 2026-11-17): RC_VK_ICD names the distribution's ICD and
 # RC_NO_STEAM_RUN=1 starts Proton directly with the host's libraries (steam-run's FHS tree hides /usr/lib's driver).
 SR=(steam-run); [[ "${RC_NO_STEAM_RUN:-0}" == 1 ]] && SR=()
 # Proton's script (#!/usr/bin/env python3) loads libvulkan.so.1 through ctypes: without steam-run it must run on the
-# host's Python, which searches /usr/lib; nix's python3, first on PATH in the .#peach shell, does not (peach 2026-11-18).
+# host's Python, which searches /usr/lib; nix's python3, first on PATH in a nix shell, does not (2026-11-18).
 PY=()
 if [[ "${RC_NO_STEAM_RUN:-0}" == 1 ]]; then
   PY=(/usr/bin/python3)
@@ -69,7 +81,7 @@ if [[ -e app_stdout.txt ]]; then
   echo "program started $(( SECONDS - T_LAUNCH )) s after the Proton launch (prefix setup); running ${SECS} s from here"
 else
   # Not started yet. The launcher PID ending is NOT a "never started" signal: on a new prefix ("Upgrading prefix from
-  # None") the proton launcher returns after ~5 s and the game starts after it (peach 2026-11-25 07:36, a false exit 86).
+  # None") the proton launcher returns after ~5 s and the game starts after it (a test host, 2026-11-25, a false exit 86).
   # So wait the plain SECONDS as before; no app_stdout.txt by the end = never started (exit 86 below).
   echo "program not started $(( SECONDS - T_LAUNCH )) s after the Proton launch (launcher $(kill -0 "$APP" 2>/dev/null && echo running || echo ended)); running ${SECS} s anyway"
 fi

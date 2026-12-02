@@ -1,0 +1,361 @@
+R&C patch 7135 (2026-11-30): build-stable draw selectors for the live-draw debug skip (A4O location 1 black smoke).
+
+Problem: naming the draw that paints the loc-1 black smoke blob needs a one-draw-at-a-time skip. LD_SKIP_PSO matches
+the CSV pso_key (live_legacy_pso_key), an FNV over VP ucode, FP ucode, shader control and the whole render_state_t, so
+a patch that adds a render-state field changes every key: b6bd9b887bce02bb (smoke draw 22507 of drawdump-2, exe
+e0b7a930) is absent from the next exe's CSV, and the 11-30 SKIP-PSO runs were void.
+Change (rsx_live_draw.c, new rsx_draw_skip.h; debug only, off unless set, nothing changes without the env):
+1. rsx_draw_skip.h (pure, host-tested): selector parsing, matching, per-frame NTH count and the report.
+   LD_SKIP_TEX=<hex offset>[,...]: drop draws that bind a texture at that guest offset on any enabled fragment unit.
+   LD_SKIP_FP=<hex>[,...]: drop draws whose fragment program has that hash: the structural ucode hash
+   (rsx_fp_structural_hash of the program bytes, inline constants skipped: build- and translator-independent; CSV
+   fp_hash) or the HLSL hash of the pixel shader (the P_<hash> shader-cache file name; CSV ps_hash; it changes when the
+   translator's output changes). "0x", "P_" and a P_ file name's "_<length>" tail are accepted.
+   LD_SKIP_NTH=<a>[-<b>]: on top of either, drop only the a-th..b-th match (0-based) of each frame, per selector.
+   A malformed value turns its selector off with one line. Log: "[skip] LD_SKIP_TEX armed (debug): ..." once, then
+   "[skip] tex 0x07347E80: N draws in frame F (dropped D)" / "[skip] fp <hash> (ucode|P_ hlsl): ..." per matched value
+   for the first 3 frames with a match. A dropped draw writes a CSV row with outcome skip_sel.
+2. The selectors run where LD_SKIP_PSO does (after get_pso keyed the draw, before any command is recorded).
+3. P_ hash per draw: a walker-thread table PSO key -> HLSL hash, filled in ld_pl_record (synchronous, asynchronous and
+   taken lookahead builds) and, for preloaded keys, from their pso_keys.bin record. Unknown (0, never matches): keys
+   built only by the LD_PSO_TEMPLATE prewarm, and a build still in flight.
+4. RSX_DRAW_CSV: two columns fp_hash and ps_hash before tex (tex stays last: it is free-form and holds commas).
+   Positional readers of columns after used_attr_mask must take the two new columns into account.
+Host test: port/rc/tests/run_draw_skip_test.sh (red without this patch).
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 95368be..028511b 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -240,6 +240,7 @@ static uint8_t* ld_prompt_remap_cells(const uint8_t* cur, uint32_t w, uint32_t h
+ #include "rsx_pace.h"           /* patch 2072 */
+ #include "rsx_pso_keys_hdr.h"   /* patch 2141: key file header with the translator id */
+ #include "rsx_pso_keys_rec.h"   /* R&C patch 7051: record flags (GPU-fetch records) and the per-key append */
++#include "rsx_draw_skip.h"      /* R&C patch 7135: LD_SKIP_TEX / LD_SKIP_FP / LD_SKIP_NTH */
+ #include "rsx_tex_lru.h"        /* patch 2075 */
+ #include "rsx_gpupass.h"        /* patch 2086 */
+ #include "rsx_upscale.h"        /* patch 2145: RSX_UPSCALE=fsr1 */
+@@ -9092,8 +9093,33 @@ static void ld_pl_open(void)
+ }
+ 
+ /* Walker thread, after a successful build: append the record when the key is new. */
++/* R&C patch 7135: PSO key -> HLSL hash of its pixel shader (the P_<hash> shader-cache name), for LD_SKIP_FP and the
++ * RSX_DRAW_CSV ps_hash column. Filled where a build is recorded (ld_pl_record: synchronous, asynchronous and taken
++ * lookahead builds) and, for a preloaded key, from its pso_keys.bin record. Walker thread only. Keys built by the
++ * LD_PSO_TEMPLATE prewarm alone and builds still in flight read as 0 (unknown). */
++#define LD_SKIP_PS_SLOTS 16384u
++static struct { u64 key, ps; } g_ld_skip_ps[LD_SKIP_PS_SLOTS];
++static void ld_skip_ps_note(u64 key, u64 ps)
++{
++    if (!key || !ps) return;
++    u32 h = (u32)(key ^ (key >> 29)) & (LD_SKIP_PS_SLOTS - 1u);
++    for (u32 n = 0; n < LD_SKIP_PS_SLOTS; n++, h = (h + 1u) & (LD_SKIP_PS_SLOTS - 1u))
++        if (!g_ld_skip_ps[h].key || g_ld_skip_ps[h].key == key) { g_ld_skip_ps[h].key = key; g_ld_skip_ps[h].ps = ps; return; }
++}
++static u64 ld_skip_ps_lookup(u64 key)
++{
++    if (!key) return 0;
++    u32 h = (u32)(key ^ (key >> 29)) & (LD_SKIP_PS_SLOTS - 1u);
++    for (u32 n = 0; n < LD_SKIP_PS_SLOTS && g_ld_skip_ps[h].key; n++, h = (h + 1u) & (LD_SKIP_PS_SLOTS - 1u))
++        if (g_ld_skip_ps[h].key == key) return g_ld_skip_ps[h].ps;
++    for (u32 i = 0; i < g_ld_pl.n_recs; i++)   /* a preloaded key: its record (once; then the table has it) */
++        if (g_ld_pl.recs[i].key == key) { ld_skip_ps_note(key, g_ld_pl.recs[i].ps_hash); return g_ld_pl.recs[i].ps_hash; }
++    return 0;
++}
++
+ static void ld_pl_record(u64 key, const render_state_t* rs, const rsx_vertex_layout_plan* layout, int packed, int depth)
+ {
++    ld_skip_ps_note(key, g_ld_pl_last_ps_hash);   /* R&C patch 7135 */
+     /* R&C patch 7051: the GPU-fetch variant (packed 2) is recorded too, with LD_PL_FLAG_VGPU: KZ3 2076 left it to the
+      * template prewarm, which runs only with LD_PSO_TEMPLATE, so with GPU fetch on nothing was preloaded. */
+     if (!g_ld_pl.opened || !g_ld_pl.path[0] || !ld_pl_keyset_add(key)) return;
+@@ -13991,6 +14017,25 @@ static u64 live_legacy_pso_key(void)
+     return fnv1a(&rs, sizeof(rs), key);
+ }
+ 
++/* R&C patch 7135: the current fragment program's identity, build-stable: rsx_fp_structural_hash of its ucode (inline
++ * constants skipped), 0 when the program cannot be read. The CSV fp_hash column and LD_SKIP_FP use it. */
++static u64 ld_cur_fp_hash(void)
++{
++    u32 fp_loc = 0;
++    const u32 fp_off = rsx_dsp_fragment_program(&g.rsx, &fp_loc);
++    const u8* fp_uc = guest_ptr(fp_loc, fp_off, 16);
++    if (!fp_uc) return 0;
++    const u32 fp_size = rsx_fp_program_size(fp_uc, 0x10000);
++    if (!fp_size) return 0;
++    fp_uc = guest_ptr(fp_loc, fp_off, fp_size);
++    return fp_uc ? rsx_fp_structural_hash(fp_uc, fp_size, 1469598103934665603ull) : 0;
++}
++/* ...and the HLSL hash (P_<hash>) of this draw's pipeline, when get_pso keyed this draw and the build is known. */
++static u64 ld_cur_ps_hash(void)
++{
++    return g_ld_current_pso.valid ? ld_skip_ps_lookup(g_ld_current_pso.key) : 0;
++}
++
+ /* Hash the canonical sixteen-attribute vertex stream in source occurrence
+  * order.  Compact mode may deduplicate the uploaded payload, so hashing its
+  * packed bytes directly is not comparable with the legacy replay renderer.
+@@ -14075,7 +14120,7 @@ static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
+                     "attr4_hash,attr5_hash,attr6_hash,attr7_hash,"
+                     "attr8_hash,attr9_hash,attr10_hash,attr11_hash,"
+                     "attr12_hash,attr13_hash,attr14_hash,attr15_hash,"
+-                    "active_attr_mask,used_attr_mask,tex\n");
++                    "active_attr_mask,used_attr_mask,fp_hash,ps_hash,tex\n");   /* R&C patch 7135: fp_hash, ps_hash */
+                 fprintf(stderr, "[live-diff] RSX_DRAW_CSV armed: %s\n", path);
+             } else {
+                 fprintf(stderr, "[live-diff] cannot open RSX_DRAW_CSV: %s\n",
+@@ -14287,8 +14332,9 @@ static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
+         seen_vtex, seen_vtxfmt, seen_freqdiv);
+     for (u32 attr = 0; attr < 16; attr++)
+         fprintf(file, ",%016llx", (unsigned long long)attr_hash[attr]);
+-    fprintf(file, ",0x%04X,0x%04X,",
+-            active_attr_mask, dc.layout.mask & 0xFFFFu);
++    fprintf(file, ",0x%04X,0x%04X,%016llx,%016llx,",   /* R&C patch 7135: fp_hash (ucode), ps_hash (P_ name, 0 unknown) */
++            active_attr_mask, dc.layout.mask & 0xFFFFu,
++            (unsigned long long)ld_cur_fp_hash(), (unsigned long long)ld_cur_ps_hash());
+     /* Enabled fragment texture units, so a pass that samples a surface (or an
+      * empty copy of one) is visible in the row: unit:loc:offset:fmt:WxH. */
+     for (u32 u = 0; u < 16; u++) {
+@@ -16039,6 +16085,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     const u64 draw_ib_bytes = indexed ? (u64)n_tri * sizeof(u32) : 0;
+     const u64 vb_capacity = VERT_BUFFER_SIZE;
+     if (draw_vb_bytes > vb_capacity || draw_ib_bytes > INDEX_BUFFER_SIZE) {
++        g_ld_current_pso.valid = 0;   /* R&C patch 7135: get_pso has not keyed this draw (CSV ps_hash 0) */
+         live_draw_csv_emit(prim, n_tri, "drop_vbring_oversize");
+         g_ld_stats.group_drop_ring++;
+         return;
+@@ -16260,6 +16307,39 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     { static u64 skipk = 1;
+       if (skipk == 1) { const char* e = getenv("LD_SKIP_PSO"); skipk = e ? _strtoui64(e, 0, 16) : 0; }
+       if (skipk && live_legacy_pso_key() == skipk) return; }
++    /* R&C patch 7135: build-stable selectors (rsx_draw_skip.h). LD_SKIP_TEX=<hex offset>[,...] drops draws that bind
++     * a texture at that offset on an enabled unit, LD_SKIP_FP=<hex>[,...] draws whose fragment program has that
++     * structural ucode hash (CSV fp_hash) or P_ HLSL hash (CSV ps_hash), LD_SKIP_NTH=<a>[-<b>] only the a..b-th match
++     * (0-based) of each frame. "[skip] ... N draws in frame F" for the first 3 frames with a match. Debug only. */
++    { static int sk_init; static rsx_skip_sel sk_tex, sk_fp;
++      if (!sk_init) {
++          sk_init = 1;
++          rsx_skip_init(&sk_tex, "tex", "LD_SKIP_TEX", getenv("LD_SKIP_TEX"), getenv("LD_SKIP_NTH"), stderr);
++          rsx_skip_init(&sk_fp, "fp", "LD_SKIP_FP", getenv("LD_SKIP_FP"), getenv("LD_SKIP_NTH"), stderr);
++      }
++      if (sk_tex.n | sk_fp.n) {
++          int drop = 0;
++          if (sk_tex.n) {
++              rsx_skip_frame(&sk_tex, g_ld_frames, stderr);
++              u32 offs[16], en = 0;
++              for (u32 u = 0; u < 16; u++) {
++                  rsx_dsp_texture st; rsx_dsp_get_texture(&g.rsx, u, &st);
++                  offs[u] = st.offset;
++                  if (st.enabled) en |= 1u << u;
++              }
++              drop |= rsx_skip_take(&sk_tex, rsx_skip_tex_match(&sk_tex, offs, en), 0);
++          }
++          if (sk_fp.n) {
++              rsx_skip_frame(&sk_fp, g_ld_frames, stderr);
++              uint32_t how = 0;
++              const int i = rsx_skip_fp_match(&sk_fp, ld_cur_fp_hash(), ld_cur_ps_hash(), &how);
++              drop |= rsx_skip_take(&sk_fp, i, how);
++          }
++          if (drop) {
++              live_draw_csv_emit(prim, n_tri, "skip_sel");
++              return;
++          }
++      } }
+     /* MRT: colour targets B..D, resolved (and created) here, before any of
+      * this draw's commands are recorded. They share A's format and clip. */
+     u32 mrt[4] = { target, 0, 0, 0 };
+diff --git a/libs/video/rsx_draw_skip.h b/libs/video/rsx_draw_skip.h
+new file mode 100644
+index 0000000..4432cce
+--- /dev/null
++++ b/libs/video/rsx_draw_skip.h
+@@ -0,0 +1,189 @@
++/* R&C patch 7135: build-stable draw selectors for the live-draw debug skip (pure, host-tested in
++ * port/rc/tests/test_draw_skip.c).
++ *
++ * LD_SKIP_PSO matches the CSV pso_key, a hash that folds in render_state_t: any patch that adds a state field changes
++ * every key, so a key read from one exe's CSV names nothing in the next exe. These selectors name a draw by what the
++ * game bound instead:
++ *   LD_SKIP_TEX=<hex offset>[,...]  a draw that binds a texture at that guest offset on any enabled fragment unit;
++ *   LD_SKIP_FP=<hex>[,...]          a draw whose fragment program has that hash: the structural ucode hash (the
++ *                                   CSV fp_hash column: rsx_fp_structural_hash of the program bytes, inline
++ *                                   constants skipped; build- and translator-independent) or the HLSL hash of its
++ *                                   pixel shader (the CSV ps_hash column = the P_<hash> shader-cache file name;
++ *                                   it changes when the translator changes). "P_", "0x" and a P_ file name's
++ *                                   "_<length>" tail are accepted;
++ *   LD_SKIP_NTH=<a>[-<b>]           on top of either: drop only the a-th..b-th match (0-based) of each frame,
++ *                                   counted per selector (a draw that matches both is dropped when either drops it).
++ * Debug only, off unless set. Up to RSX_SKIP_MAX values per selector. */
++#ifndef RSX_DRAW_SKIP_H
++#define RSX_DRAW_SKIP_H
++
++#include <ctype.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define RSX_SKIP_MAX 16u
++#define RSX_SKIP_REPORT_FRAMES 3u
++#define RSX_SKIP_BY_UCODE 1u   /* an fp value matched the structural ucode hash */
++#define RSX_SKIP_BY_HLSL  2u   /* an fp value matched the P_ HLSL hash */
++
++typedef struct {
++    const char* kind;                  /* "tex" or "fp" (log lines) */
++    uint64_t v[RSX_SKIP_MAX];
++    uint32_t n;                        /* 0 = off */
++    int nth_on;
++    uint32_t nth_lo, nth_hi;
++    int have_frame;
++    uint32_t frame;                    /* the frame the counters below belong to */
++    uint32_t matches;                  /* this frame, all values: the LD_SKIP_NTH position */
++    uint32_t hits[RSX_SKIP_MAX], drops[RSX_SKIP_MAX], how[RSX_SKIP_MAX];
++    uint32_t reported;                 /* frames reported so far (at most RSX_SKIP_REPORT_FRAMES) */
++} rsx_skip_sel;
++
++/* "7347E80,0x9E1E280,P_83E4CD173EE23103_00001A2B" -> values. Returns the count, 0 for unset or empty, -1 for a
++ * malformed list (a non-hex token, more than 16 digits, more than max values). */
++static inline int rsx_skip_parse_list(const char* s, uint64_t* out, uint32_t max)
++{
++    if (!s) return 0;
++    uint32_t n = 0;
++    const char* p = s;
++    for (;;) {
++        while (*p == ' ' || *p == ',') p++;
++        if (!*p) break;
++        if ((p[0] == 'P' || p[0] == 'p') && p[1] == '_') p += 2;
++        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
++        const char* q = p;
++        uint64_t v = 0;
++        while (isxdigit((unsigned char)*q)) {
++            const int c = (unsigned char)*q;
++            v = (v << 4) | (uint64_t)(isdigit(c) ? c - '0' : (tolower(c) - 'a' + 10));
++            q++;
++        }
++        if (q == p || q - p > 16) return -1;
++        if (*q == '_') {   /* a shader-cache file name's _<length> tail */
++            q++;
++            while (isxdigit((unsigned char)*q)) q++;
++        }
++        if (*q && *q != ',' && *q != ' ') return -1;
++        if (n >= max) return -1;
++        out[n++] = v;
++        p = q;
++    }
++    return (int)n;
++}
++
++/* "<a>" or "<a>-<b>" (decimal, a <= b). Returns 1 when set, 0 for unset or empty, -1 when malformed. */
++static inline int rsx_skip_parse_range(const char* s, uint32_t* lo, uint32_t* hi)
++{
++    if (!s || !*s) return 0;
++    if (!isdigit((unsigned char)*s)) return -1;
++    char* e = NULL;
++    const unsigned long a = strtoul(s, &e, 10);
++    unsigned long b = a;
++    if (*e == '-') {
++        const char* f = e + 1;
++        if (!isdigit((unsigned char)*f)) return -1;
++        b = strtoul(f, &e, 10);
++    }
++    if (*e || b < a || b > 0xFFFFFFFFul) return -1;
++    *lo = (uint32_t)a;
++    *hi = (uint32_t)b;
++    return 1;
++}
++
++/* Arm one selector from its env values. A malformed value turns it off with one line; an armed one says so once. */
++static inline void rsx_skip_init(rsx_skip_sel* s, const char* kind, const char* env_name, const char* list,
++                                 const char* nth, FILE* log)
++{
++    memset(s, 0, sizeof *s);
++    s->kind = kind;
++    const int n = rsx_skip_parse_list(list, s->v, RSX_SKIP_MAX);
++    if (n < 0) {
++        if (log) fprintf(log, "[skip] %s='%s' cannot be parsed (hex values, comma-separated, at most %u): off\n",
++                         env_name, list, RSX_SKIP_MAX);
++        return;
++    }
++    if (n == 0) return;
++    const int r = rsx_skip_parse_range(nth, &s->nth_lo, &s->nth_hi);
++    if (r < 0) {
++        if (log) fprintf(log, "[skip] LD_SKIP_NTH='%s' cannot be parsed (<a> or <a>-<b>, 0-based): %s off\n",
++                         nth, env_name);
++        return;
++    }
++    s->nth_on = r == 1;
++    s->n = (uint32_t)n;
++    if (log) {
++        fprintf(log, "[skip] %s armed (debug):", env_name);
++        for (uint32_t i = 0; i < s->n; i++) fprintf(log, " %s%llX", i ? "," : "", (unsigned long long)s->v[i]);
++        if (s->nth_on) fprintf(log, ", matches %u-%u of each frame\n", s->nth_lo, s->nth_hi);
++        else fprintf(log, ", every match\n");
++        fflush(log);
++    }
++}
++
++/* Call once per draw before matching: on a new frame, report the previous one (first RSX_SKIP_REPORT_FRAMES frames
++ * with a match: one line per matched value) and reset the per-frame counters. */
++static inline void rsx_skip_frame(rsx_skip_sel* s, uint32_t frame, FILE* log)
++{
++    if (s->have_frame && frame == s->frame) return;
++    if (s->have_frame && s->matches && s->reported < RSX_SKIP_REPORT_FRAMES) {
++        s->reported++;
++        for (uint32_t i = 0; i < s->n; i++) {
++            if (!s->hits[i]) continue;
++            if (log) {
++                if (!s->how[i])   /* tex (fp matches always carry how) */
++                    fprintf(log, "[skip] %s 0x%08llX: %u draws in frame %u (dropped %u)\n", s->kind,
++                            (unsigned long long)s->v[i], s->hits[i], s->frame, s->drops[i]);
++                else
++                    fprintf(log, "[skip] %s %016llX (%s): %u draws in frame %u (dropped %u)\n", s->kind,
++                            (unsigned long long)s->v[i],
++                            s->how[i] == RSX_SKIP_BY_UCODE ? "ucode" : s->how[i] == RSX_SKIP_BY_HLSL ? "P_ hlsl"
++                                                                                                   : "ucode+P_",
++                            s->hits[i], s->frame, s->drops[i]);
++            }
++        }
++        if (log) fflush(log);
++    }
++    s->have_frame = 1;
++    s->frame = frame;
++    s->matches = 0;
++    memset(s->hits, 0, sizeof s->hits);
++    memset(s->drops, 0, sizeof s->drops);
++    memset(s->how, 0, sizeof s->how);
++}
++
++/* The first value that an enabled unit binds (offset[u] for each set bit of enabled_mask, 16 units), or -1. */
++static inline int rsx_skip_tex_match(const rsx_skip_sel* s, const uint32_t offset[16], uint32_t enabled_mask)
++{
++    for (uint32_t i = 0; i < s->n; i++)
++        for (uint32_t u = 0; u < 16; u++)
++            if (((enabled_mask >> u) & 1u) && (uint64_t)offset[u] == s->v[i]) return (int)i;
++    return -1;
++}
++
++/* The first value equal to the ucode hash or the HLSL hash (0 = unknown, never matches), or -1. *how gets
++ * RSX_SKIP_BY_UCODE / RSX_SKIP_BY_HLSL. */
++static inline int rsx_skip_fp_match(const rsx_skip_sel* s, uint64_t ucode_hash, uint64_t hlsl_hash, uint32_t* how)
++{
++    for (uint32_t i = 0; i < s->n; i++) {
++        const uint32_t h = (ucode_hash && ucode_hash == s->v[i] ? RSX_SKIP_BY_UCODE : 0u) |
++                           (hlsl_hash && hlsl_hash == s->v[i] ? RSX_SKIP_BY_HLSL : 0u);
++        if (h) { if (how) *how = h; return (int)i; }
++    }
++    return -1;
++}
++
++/* Count a match of value i (how: 0 for tex) and say whether LD_SKIP_NTH lets this one be dropped. */
++static inline int rsx_skip_take(rsx_skip_sel* s, int i, uint32_t how)
++{
++    if (i < 0 || (uint32_t)i >= s->n) return 0;
++    const uint32_t pos = s->matches++;
++    s->hits[i]++;
++    s->how[i] |= how;
++    const int drop = !s->nth_on || (pos >= s->nth_lo && pos <= s->nth_hi);
++    if (drop) s->drops[i]++;
++    return drop;
++}
++
++#endif /* RSX_DRAW_SKIP_H */

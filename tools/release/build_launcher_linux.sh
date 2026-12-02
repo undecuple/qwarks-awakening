@@ -13,6 +13,7 @@
 #   CMAKE       cmake program (default: the pinned cmake-linux tree, else cmake on PATH)
 #   NINJA       ninja program (default: the pinned ninja-linux tree, else ninja on PATH)
 #   CXX / CC    the system compiler (default g++ / gcc)
+#   MINGW_CC    C compiler for the Windows process waiter (default x86_64-w64-mingw32-gcc)
 #   LAUNCHER_RELEASE_API  the GitHub releases API address compiled in for the opt-in "check for new releases"
 #               (default: names.py REPO_API)
 # Needs third_party/imgui and the X11, Wayland, xkbcommon, EGL/GL, D-Bus and udev development headers (release.yml's
@@ -30,12 +31,15 @@ CMAKE="${CMAKE:-$( [[ -x $TREES/cmake-linux/bin/cmake ]] && echo "$TREES/cmake-l
 NINJA="${NINJA:-$( [[ -x $TREES/ninja-linux/ninja ]] && echo "$TREES/ninja-linux/ninja" || command -v ninja || echo ninja)}"
 CC="${CC:-gcc}"
 CXX="${CXX:-g++}"
+MINGW_CC="${MINGW_CC:-x86_64-w64-mingw32-gcc}"
 API="${LAUNCHER_RELEASE_API:-$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import names; print(names.REPO_API)' "$ROOT/tools/release")}"
 [[ "$(uname -s)" == Linux ]] || { echo "build_launcher_linux: Linux only" >&2; exit 1; }
 [[ -f "$SDL3_SRC/CMakeLists.txt" && -f "$SDL3_SRC/LICENSE.txt" ]] \
   || { echo "build_launcher_linux: no SDL3 source in $SDL3_SRC (fetch_toolchain.py --only sdl3-source)" >&2; exit 1; }
 [[ -f "$ROOT/third_party/imgui/imgui.cpp" ]] \
   || { echo "build_launcher_linux: third_party/imgui is empty (git submodule update --init third_party/imgui)" >&2; exit 1; }
+command -v "$MINGW_CC" >/dev/null \
+  || { echo "build_launcher_linux: no $MINGW_CC (see linux-build-packages.txt)" >&2; exit 1; }
 "$CMAKE" --version | sed -n 1p
 "$CXX" --version | sed -n 1p
 ldd --version | sed -n 1p
@@ -66,6 +70,8 @@ map="-ffile-prefix-map=$ROOT=. -ffile-prefix-map=$SDL3_SRC=sdl3 -ffile-prefix-ma
   -DLAUNCHER_LINUX_RELEASE=ON -DLAUNCHER_RELEASE_API="$API" -DLAUNCHER_FONT_DIR=fonts
 "$CMAKE" --build "$OUT/launcher-build"
 cp "$OUT/launcher-build/launcher" "$OUT/qwarks-awakening"
+# Linux direct play needs an actual Windows child wait inside the compatibility environment.
+"$MINGW_CC" -Wall -Wextra -O2 -static -s -municode -Wl,--no-insert-timestamp "$ROOT/launcher/src/game_wait.c" -o "$OUT/game-wait.exe"
 # The program loads <exe dir>/fonts (LAUNCHER_FONT_DIR): stage them so the build output runs where it is built (the
 # navigation test and a developer run it from here; pack_linux.py/pack_appimage.py take launcher/fonts themselves).
 # 2026-11-25: without them the CI navigation test failed 38 of 43 checks ("cannot load font fonts/...").

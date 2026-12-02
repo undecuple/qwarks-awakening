@@ -1,7 +1,10 @@
 <div align="center">
 
-<img src="assets/banner.png" srcset="assets/banner@2x.png 2x" width="1280"
-     alt="Qwark's Awakening. Ratchet &amp; Clank (PS3) // Unofficial PC Port (static recompilation), built on your PC from your own game">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner.png, assets/banner@2x.png 2x">
+  <img src="assets/banner.webp" srcset="assets/banner@2x.webp 2x" width="1280"
+       alt="Qwark's Awakening. Ratchet &amp; Clank (PS3) // Unofficial PC Port (static recompilation), built on your PC from your own game">
+</picture>
 
 # Qwark's Awakening
 
@@ -31,8 +34,8 @@
 *Qwark's Awakening* is a fan project's name, after a character from the series. It is not official and not
 affiliated with or endorsed by Sony Interactive Entertainment or Insomniac Games.
 
-**Status: early work, not playable yet.** Version <!-- version -->0.4.1<!-- /version -->, a fix release: the build files that
-0.4.0 lacked for five games are back, and the games' code is new since 0.3.1 ([CHANGELOG](CHANGELOG.md)). The launcher builds the games on your PC from your own copy. Every test so far ran the
+**Status: early work, not playable yet.** Version <!-- version -->0.4.2<!-- /version -->: *All 4 One* runs faster and draws its
+fourth location without ghost frames, and the games' code moves to ps3recomp 0.19.0 ([CHANGELOG](CHANGELOG.md)). The launcher builds the games on your PC from your own copy. Every test so far ran the
 Windows programs under Proton on Linux; the project has not tested on Windows itself (a contributor's report of a
 native Windows build is in the [status table](#status)). The current focus is *Ratchet & Clank: All 4 One*: a scripted new game reaches its first level, luminopolis, and runs there to the end of a 600-second run (scripted runs, 2026-11-19 and 2026-11-20); it is not in the player's control yet. *Tools of Destruction*, the earlier focus, was played by hand from its first level, with known bugs; its work continues in another port effort and its results stay recorded here. Nobody
 has played either through. How far each other game gets in scripted runs is in the [status table](#status). No game is
@@ -72,7 +75,7 @@ compiler come with it; nothing else needs to be installed.
 | **Windows** | Windows 10 or 11, 64-bit | Not tested on Windows itself; tested under Proton on Linux |
 | **Linux** | x86-64 with glibc 2.34 or newer, Python 3.10 or newer and a 64-bit Vulkan driver | The launcher runs natively (Linux download, or built from source) and starts each game through Proton. The download was installed, started and removed in an Ubuntu 22.04 container (2026-11-16); on NixOS the download built *Tools of Destruction* and started it to its title screen (2026-11-17): [docs/LINUX.md](docs/LINUX.md) |
 | **GPU** | Direct3D 12 | Tested only on an NVIDIA GeForce RTX 4060 |
-| **CPU and memory** | x86-64; 16 GB of memory to build | Tested only on an Intel Core i7-12700KF |
+| **CPU and memory** | x86-64 with SSE4.1 for every game; 16 GB of memory to build | Tested only on an Intel Core i7-12700KF. If SSE4.1 is missing, the Windows program shows a processor warning and exits with code 3 before starting the game. |
 | **Disk** | The install, plus several GB for each game you build | The setup download is about 100 MB; the space a build needs is not measured yet |
 
 | Game | Title IDs whose program the launcher accepts (region) | Update |
@@ -135,10 +138,21 @@ games' settings. Both answers default to No.
 | "Last build did not finish" | The reason is shown under it. The build log is `build\firstrun\<game id>\firstrun.log` in the install folder. |
 | "Another game is being built. Wait for it to finish, then try again." | One build runs at a time. |
 | "Could not start the game", or the game window closes at once | The game's log and any crash report are in `logs\` beside the game's program, under `games\<game id>\` in the install folder. |
+| Game exit code 0 | A clean window close or quit can return 0; the game can also return its own status. If it closed unexpectedly, check the last lines of the game log at the location above. |
+| Game exit code 1 | The port could not reserve memory or load the game program, or the game returned this status. Check the last log lines: for a memory error, close other programs and retry; for a load error, check whether the build finished. |
+| Game exit code 2 | The game program was started without the path to its game executable data. Start it with the launcher's **Play** button. The game can also return this status; check the log if it was started through the launcher. |
+| Game exit code 3 | A processor warning naming SSE4.1 means the CPU lacks a required feature; this check happens before the game log opens. Without that warning, check the last lines of the game log at the location above: `window-close shutdown did not finish` after closing or quitting means shutdown hung. An abort or uncaught error can also stop the program; look for `[abort-trap]` in captured output, if available ([Linux logs](docs/LINUX.md#logs-and-troubleshooting)). A stuck game call can also return 3 in builds without fatal-error logging (normally it returns 70). On Linux without GLX, see [Known issues](docs/KNOWN_ISSUES.md#exit-code-3-on-linux-with-a-headless-x-server). The code alone does not identify the cause. |
+| Game exit code 4 | The game window or Direct3D 12 renderer could not start, including the fallback renderer if tried. Check the graphics driver and the last game log lines. |
+| Game exit code 5 | The game's starting function returned unexpectedly without a normal quit status. Check the last game log lines and any crash report. The game can also return this status itself. |
+| Game exit code 70 | Fatal error: check the game log and text crash report at the location above for the reason, such as a stuck game call. The game can also return this status itself. |
+| Another game exit code | The game can pass its own exit status through, or Windows/Wine can end the process after a crash. Include the code and the last game log lines when reporting it. |
 | "No controller found." | Connect the pad and press any button; the list updates by itself. |
 
-Logs have your user name and home folder removed, so you can attach them to an
-[issue](https://github.com/undecuple/qwarks-awakening/issues/new/choose) as they are. To build from source instead,
+The game logger redacts recognised user-folder and absolute-path patterns in game logs and text crash reports.
+The build log, `firstrun.log`, replaces recognised home folders and account names with placeholders while keeping the
+path structure below the home folder. Captured Proton output can still contain full paths.
+Check any log or report for personal information before attaching it to an [issue](https://github.com/undecuple/qwarks-awakening/issues/new/choose).
+To build from source instead,
 follow [docs/BUILDING.md](docs/BUILDING.md) (native Windows or Linux with Nix).
 
 <p align="center"><img src="assets/divider-grid.png" width="900" alt=""></p>

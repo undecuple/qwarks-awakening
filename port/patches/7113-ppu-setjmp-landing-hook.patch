@@ -2,7 +2,7 @@ R&C patch 7113: a landing hook for the setjmp host frames (patch 1116), for a ti
 
 ppu_sj_landed (runtime/ppu/ppu_setjmp_rt.inc) logs `[ljmp] caught status=N` for the first 64 landings and every 1000th,
 and nothing more: Full Frontal Assault 1.05 caught 1000-1999 Lua errors at its luaD_pcall site 0x0080DE98 when it
-opened phoenix_ph1 (run ls-ffa-newgame-1119-203122, 238 s), all status 3 (LUA_ERRSYNTAX: lua_load failed), and the
+opened phoenix_ph1 (a new-game run on 2026-11-19, at 238 s), all status 3 (LUA_ERRSYNTAX: lua_load failed), and the
 message the parser left at L->top - 1 was never printed. The text is title data (Lua's layout differs per game), so
 the runtime only gives the title a call: `ppu_sj_landed_fn(ctx, site, status)`, a function pointer, NULL by default
 (no change then), called at every landing after the dispatch-depth / vcall-sp counters are restored, with the guest

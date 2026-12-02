@@ -6,7 +6,7 @@
 # No game run, no GPU. Same shape as run_acit_lua_ljmp_test.sh.
 #   nix develop .#re --command tools/sandbox.sh -- port/rc/tests/run_qfb_lua_ljmp_test.sh
 # Lifted code: RC_RECOMP (default: this checkout's work/recomp/qfb, else the main checkout's) when it was lifted with the rows (it
-# has PPU_SJ_CALL); otherwise a seed lift of the 7 functions with this checkout's overrides file into work/tests/qfb-ljmp-lift
+# has PPU_SJ_CALL); otherwise a seed lift of the 7 functions with this checkout's overrides file into work/ljmp-lift/qfb
 # (needs the decrypted ELF, its analysis and work/ps3recomp-patched; seconds, reused while the overrides file and lifter are unchanged).
 # Runs "on" (must PASS) and "off" (KZ3_LJMP=0, must reproduce the no-handler exit: null reads 0x11/0x28, NULL call, exit(1)).
 set -euo pipefail
@@ -19,7 +19,7 @@ rec="${RC_RECOMP:-$root/work/recomp/qfb}"; [[ -d "$rec" ]] || rec="$main/work/re
 if ! grep -qs 'PPU_SJ_CALL(ctx, func_00725328' "$rec"/ppu_recomp_0*.cpp; then
   elf="$main/work/bin/qfb/EBOOT.elf"; an="$main/work/analysis/qfb"; pt="$(dirname "$(dirname "$p3r")")"
   [[ -f "$elf" && -f "$an/EBOOT.imports.json" ]] || { echo "SKIP: $rec has no setjmp rows and no ELF/analysis to lift"; exit 0; }
-  rec="$root/work/tests/qfb-ljmp-lift"
+  rec="$root/work/ljmp-lift/qfb"
   stamp="$(cat "$ovr" "$pt/tools/ppu_lifter.py" | sha256sum | cut -c1-16)"
   if [[ "$(cat "$rec/.stamp" 2>/dev/null)" != "$stamp" ]]; then
     mkdir -p "$rec"

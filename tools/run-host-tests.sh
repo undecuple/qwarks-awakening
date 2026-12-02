@@ -16,9 +16,17 @@
 #
 # Left out on purpose (the ledger is at the end of tools/host-tests.txt): tests that need game data or lifted game code,
 # or a tree the CI step does not build, or that are not pass/fail checks.
+#
+#   tools/run-host-tests.sh --add PATH "what it tests"   add a host test: appends PATH to the list, inserts its row in
+#                                                        docs/code-map/build-and-test.md s.8 and rewrites the counts the
+#                                                        docs quote (python3 tools/statuslog.py add-test; runs no test)
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+if [[ "${1:-}" == --add ]]; then
+  [[ $# -eq 3 ]] || { echo 'usage: tools/run-host-tests.sh --add PATH "what it tests"' >&2; exit 2; }
+  exec python3 -I tools/statuslog.py add-test "$2" "$3" --root "$ROOT"
+fi
 verbose=0; [[ "${1:-}" == -v ]] && { verbose=1; shift; }
 LIST="${1:-tools/host-tests.txt}"
 TMO="${RC_HOST_TESTS_TIMEOUT:-600}"

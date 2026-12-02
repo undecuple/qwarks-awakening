@@ -5,7 +5,7 @@ paths joined into one argument with the apostrophes gone). No game data, no Wind
 
     python3 -I tools/release/test_rsp_quoting.py
 
-Background (2026-11-23, work/coord/preplan-1123/link44/repro.md): on a Windows host CMake's Ninja generator writes the
+Background (2026-11-23, reproduced on a Windows host): on a Windows host CMake's Ninja generator writes the
 link .rsp with Ninja's Win32 escaping (objects on one line, "..." only around a path with a space or '"'); a Linux host
 writes POSIX-shell quoting ('..'\\''..'). The clang driver reads @files with GNU rules unless given
 --rsp-quoting=windows, whatever the host. So cmake/llvm-mingw.cmake must add the flag on a Windows host and only there.

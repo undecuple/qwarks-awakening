@@ -7,7 +7,7 @@ author, MIT). The release tools take their names from here; public/README.md car
 # port/rc/CMakeLists.txt project VERSION (the exe; tools/build-rc.sh checks RC_RELEASE_TAG against it) and
 # CITATION.cff version. tools/release/bump_version.py edits them together; --agree checks. A release tag must be
 # "v" + VERSION (the release workflow refuses any other).
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 # The game the setup accepts (tools/lift.sh lifts this EBOOT): Tools of Destruction, US disc, PARAM.SFO VERSION
 # 02.00, no update. The recomp card (.recomp.json) original.serial / revision repeat these.
 SERIAL = "BCUS98127"
@@ -33,8 +33,10 @@ LAUNCHER_EXE = "Qwarks-Awakening-launcher.exe"      # the launcher's name inside
 
 
 def launcher_zip_name(version):
-    """The launcher's release asset: Qwarks-Awakening-<version>-launcher-windows-x64.zip (listed in SHA256SUMS)."""
-    return f"{ASSET_STEM}-{version}-launcher-windows-x64.zip"
+    """The bare launcher's release asset: Qwarks-Awakening-<version>-launcher-only.zip (listed in SHA256SUMS). 2026-11-26
+    (RecompLauncher review): no system/processor words in its name, so RecompLauncher, which picks the Windows file
+    of a release by those words, takes the full build zip (build_zip_name) and never this one."""
+    return f"{ASSET_STEM}-{version}-launcher-only.zip"
 
 
 def launcher_zip_top(version):
@@ -51,8 +53,10 @@ REPO_API = f"https://api.github.com/repos/{OWNER}/{REPO_SLUG}"   # the opt-in "c
 
 
 def build_zip_name(version):
-    """The full build download: Qwarks-Awakening-<version>-build-windows-x64.zip (listed in SHA256SUMS)."""
-    return f"{ASSET_STEM}-{version}-build-windows-x64.zip"
+    """The full build download: Qwarks-Awakening-<version>-Windows-x64.zip (listed in SHA256SUMS). 2026-11-26
+    (RecompLauncher review): the one release file named for Windows x64, the shape RecompLauncher's docs ask for
+    (`MyRecomp-v1.2.0-Windows-x64.zip`); was ...-build-windows-x64.zip up to 0.4.1."""
+    return f"{ASSET_STEM}-{version}-Windows-x64.zip"
 
 
 def build_zip_top(version):

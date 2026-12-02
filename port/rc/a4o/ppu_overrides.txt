@@ -1,5 +1,5 @@
 # port/rc/a4o/ppu_overrides.txt (ps3recomp ppu_lifter.py --overrides, patch 1018; setjmp/longjmp rows: patch 1116).
-# All 4 One 1.03 (BCUS98175). No host-replaced functions yet (a bare 8-digit address line would be one).
+# All 4 One 1.03 (BCUS98175). Host wrappers (bare 8-digit address lines) are in port/rc/a4o/a4o_ppu_overrides.cpp.
 #
 # Guest setjmp/longjmp host frames, as A Crack in Time 1.20 (port/rc/acit120/ppu_overrides.txt): without them a caught
 # Lua 5.1 error returns from longjmp into luaD_throw and ends the process (exit(1)). 2026-11-03.
@@ -8,3 +8,7 @@
 # checked yet. The first boot's "[ljmp] caught" lines confirm them.
 setjmp 00A65840 status=0x220   # libc setjmp
 longjmp 00A65964               # libc longjmp
+#
+# fps plan S0e (2026-11-24, RC_JOBWAIT_TRACE=1, diagnostic, default off): wrapper that times the ig job-completion wait
+# and keys it by job handle; the lifted body does the wait (a4o_ppu_overrides.cpp).
+007733F0                       # ig job-completion wait (usleep poll at lr 0x7735A0)

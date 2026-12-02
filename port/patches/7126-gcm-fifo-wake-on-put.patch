@@ -1,0 +1,73 @@
+R&C patch 7126 (fps plan S2, 2026-11-24, default off): RC_FIFO_WAKE=1 kicks the FIFO walker when the guest moves put.
+
+Why: the frame thread (port/rc/main.cpp frame_clock) found new commands only on its next Sleep(4) pass; the kick event
+(cellGcm_fifo_kick_event) was signalled only by a dry ref poll and waited on by nobody. Measured: the walker idles
+8-16 ms per heavy A4O frame between kicks (a 2026-11-24 A4O run).
+What: under RC_FIFO_WAKE=1 cellGcmInit arms the patch 7116 put hook (as GCM_PUT_SNAP / GCM_PUT_TRACE do) and
+gcm_note_ppu_put sets the kick event when put moves. The R&C glue (port/rc/main.cpp, same switch) waits on the event
+with 4 ms as the timeout instead of Sleep(4); the 16 ms tick, flips and presents keep their cadence.
+ASSUMPTION: the hook runs just before the guest's store lands; the walker's wake-up takes longer than that store, so it
+reads the new put. A walker that reads the old put waits for the next kick or the 4 ms timeout (the old behaviour):
+latency only, never correctness. Log: "[gcm-wake] RC_FIFO_WAKE: first put move woke the walker" once.
+Not run in the game yet: plan.json a4o step save-luminopolis-fifowake against save-luminopolis; the 30-fps menus must
+stay at 30.0.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 7f6447f..57df7c3 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -234,6 +234,8 @@ static void gcm_put_snap_forget(void);
+ static void gcm_put_snap_summary(const char* when);
+ static void gcm_put_snap_at_exit(void);
+ static long gcm_put_trace_cap(void);   /* R&C patch 7118 */
++static int  gcm_fifo_wake(void);       /* R&C patch 7126 */
++static void gcm_fifo_wake_on_put(void);
+ 
+ static u16 s_io_address_table[65536];
+ static u16 s_ea_address_table[65536];
+@@ -627,7 +629,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+     /* R&C patch 7116: hook the guest's put store (gcm_note_ppu_put). Patch 7118: GCM_PUT_TRACE arms it too, also
+      * with GCM_PUT_SNAP=0 (trace only, nothing kept). */
+     gcm_put_snap_forget();
+-    if (gcm_put_snap_mode() || gcm_put_trace_cap()) {
++    if (gcm_put_snap_mode() || gcm_put_trace_cap() || gcm_fifo_wake()) {   /* R&C patch 7126: RC_FIFO_WAKE too */
+         g_gcm_put_ea = GCM_CONTROL_GUEST_ADDR + 0;
+         g_gcm_put_hook = gcm_note_ppu_put;
+         static int once = 0;
+@@ -1138,6 +1140,7 @@ void gcm_note_ppu_put(u32 new_put)   /* guest thread, from vm_write32 / vm_write
+     __atomic_add_fetch(&s_put_snap_hook, 1, __ATOMIC_RELAXED);
+     const u32 old_put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0) & ~3u;
+     gcm_put_trace(old_put, new_put);   /* R&C patch 7118 */
++    if ((new_put & ~3u) != old_put && gcm_fifo_wake()) gcm_fifo_wake_on_put();   /* R&C patch 7126 */
+     if (!gcm_put_snap_mode()) return;
+     if ((new_put & ~3u) == old_put) return;
+     if (vm_read32(GCM_CONTROL_GUEST_ADDR + 4) != old_put) return;   /* walker not parked at the old put */
+@@ -2336,6 +2339,28 @@ void* cellGcm_fifo_kick_event(void)
+     if (!s_gcm_kick_ev) s_gcm_kick_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+     return (void*)s_gcm_kick_ev;
+ }
++/* R&C patch 7126: RC_FIFO_WAKE=1 also kicks the walker when the guest moves put (the 7116 put hook, armed for it in
++ * cellGcmInit). Without it the frame thread found new commands only on its next Sleep(4) pass (port/rc/main.cpp waits
++ * on this event with 4 ms as the timeout under the same switch). The hook runs just BEFORE the guest's store lands;
++ * ASSUMPTION: the walker's wake-up (an event wait, tens of microseconds under Wine) takes longer than the store, so the
++ * walker reads the new put. A walker that still reads the old put only waits for the next kick or the 4 ms timeout, the
++ * old behaviour: never a correctness change. The event is created by the frame thread (cellGcm_fifo_kick_event) before
++ * the guest runs; until then nothing is signalled. */
++static int gcm_fifo_wake(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("RC_FIFO_WAKE"); on = (e && *e && *e != '0') ? 1 : 0; }
++    return on;
++}
++static void gcm_fifo_wake_on_put(void)
++{
++    static volatile long n;
++    HANDLE ev = s_gcm_kick_ev;
++    if (!ev) return;
++    SetEvent(ev);
++    if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) == 1)
++        fprintf(stderr, "[gcm-wake] RC_FIFO_WAKE: first put move woke the walker\n");
++}
+ 
+ /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
+  * the kick above was created, signalled -- and waited on by nobody, so a

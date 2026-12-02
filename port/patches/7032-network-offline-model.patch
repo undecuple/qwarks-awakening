@@ -29,9 +29,11 @@ side keeps working as before; where psnr has no such service the answer is the s
     SERVICE_UNAVAILABLE after its argument checks.
 sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C repo), gcc and clang, with 7033.
 
+diff --git a/libs/network/cellHttp.c b/libs/network/cellHttp.c
+index 80eef5c..16fe3e7 100644
 --- a/libs/network/cellHttp.c
 +++ b/libs/network/cellHttp.c
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,7 @@ typedef SOCKET http_socket_t;
  #define http_closesocket closesocket
  #else
  #include <sys/socket.h>
@@ -39,7 +41,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  #include <netinet/in.h>
  #include <netdb.h>
  #include <unistd.h>
-@@ -57,6 +58,13 @@
+@@ -57,6 +58,13 @@ typedef struct {
      u32                  connect_timeout;
      u32                  send_timeout;
      u32                  recv_timeout;
@@ -53,7 +55,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  } HttpClientSlot;
  
  /* Custom header key/value pair */
-@@ -351,6 +359,12 @@
+@@ -351,6 +359,12 @@ s32 cellHttpCreateClient(CellHttpClientId* clientId)
              s_clients[i].connect_timeout = 30000000;
              s_clients[i].send_timeout    = 120000000;
              s_clients[i].recv_timeout    = 120000000;
@@ -66,7 +68,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
              *clientId_h = i;
              printf("[cellHttp] CreateClient(id=%u)\n", i);
              return CELL_OK;
-@@ -452,6 +466,13 @@
+@@ -452,6 +466,13 @@ s32 cellHttpCreateTransaction(CellHttpTransId* transId, CellHttpClientId clientI
  
              t->port = uri_port ? uri_port : 80;
  
@@ -80,7 +82,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
              /* Build URL string for logging (only the logs read t->url). Query values are dropped, names kept
               * ("?sig=&sigclass=..."): a title may put an identifier or a signature there. */
              snprintf(t->url, sizeof(t->url), "%s://%s:%u%s",
-@@ -523,7 +544,9 @@
+@@ -523,7 +544,9 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
          static int said;
          if (!said) { said = 1; printf("[cellHttp]   offline: no connection (online switch off)\n"); }
          if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
@@ -91,7 +93,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
      }
  
      /* ---- Resolve hostname (the policy's map first: a refused name never reaches the resolver) ---- */
-@@ -1177,3 +1200,198 @@
+@@ -1177,3 +1200,198 @@ s32 cellHttpCookieImportWithClientId(u32 buffer, u32 size, u32 clientId)
      (void)buffer; (void)size; (void)clientId;
      return CELL_OK;
  }
@@ -290,9 +292,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    s_transactions[transId].request_content_length_set = 1;
 +    return CELL_OK;
 +}
+diff --git a/libs/network/cellHttp.h b/libs/network/cellHttp.h
+index f930944..e98b4c4 100644
 --- a/libs/network/cellHttp.h
 +++ b/libs/network/cellHttp.h
-@@ -17,19 +17,29 @@
+@@ -17,19 +17,29 @@ extern "C" {
  /* ---------------------------------------------------------------------------
   * Error codes
   * -----------------------------------------------------------------------*/
@@ -327,7 +331,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  /* "No Content-Length" from cellHttpResponseGetContentLength. The value is the
   * one titles compare the result with before reading the body to the end; the
   * SDK's own name for it is not confirmed here. */
-@@ -85,6 +95,8 @@
+@@ -85,6 +95,8 @@ typedef struct CellHttpUri {
  
  /* Max custom request headers per transaction */
  #define CELL_HTTP_MAX_CUSTOM_HEADERS 16
@@ -336,9 +340,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  /* ---------------------------------------------------------------------------
   * Functions
+diff --git a/libs/network/cellNetCtl.c b/libs/network/cellNetCtl.c
+index da86e84..921ac05 100644
 --- a/libs/network/cellNetCtl.c
 +++ b/libs/network/cellNetCtl.c
-@@ -379,3 +379,83 @@
+@@ -379,3 +379,83 @@ s32 cellNetCtlNetStartDialogUnloadAsync(CellNetCtlNetStartDialogResult* result)
      netstart_broadcast(CELL_SYSUTIL_NET_CTL_NETSTART_UNLOADED);
      return CELL_OK;
  }
@@ -422,6 +428,8 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    gameupdate_callback(cb_func, CELL_GAMEUPDATE_RESULT_STATUS_FINISHED, CELL_OK, userdata);
 +    return CELL_OK;
 +}
+diff --git a/libs/network/cellRudp.c b/libs/network/cellRudp.c
+index e58c4a8..1dda902 100644
 --- a/libs/network/cellRudp.c
 +++ b/libs/network/cellRudp.c
 @@ -1,143 +1,217 @@
@@ -717,6 +725,8 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if (!s_initialized) return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
 +    return rudp_ctx(ctxId) ? CELL_OK : (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
  }
+diff --git a/libs/network/cellRudp.h b/libs/network/cellRudp.h
+index 5f1d75e..20bcc53 100644
 --- a/libs/network/cellRudp.h
 +++ b/libs/network/cellRudp.h
 @@ -1,8 +1,13 @@
@@ -768,6 +778,12 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -    u32 keepAliveMs;
 -    u32 reserved[4];
 -} CellRudpOption;
+-
+-typedef void (*CellRudpEventHandler)(CellRudpCtxId ctxId, u32 event,
+-                                       s32 errorCode, void* arg);
+-
+-/* Functions */
+-s32 cellRudpInit(u32 maxContexts);
 +/* Error codes ([src:rpcs3-cellrudp]) */
 +#define CELL_RUDP_ERROR_NOT_INITIALIZED      0x80770001
 +#define CELL_RUDP_ERROR_ALREADY_INITIALIZED  0x80770002
@@ -793,13 +809,9 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +#define CELL_RUDP_STATE_IDLE                 0
 +#define CELL_RUDP_STATE_CLOSED               1
 +#define CELL_RUDP_STATE_ESTABLISHED          4
- 
--typedef void (*CellRudpEventHandler)(CellRudpCtxId ctxId, u32 event,
--                                       s32 errorCode, void* arg);
++
 +#define CELL_RUDP_CTX_MAX                    32   /* ASSUMPTION: enough for any title; TOO_MANY_CONTEXTS past it */
- 
--/* Functions */
--s32 cellRudpInit(u32 maxContexts);
++
 +/* Functions (guest pointers as u32 EAs) */
 +s32 cellRudpInit(u32 allocator);
  s32 cellRudpEnd(void);
@@ -836,9 +848,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  #ifdef __cplusplus
  }
+diff --git a/libs/network/cellSsl.c b/libs/network/cellSsl.c
+index bf8e75b..b0928bf 100644
 --- a/libs/network/cellSsl.c
 +++ b/libs/network/cellSsl.c
-@@ -63,57 +63,82 @@
+@@ -63,57 +63,82 @@ s32 cellSslCertificateLoader(u64 flags, char* buffer, u32 size, u32* required)
      return CELL_OK;
  }
  
@@ -854,20 +868,10 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  {
 -    (void)certId;
 -    printf("[cellSsl] CertGetSerialNumber()\n");
-+    if (!s_ssl_initialized) return (s32)CELL_SSL_ERROR_NOT_INITIALIZED;
-+    if (!cert) return (s32)CELL_SSL_ERROR_INVALID_CERTIFICATE;
-+    if (!outs_ok) return (s32)CELL_SSL_ERROR_NO_BUFFER;
-+    return (s32)CELL_SSL_ERROR_INVALID_CERTIFICATE;
-+}
- 
+-
 -    if (!serial || !serialSize)
 -        return (s32)CELL_SSL_ERROR_INVALID_ARG;
-+/* (const CellSslCert sslCert, const u8** sboData, u64* sboLength) */
-+s32 cellSslCertGetSerialNumber(u32 sslCert, u32 sboData, u32 sboLength)
-+{
-+    return ssl_cert_query(sslCert, sboData && sboLength);
-+}
- 
+-
 -    /* Fake serial number */
 -    if (vm_read32((u32)(uintptr_t)serialSize) >= 4) {
 -        serial[0] = 0x01;
@@ -877,13 +881,15 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -        vm_write32((u32)(uintptr_t)serialSize, 4);
 -    }
 -    return CELL_OK;
-+s32 cellSslCertGetPublicKey(u32 sslCert, u32 sboData, u32 sboLength)
-+{
-+    return ssl_cert_query(sslCert, sboData && sboLength);
++    if (!s_ssl_initialized) return (s32)CELL_SSL_ERROR_NOT_INITIALIZED;
++    if (!cert) return (s32)CELL_SSL_ERROR_INVALID_CERTIFICATE;
++    if (!outs_ok) return (s32)CELL_SSL_ERROR_NO_BUFFER;
++    return (s32)CELL_SSL_ERROR_INVALID_CERTIFICATE;
  }
  
 -s32 cellSslCertGetPublicKey(CellSslCertId certId, u8* key, u32* keySize)
-+s32 cellSslCertGetRsaPublicKeyModulus(u32 sslCert, u32 sboData, u32 sboLength)
++/* (const CellSslCert sslCert, const u8** sboData, u64* sboLength) */
++s32 cellSslCertGetSerialNumber(u32 sslCert, u32 sboData, u32 sboLength)
  {
 -    (void)certId;
 -    (void)key;
@@ -893,36 +899,46 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
 -    if (keySize)
 -        vm_write32((u32)(uintptr_t)keySize, (u32)0);
-+s32 cellSslCertGetRsaPublicKeyExponent(u32 sslCert, u32 sboData, u32 sboLength)
++s32 cellSslCertGetPublicKey(u32 sslCert, u32 sboData, u32 sboLength)
 +{
 +    return ssl_cert_query(sslCert, sboData && sboLength);
 +}
  
 -    return CELL_OK;
-+/* (const CellSslCert sslCert, CellRtcTick* begin / limit) */
-+s32 cellSslCertGetNotBefore(u32 sslCert, u32 begin)
++s32 cellSslCertGetRsaPublicKeyModulus(u32 sslCert, u32 sboData, u32 sboLength)
 +{
-+    return ssl_cert_query(sslCert, begin != 0);
++    return ssl_cert_query(sslCert, sboData && sboLength);
  }
  
 -s32 cellSslCertGetNotBefore(CellSslCertId certId, u64* time)
-+s32 cellSslCertGetNotAfter(u32 sslCert, u32 limit)
++s32 cellSslCertGetRsaPublicKeyExponent(u32 sslCert, u32 sboData, u32 sboLength)
  {
 -    (void)certId;
 -    if (!time) return (s32)CELL_SSL_ERROR_INVALID_ARG;
 -    vm_write64((u32)(uintptr_t)time, (u64)0);
 -    return CELL_OK;
-+    return ssl_cert_query(sslCert, limit != 0);
++    return ssl_cert_query(sslCert, sboData && sboLength);
  }
  
 -s32 cellSslCertGetNotAfter(CellSslCertId certId, u64* time)
-+/* (const CellSslCert sslCert, const CellSslCertName* certName) */
-+s32 cellSslCertGetSubjectName(u32 sslCert, u32 certName)
++/* (const CellSslCert sslCert, CellRtcTick* begin / limit) */
++s32 cellSslCertGetNotBefore(u32 sslCert, u32 begin)
  {
 -    (void)certId;
 -    if (!time) return (s32)CELL_SSL_ERROR_INVALID_ARG;
 -    vm_write64((u32)(uintptr_t)time, (u64)0xFFFFFFFFFFFFFFFFULL);
 -    return CELL_OK;
++    return ssl_cert_query(sslCert, begin != 0);
++}
++
++s32 cellSslCertGetNotAfter(u32 sslCert, u32 limit)
++{
++    return ssl_cert_query(sslCert, limit != 0);
++}
++
++/* (const CellSslCert sslCert, const CellSslCertName* certName) */
++s32 cellSslCertGetSubjectName(u32 sslCert, u32 certName)
++{
 +    return ssl_cert_query(sslCert, certName != 0);
 +}
 +
@@ -953,7 +969,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  #ifdef _WIN32
      NTSTATUS status = BCryptGenRandom(NULL, buf, size,
-@@ -136,24 +161,3 @@
+@@ -136,24 +161,3 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
  
      return CELL_OK;
  }
@@ -978,9 +994,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -    (void)certName; (void)entryNum; (void)oidName; (void)value; (void)valueLength; (void)flag;
 -    return (s32)CELL_SSL_ERROR_INVALID_ARG;
 -}
+diff --git a/libs/network/cellSsl.h b/libs/network/cellSsl.h
+index 921682d..b6814af 100644
 --- a/libs/network/cellSsl.h
 +++ b/libs/network/cellSsl.h
-@@ -18,12 +18,16 @@
+@@ -18,12 +18,16 @@ extern "C" {
  /* ---------------------------------------------------------------------------
   * Error codes
   * -----------------------------------------------------------------------*/
@@ -1003,7 +1021,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  /* ---------------------------------------------------------------------------
   * Types
-@@ -39,10 +43,17 @@
+@@ -39,10 +43,17 @@ s32 cellSslEnd(void);
  
  /* Certificate management */
  s32 cellSslCertificateLoader(u64 flags, char* buffer, u32 size, u32* required);
@@ -1025,9 +1043,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  /* Entropy / RNG */
  s32 cellSslGetRandomNumber(u8* buf, u32 size);
+diff --git a/libs/network/sceNp.c b/libs/network/sceNp.c
+index 94dafa8..2942b20 100644
 --- a/libs/network/sceNp.c
 +++ b/libs/network/sceNp.c
-@@ -450,3 +450,52 @@
+@@ -463,3 +463,52 @@ s32 sceNpDrmExecuteGamePurchase(void)
  }
  
  /* sceNpManagerGetNetworkTime: upstream v0.18.0 has the same function (above); 5003's copy dropped (SPU pass 108). */
@@ -1080,9 +1100,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if (!npId) return (s32)SCE_NP_ERROR_INVALID_ARGUMENT;
 +    return (s32)SCE_NP_ERROR_ID_NOT_FOUND;
 +}
+diff --git a/libs/network/sceNp.h b/libs/network/sceNp.h
+index a0b8be0..121c4fc 100644
 --- a/libs/network/sceNp.h
 +++ b/libs/network/sceNp.h
-@@ -105,6 +105,18 @@
+@@ -105,6 +105,18 @@ s32 sceNpTerm(void);
  
  #define SCE_NP_COMMUNITY_ERROR_ALREADY_INITIALIZED 0x8002a101
  #define SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED     0x8002a102
@@ -1101,9 +1123,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  s32 sceNpScoreInit(void);
  s32 sceNpScoreTerm(void);
  
+diff --git a/libs/network/sceNpBasic.c b/libs/network/sceNpBasic.c
+index a131ec9..2148457 100644
 --- a/libs/network/sceNpBasic.c
 +++ b/libs/network/sceNpBasic.c
-@@ -20,6 +20,14 @@
+@@ -20,6 +20,14 @@ static SceNpBasicEventHandler s_event_handler = NULL;
  static SceNpBasicPresenceHandler s_presence_handler = NULL;
  static void* s_handler_arg = NULL;
  static SceNpBasicPresence s_own_presence;
@@ -1118,7 +1142,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  /* sceNpBasic is usable once sceNpInit has run: in the SDK a title calls
   * sceNpInit and then sceNpBasic*, and many never call sceNpBasicInit. Checking
-@@ -62,6 +70,7 @@
+@@ -62,6 +70,7 @@ s32 sceNpBasicTerm(void)
      s_initialized = 0;
      s_event_handler = NULL;
      s_presence_handler = NULL;
@@ -1126,7 +1150,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
      return CELL_OK;
  }
  
-@@ -72,14 +81,15 @@
+@@ -72,14 +81,15 @@ s32 sceNpBasicTerm(void)
   * then reads a STALE/garbage event out-param and loops forever, hanging the boot
   * before NP-init/trophy/GThread. So the exact value matters. We report no event
   * and don't touch the out-params. */
@@ -1147,7 +1171,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
      return (s32)SCE_NP_BASIC_ERROR_NO_EVENT;
  }
  
-@@ -95,6 +105,7 @@
+@@ -95,6 +105,7 @@ s32 sceNpBasicRegisterHandler(SceNpBasicEventHandler handler,
      s_event_handler = handler;
      s_presence_handler = presenceHandler;
      s_handler_arg = arg;
@@ -1155,7 +1179,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
      return CELL_OK;
  }
  
-@@ -108,6 +119,7 @@
+@@ -108,6 +119,7 @@ s32 sceNpBasicUnregisterHandler(void)
      s_event_handler = NULL;
      s_presence_handler = NULL;
      s_handler_arg = NULL;
@@ -1163,7 +1187,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
      return CELL_OK;
  }
  
-@@ -254,7 +266,7 @@
+@@ -265,7 +277,7 @@ s32 sceNpBasicGetPlayersHistoryEntryCount(u32 options, u32* count)
  {
      (void)options;
      if (!count) return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
@@ -1172,7 +1196,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
      return CELL_OK;
  }
  
-@@ -265,9 +277,17 @@
+@@ -276,9 +288,17 @@ s32 sceNpBasicAddPlayersHistoryAsync(const void* npids, u32 count, const void* d
      return CELL_OK;
  }
  
@@ -1191,7 +1215,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
      return CELL_OK;
  }
  
-@@ -291,3 +311,120 @@
+@@ -302,3 +322,120 @@ s32 sceNpBasicSetPresenceDetails2(u32 pres, u32 options)
          return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
      return CELL_OK;   /* accepted, not published: there is no presence server */
  }
@@ -1312,9 +1336,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if (recvOptions & ~NP_BASIC_RECV_OPTIONS_ALL) return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
 +    return (s32)SCE_NP_BASIC_ERROR_CANCEL;
 +}
+diff --git a/libs/network/sceNpBasic.h b/libs/network/sceNpBasic.h
+index 954f0bc..1904e1e 100644
 --- a/libs/network/sceNpBasic.h
 +++ b/libs/network/sceNpBasic.h
-@@ -18,14 +18,21 @@
+@@ -18,14 +18,21 @@ extern "C" {
  /* ---------------------------------------------------------------------------
   * Error codes
   * -----------------------------------------------------------------------*/
@@ -1343,6 +1369,8 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  /* ---------------------------------------------------------------------------
   * Constants
+diff --git a/libs/network/sceNpClans.c b/libs/network/sceNpClans.c
+index ba0ae7d..8da4774 100644
 --- a/libs/network/sceNpClans.c
 +++ b/libs/network/sceNpClans.c
 @@ -1,84 +1,413 @@
@@ -1798,6 +1826,8 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    CLANS_REQUIRE_INIT();
 +    return clans_server(handle);
  }
+diff --git a/libs/network/sceNpClans.h b/libs/network/sceNpClans.h
+index 2d590b7..62d54d4 100644
 --- a/libs/network/sceNpClans.h
 +++ b/libs/network/sceNpClans.h
 @@ -1,8 +1,11 @@
@@ -1825,22 +1855,6 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -#define SCE_NP_CLANS_ERROR_NOT_CONNECTED         0x80022304
 -#define SCE_NP_CLANS_ERROR_OUT_OF_MEMORY         0x80022305
 -#define SCE_NP_CLANS_ERROR_NOT_FOUND             0x80022306
--
--/* Types */
--typedef u32 SceNpClansRequestId;
--typedef u32 SceNpClansClanId;
--
--typedef struct SceNpClansClanInfo {
--    SceNpClansClanId clanId;
--    char name[64];
--    char tag[16];
--    char description[256];
--    u32 memberCount;
--    u32 reserved[4];
--} SceNpClansClanInfo;
--
--typedef void (*SceNpClansCallback)(SceNpClansRequestId reqId,
--                                     s32 result, void* arg);
 +#define SCE_NP_CLANS_ERROR_ALREADY_INITIALIZED   0x80022701
 +#define SCE_NP_CLANS_ERROR_NOT_INITIALIZED       0x80022702
 +#define SCE_NP_CLANS_ERROR_NOT_SUPPORTED         0x80022703
@@ -1849,7 +1863,10 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +#define SCE_NP_CLANS_ERROR_EXCEEDS_MAX           0x80022706
 +#define SCE_NP_CLANS_ERROR_ABORTED               0x80022710
 +#define SCE_NP_CLANS_ERROR_SERVICE_UNAVAILABLE   0x80022711
-+
+
+-/* Types */
+-typedef u32 SceNpClansRequestId;
+-typedef u32 SceNpClansClanId;
 +#define SCE_NP_CLANS_CLAN_NAME_MAX_LENGTH                 64
 +#define SCE_NP_CLANS_CLAN_TAG_MAX_LENGTH                  8
 +#define SCE_NP_CLANS_MESSAGE_SUBJECT_MAX_LENGTH           54
@@ -1859,10 +1876,20 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +#define SCE_NP_CLANS_PAGING_REQUEST_PAGE_MAX              100
 +#define SCE_NP_CLANS_ROLE_LEADER                          4
 +#define SCE_NP_CLANS_MAX_REQUESTS                         32   /* ASSUMPTION: the console's limit is not known */
-+
+
+-typedef struct SceNpClansClanInfo {
+-    SceNpClansClanId clanId;
+-    char name[64];
+-    char tag[16];
+-    char description[256];
+-    u32 memberCount;
+-    u32 reserved[4];
+-} SceNpClansClanInfo;
 +/* SceNpClansMessage { char subject[55]; char body[1537]; u32 options; } */
 +#define SCE_NP_CLANS_MESSAGE_BODY_OFFSET                  55
-+
+
+-typedef void (*SceNpClansCallback)(SceNpClansRequestId reqId,
+-                                     s32 result, void* arg);
 +typedef u32 SceNpClansRequestHandle;
 +typedef u32 SceNpClanId;
 +typedef u32 SceNpClansMessageId;
@@ -1871,7 +1898,10 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -s32 sceNpClansInit(const void* commId, const void* passPhrase, u32 poolSize);
 +s32 sceNpClansInit(u32 commId, u32 passphrase, u32 pool, u32 poolSize, u32 flags);
  s32 sceNpClansTerm(void);
--
++s32 sceNpClansCreateRequest(u32 handle, u64 flags);
++s32 sceNpClansDestroyRequest(SceNpClansRequestHandle handle);
++s32 sceNpClansAbortRequest(SceNpClansRequestHandle handle);
+
 -s32 sceNpClansCreateClan(const char* name, const char* tag,
 -                           SceNpClansRequestId* reqId);
 -s32 sceNpClansLeaveClan(SceNpClansClanId clanId, SceNpClansRequestId* reqId);
@@ -1885,10 +1915,6 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -
 -s32 sceNpClansAbortRequest(SceNpClansRequestId reqId);
 -s32 sceNpClansCheckCallback(void);
-+s32 sceNpClansCreateRequest(u32 handle, u64 flags);
-+s32 sceNpClansDestroyRequest(SceNpClansRequestHandle handle);
-+s32 sceNpClansAbortRequest(SceNpClansRequestHandle handle);
-+
 +s32 sceNpClansCreateClan(SceNpClansRequestHandle handle, u32 name, u32 tag, u32 clanId);
 +s32 sceNpClansDisbandClan(SceNpClansRequestHandle handle, SceNpClanId clanId);
 +s32 sceNpClansGetClanList(SceNpClansRequestHandle handle, u32 paging, u32 clanList, u32 pageResult);
@@ -1934,9 +1960,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  #ifdef __cplusplus
  }
+diff --git a/libs/network/sceNpCommerce2.c b/libs/network/sceNpCommerce2.c
+index aede176..0f6a661 100644
 --- a/libs/network/sceNpCommerce2.c
 +++ b/libs/network/sceNpCommerce2.c
-@@ -225,3 +225,30 @@
+@@ -225,3 +225,30 @@ s32 sceNpCommerce2GetGameSkuInfoFromGameProductInfo(u32 gameProductInfo, u32 ind
      (void)gameProductInfo; (void)index; (void)gameSkuInfo;
      return SCE_NP_COMMERCE2_ERROR_INVALID_ARGUMENT;
  }
@@ -1967,9 +1995,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if (ctx_id >= MAX_CTX || !s_ctx_in_use[ctx_id]) return SCE_NP_COMMERCE2_ERROR_CTX_NOT_FOUND;
 +    return SCE_NP_COMMERCE2_ERROR_REQ_NOT_FOUND;
 +}
+diff --git a/libs/network/sceNpCommerce2.h b/libs/network/sceNpCommerce2.h
+index 3a4bee8..432337b 100644
 --- a/libs/network/sceNpCommerce2.h
 +++ b/libs/network/sceNpCommerce2.h
-@@ -16,8 +16,13 @@
+@@ -16,8 +16,13 @@ extern "C" {
  #endif
  
  /* Error codes */
@@ -1985,9 +2015,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  #define SCE_NP_COMMERCE2_ERROR_SERVER_ERROR     (s32)0x80024410
  
  /* Context handle */
+diff --git a/libs/network/sceNpLookup.c b/libs/network/sceNpLookup.c
+index 24cecef..340b324 100644
 --- a/libs/network/sceNpLookup.c
 +++ b/libs/network/sceNpLookup.c
-@@ -135,3 +135,38 @@
+@@ -135,3 +135,38 @@ s32 sceNpLookupAvatarImage(s32 transId, u32 avatarUrl, u32 avatarImage, u32 opti
  {
      return sceNpLookupAvatarImageAsync(transId, avatarUrl, avatarImage, 0, option);
  }
@@ -2026,9 +2058,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    vm_write32(contentLength, 0);
 +    return CELL_OK;
 +}
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+index 6b2ee7f..8608732 100644
 --- a/libs/network/sceNpMatching2.c
 +++ b/libs/network/sceNpMatching2.c
-@@ -1375,3 +1375,56 @@
+@@ -1378,3 +1378,56 @@ s32 sceNpMatching2LeaveLobby(u16 ctxId, u32 reqId)
  { (void)ctxId; (void)reqId; return CELL_OK; }
  s32 sceNpMatching2CreateRoom(u16 ctxId, u32 opt, u32 reqId)
  { (void)ctxId; (void)opt; (void)reqId; return (s32)SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE; }
@@ -2085,6 +2119,8 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +{
 +    return m2_unserved(ctxId, EV_SetRoomMemberDataInternal, req, opt, reqId, 1);
 +}
+diff --git a/libs/network/sceNpMatching2.h b/libs/network/sceNpMatching2.h
+index ae115bb..3296d66 100644
 --- a/libs/network/sceNpMatching2.h
 +++ b/libs/network/sceNpMatching2.h
 @@ -18,14 +18,16 @@
@@ -2111,9 +2147,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  /* Server-side errors delivered in callbacks. */
  #define SCE_NP_MATCHING2_SERVER_ERROR_BAD_REQUEST    0x80022B01
+diff --git a/libs/network/sceNpScore.c b/libs/network/sceNpScore.c
+index f9c3c50..91a6d2f 100644
 --- a/libs/network/sceNpScore.c
 +++ b/libs/network/sceNpScore.c
-@@ -353,6 +353,44 @@
+@@ -353,6 +353,44 @@ static void hle_ranking_by_npid(ppu_context* ctx)
      if ((s32)ctx->gpr[3] == 0) ctx->gpr[3] = (u64)(s64)sceNpScoreWaitAsync(id, 0);
  }
  
@@ -2158,7 +2196,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  extern void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
  
  void np_score_register_ctx(void)
-@@ -365,4 +403,8 @@
+@@ -365,4 +403,8 @@ void np_score_register_ctx(void)
                           "sceNpScoreGetRankingByNpIdAsync", hle_ranking_by_npid_async);
      ps3_hle_register_ctx(ps3_compute_nid("sceNpScoreGetRankingByNpId"),
                           "sceNpScoreGetRankingByNpId", hle_ranking_by_npid);
@@ -2167,21 +2205,265 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    ps3_hle_register_ctx(ps3_compute_nid("sceNpScoreGetClansRankingByClanIdAsync"),
 +                         "sceNpScoreGetClansRankingByClanIdAsync", hle_clans_ranking_by_clan_id_async);
  }
+diff --git a/libs/network/sceNpSignaling.c b/libs/network/sceNpSignaling.c
+index e61e9f7..c4c5a3b 100644
 --- a/libs/network/sceNpSignaling.c
 +++ b/libs/network/sceNpSignaling.c
-@@ -85,11 +85,26 @@
-     return (s32)SCE_NP_SIGNALING_ERROR_NOT_CONNECTED;
+@@ -5,8 +5,8 @@
+  * connection comes up when sceNpMatching2.c reports the member up
+  * (np_signaling_room_peer) and is mutual once the title has also activated it;
+  * events go to each context's handler and extended handler with the SDK values.
+- * Connections to peers outside a room stay PENDING. Nothing is sent from here:
+- * the title's own P2P sockets carry the traffic.
++ * A peer without an established room link is unreachable. The title's own
++ * P2P sockets carry any traffic.
+  */
+
+ #include "sceNpSignaling.h"
+@@ -36,23 +36,31 @@ static SignalingCtx* ctx_get(SceNpSignalingCtxId id)
+     return (id >= 1 && id <= SCE_NP_SIGNALING_CTX_MAX && s_ctx[id - 1].in_use) ? &s_ctx[id - 1] : NULL;
  }
- 
-+/* R&C 7032: (ctxId, connId) for Deactivate and Terminate. ActivateConnection never succeeds without a link, so no
-+ * connection id exists: NOT_INITIALIZED, CTX_NOT_FOUND, then CONN_NOT_FOUND (ASSUMPTION: the library's answer for an
-+ * id it never issued). Deactivate used to answer CELL_OK for any id. */
-+static s32 signaling_conn_check(SceNpSignalingCtxId ctxId, SceNpSignalingConnId connId)
+
+-/* Connections, one per peer (by online id), shared by all contexts; conn id = index + 1. Only room members made by
+- * Matching2 come up for now: their address is the one psnr gives for the member's P2P socket. */
++/* Matching2 owns the room link. Contexts share its ID and address, but
++ * activating or closing a connection changes only the caller's state. */
++enum { SIGNALING_ROOM, SIGNALING_ACTIVATED, SIGNALING_DEACTIVATED, SIGNALING_TERMINATED };
+ typedef struct {
+     int used;
++    int room_up;
+     char online_id[17];
+     u8 ip[4];
+     u16 port;
+-    s32 status;   /* SCE_NP_SIGNALING_CONN_STATUS_* */
+-    int activated;   /* the title called ActivateConnection for this peer */
+-    int mutual;      /* EXT_MUTUAL_ACTIVATED sent */
++    u8 state[SCE_NP_SIGNALING_CTX_MAX];
+ } SignalingConn;
+
+ static SignalingConn s_conn[SCE_NP_SIGNALING_CONN_MAX];
+
+-static SignalingConn* conn_get(SceNpSignalingConnId id)
++/* All guest APIs validate ctx before looking up the room connection. */
++static SignalingConn* conn_get(SceNpSignalingCtxId ctx, SceNpSignalingConnId id)
+ {
+-    return (id >= 1 && id <= SCE_NP_SIGNALING_CONN_MAX && s_conn[id - 1].used) ? &s_conn[id - 1] : NULL;
++    if (id < 1 || id > SCE_NP_SIGNALING_CONN_MAX) return NULL;
++    SignalingConn* c = &s_conn[id - 1];
++    return c->used && c->state[ctx - 1] != SIGNALING_TERMINATED ? c : NULL;
++}
++
++static int conn_is_active(const SignalingConn* c, SceNpSignalingCtxId ctx)
 +{
-+    (void)connId;
-+    if (!s_initialized) return (s32)SCE_NP_SIGNALING_ERROR_NOT_INITIALIZED;
-+    if (ctxId >= SCE_NP_SIGNALING_CTX_MAX || !s_ctx[ctxId].in_use) return (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
-+    return (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND;
++    return c->room_up && c->state[ctx - 1] < SIGNALING_DEACTIVATED;
+ }
+
+ static u32 conn_addr(const SignalingConn* c)   /* in_addr, network order as a guest u32 */
+@@ -60,64 +68,57 @@ static u32 conn_addr(const SignalingConn* c)   /* in_addr, network order as a gu
+     return ((u32)c->ip[0] << 24) | ((u32)c->ip[1] << 16) | ((u32)c->ip[2] << 8) | c->ip[3];
+ }
+
+-/* Every context's handler and extended handler: (ctxId, connId, event, errorCode, arg). The extended handler also
+- * receives the normal events. Delivered on the title's next cellSysutilCheckCallback. */
+-static void conn_event(SceNpSignalingConnId id, s32 event, s32 err)
++/* The extended handler also receives normal events. Sysutil dispatches
++ * queued callbacks on the title's next cellSysutilCheckCallback. */
++static void conn_event(SceNpSignalingCtxId ctx, SceNpSignalingConnId id, s32 event)
+ {
++    const SignalingCtx* c = ctx_get(ctx);
++    if (!c) return;
+     const int ext_only = event >= SCE_NP_SIGNALING_EVENT_EXT_PEER_ACTIVATED;
+-    for (u32 i = 0; i < SCE_NP_SIGNALING_CTX_MAX; i++) {
+-        if (!s_ctx[i].in_use) continue;
+-        const u32 h[2] = { (u32)(uintptr_t)s_ctx[i].handler, (u32)(uintptr_t)s_ctx[i].extHandler };
+-        const u32 a[2] = { (u32)(uintptr_t)s_ctx[i].handlerArg, (u32)(uintptr_t)s_ctx[i].extHandlerArg };
+-        for (int k = ext_only; k < 2; k++) {
+-            if (!h[k]) continue;
+-            const u64 args[8] = { i + 1, id, (u64)(u32)event, (u64)(u32)err, a[k], 0, 0, 0 };
+-            cellSysutilQueueGuestCallbackArgs(h[k], args);
+-        }
++    const u32 h[2] = { (u32)(uintptr_t)c->handler, (u32)(uintptr_t)c->extHandler };
++    const u32 a[2] = { (u32)(uintptr_t)c->handlerArg, (u32)(uintptr_t)c->extHandlerArg };
++    for (int k = ext_only; k < 2; k++) {
++        if (!h[k]) continue;
++        const u64 args[8] = { ctx, id, (u64)(u32)event, 0, a[k], 0, 0, 0 };
++        cellSysutilQueueGuestCallbackArgs(h[k], args);
+     }
+ }
+
+-/* The connection to a peer by online id; create = make one (status INACTIVE) if there is none. Index or -1. */
++/* Match by online ID. Only a room-up event can allocate a peer. Retain a
++ * departed peer's inactive status until its slot is needed again. */
+ static int conn_find(const char* online_id, int create)
+ {
+-    int freei = -1;
++    int freei = -1, departed = -1;
+     for (int i = 0; i < SCE_NP_SIGNALING_CONN_MAX; i++) {
+         if (s_conn[i].used && strcmp(s_conn[i].online_id, online_id) == 0) return i;
+         if (!s_conn[i].used && freei < 0) freei = i;
++        if (s_conn[i].used && !s_conn[i].room_up && departed < 0) departed = i;
+     }
+-    if (!create || freei < 0) return -1;
++    if (!create) return -1;
++    if (freei < 0) freei = departed;
++    if (freei < 0) return -1;
+     memset(&s_conn[freei], 0, sizeof(s_conn[freei]));
+     s_conn[freei].used = 1;
+     strncpy(s_conn[freei].online_id, online_id, 16);
+     return freei;
+ }
+
+-/* Both ends active: the peer's side is up (room member) and this side activated it. The extended handler hears that
+- * the peer activated the connection and that it is mutual; J-Stars Victory VS+ marks a room member connected only
+- * on EXT_MUTUAL_ACTIVATED (on ESTABLISHED it only logs). */
+-static void conn_check_mutual(int idx)
+-{
+-    SignalingConn* c = &s_conn[idx];
+-    if (c->mutual || !c->activated || c->status != SCE_NP_SIGNALING_CONN_STATUS_ACTIVE) return;
+-    c->mutual = 1;
+-    conn_event((SceNpSignalingConnId)(idx + 1), SCE_NP_SIGNALING_EVENT_EXT_PEER_ACTIVATED, 0);
+-    conn_event((SceNpSignalingConnId)(idx + 1), SCE_NP_SIGNALING_EVENT_EXT_MUTUAL_ACTIVATED, 0);
+-}
+-
+ void np_signaling_room_peer(const char* online_id, const u8 ip[4], u16 port, int up)
+ {
+     const int idx = conn_find(online_id, up);
+     if (idx < 0) return;
+     SignalingConn* c = &s_conn[idx];
+-    const s32 want = up ? SCE_NP_SIGNALING_CONN_STATUS_ACTIVE : SCE_NP_SIGNALING_CONN_STATUS_INACTIVE;
+     if (up) { memcpy(c->ip, ip, 4); c->port = port; }
+-    if (c->status == want) return;
+-    c->status = want;
+-    printf("[sceNpSignaling] conn %d (%s, %u.%u.%u.%u:%u) %s\n", idx + 1, c->online_id, c->ip[0], c->ip[1], c->ip[2],
+-           c->ip[3], c->port, up ? "established" : "dead");
+-    conn_event((SceNpSignalingConnId)(idx + 1), up ? SCE_NP_SIGNALING_EVENT_ESTABLISHED : SCE_NP_SIGNALING_EVENT_DEAD, 0);
+-    if (up) conn_check_mutual(idx);
+-    else c->activated = c->mutual = 0;
++    if (c->room_up == !!up) return;
++    if (up) memset(c->state, SIGNALING_ROOM, sizeof(c->state));
++
++    printf("[sceNpSignaling] conn %d (%s, %u.%u.%u.%u:%u) %s\n", idx + 1, c->online_id,
++           c->ip[0], c->ip[1], c->ip[2], c->ip[3], c->port, up ? "established" : "dead");
++    c->room_up = !!up;
++    for (u32 ctx = 1; ctx <= SCE_NP_SIGNALING_CTX_MAX; ctx++)
++        if (up || c->state[ctx - 1] < SIGNALING_DEACTIVATED)
++            conn_event(ctx, (SceNpSignalingConnId)(idx + 1),
++                       up ? SCE_NP_SIGNALING_EVENT_ESTABLISHED : SCE_NP_SIGNALING_EVENT_DEAD);
+ }
+
+ /* sceNpSignalingInit is not a firmware export (no NID): on the console signaling is usable once sceNpInit has run,
+@@ -125,6 +126,12 @@ void np_signaling_room_peer(const char* online_id, const u8 ip[4], u16 port, int
+ int np_is_initialized(void);
+ static int signaling_ready(void) { return s_initialized || np_is_initialized(); }
+
++static s32 signaling_ctx_check(SceNpSignalingCtxId id)
++{
++    if (!signaling_ready()) return (s32)SCE_NP_SIGNALING_ERROR_NOT_INITIALIZED;
++    return ctx_get(id) ? CELL_OK : (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
++}
++
+ /* Lifecycle */
+
+ s32 sceNpSignalingInit(void)
+@@ -132,7 +139,6 @@ s32 sceNpSignalingInit(void)
+     printf("[sceNpSignaling] Init()\n");
+     if (s_initialized)
+         return (s32)SCE_NP_SIGNALING_ERROR_ALREADY_INITIALIZED;
+-    memset(s_ctx, 0, sizeof(s_ctx));
+     s_initialized = 1;
+     return CELL_OK;
+ }
+@@ -141,6 +147,10 @@ s32 sceNpSignalingTerm(void)
+ {
+     printf("[sceNpSignaling] Term()\n");
+     s_initialized = 0;
++    if (!np_is_initialized()) {
++        memset(s_ctx, 0, sizeof(s_ctx));
++        memset(s_conn, 0, sizeof(s_conn));
++    }
+     return CELL_OK;
+ }
+
+@@ -171,9 +181,11 @@ s32 sceNpSignalingCreateCtx(const void* npId, SceNpSignalingHandler handler,
+ s32 sceNpSignalingDestroyCtx(SceNpSignalingCtxId ctxId)
+ {
+     printf("[sceNpSignaling] DestroyCtx(%u)\n", ctxId);
+-    SignalingCtx* c = ctx_get(ctxId);
+-    if (!c) return (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
+-    c->in_use = 0;
++    const s32 status = signaling_ctx_check(ctxId);
++    if (status != CELL_OK) return status;
++    memset(ctx_get(ctxId), 0, sizeof(SignalingCtx));
++    for (int i = 0; i < SCE_NP_SIGNALING_CONN_MAX; i++)
++        s_conn[i].state[ctxId - 1] = SIGNALING_ROOM;
+     return CELL_OK;
+ }
+
+@@ -183,44 +195,64 @@ s32 sceNpSignalingDestroyCtx(SceNpSignalingCtxId ctxId)
+ s32 sceNpSignalingAddExtendedHandler(SceNpSignalingCtxId ctxId, SceNpSignalingHandler handler, void* arg)
+ {
+     printf("[sceNpSignaling] AddExtendedHandler(ctx=%u, handler=0x%08X)\n", ctxId, (u32)(uintptr_t)handler);
+-    if (!signaling_ready()) return (s32)SCE_NP_SIGNALING_ERROR_NOT_INITIALIZED;
++    const s32 status = signaling_ctx_check(ctxId);
++    if (status != CELL_OK) return status;
+     SignalingCtx* c = ctx_get(ctxId);
+-    if (!c) return (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
+     c->extHandler = handler;
+     c->extHandlerArg = arg;
+     return CELL_OK;
+ }
+
+-/* Connection operations — offline stubs */
+-
++/* Connection operations */
+ s32 sceNpSignalingActivateConnection(SceNpSignalingCtxId ctxId,
+                                        const void* peerNpId,
+                                        SceNpSignalingConnId* connId)
+ {
+-    if (!ctx_get(ctxId)) return (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
++    const s32 status = signaling_ctx_check(ctxId);
++    if (status != CELL_OK) return status;
+     if (!peerNpId || !connId) return (s32)SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
++
+     char id[17] = {0};
+     for (u32 o = 0; o < 16; o++) id[o] = (char)vm_read8((u32)(uintptr_t)peerNpId + o);
+-    const int idx = conn_find(id, 1);
+-    if (idx < 0) return (s32)SCE_NP_SIGNALING_ERROR_OUT_OF_MEMORY;
++    const int idx = conn_find(id, 0);
++    if (idx < 0 || !s_conn[idx].room_up) return (s32)SCE_NP_SIGNALING_ERROR_NOT_CONNECTED;
++
+     SignalingConn* c = &s_conn[idx];
+-    if (c->status == SCE_NP_SIGNALING_CONN_STATUS_INACTIVE) c->status = SCE_NP_SIGNALING_CONN_STATUS_PENDING;
+-    c->activated = 1;
+-    vm_write32((u32)(uintptr_t)connId, (u32)(idx + 1));
+-    printf("[sceNpSignaling] ActivateConnection(ctx=%u, %s) -> conn %d (%s)\n", ctxId, id, idx + 1,
+-           c->status == SCE_NP_SIGNALING_CONN_STATUS_ACTIVE ? "active" : "pending");
+-    if (c->status == SCE_NP_SIGNALING_CONN_STATUS_ACTIVE) {   /* already up: say so, as a new activation would */
+-        conn_event((SceNpSignalingConnId)(idx + 1), SCE_NP_SIGNALING_EVENT_ESTABLISHED, 0);
+-        conn_check_mutual(idx);
++    const SceNpSignalingConnId conn = (SceNpSignalingConnId)(idx + 1);
++    vm_write32((u32)(uintptr_t)connId, conn);
++    if (c->state[ctxId - 1] != SIGNALING_ACTIVATED) {
++        c->state[ctxId - 1] = SIGNALING_ACTIVATED;
++        conn_event(ctxId, conn, SCE_NP_SIGNALING_EVENT_ESTABLISHED);
++        conn_event(ctxId, conn, SCE_NP_SIGNALING_EVENT_EXT_PEER_ACTIVATED);
++        conn_event(ctxId, conn, SCE_NP_SIGNALING_EVENT_EXT_MUTUAL_ACTIVATED);
+     }
+     return CELL_OK;
+ }
+
++/* Deactivation leaves an inactive ID. Termination forgets that ID for this
++ * context. Matching2 can still report the peer to other contexts. */
++static s32 signaling_close_connection(SceNpSignalingCtxId ctxId, SceNpSignalingConnId connId, u8 state)
++{
++    const s32 status = signaling_ctx_check(ctxId);
++    if (status != CELL_OK) return status;
++    SignalingConn* c = conn_get(ctxId, connId);
++    if (!c) return (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND;
++    const int was_active = conn_is_active(c, ctxId);
++    c->state[ctxId - 1] = state;
++    if (was_active) conn_event(ctxId, connId, SCE_NP_SIGNALING_EVENT_DEAD);
++    return CELL_OK;
 +}
 +
  s32 sceNpSignalingDeactivateConnection(SceNpSignalingCtxId ctxId,
@@ -2189,18 +2471,85 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  {
 -    (void)ctxId; (void)connId;
 -    return CELL_OK;
-+    return signaling_conn_check(ctxId, connId);
++    return signaling_close_connection(ctxId, connId, SIGNALING_DEACTIVATED);
 +}
 +
-+s32 sceNpSignalingTerminateConnection(SceNpSignalingCtxId ctxId, SceNpSignalingConnId connId)
++s32 sceNpSignalingTerminateConnection(SceNpSignalingCtxId ctxId,
++                                         SceNpSignalingConnId connId)
 +{
-+    return signaling_conn_check(ctxId, connId);
++    return signaling_close_connection(ctxId, connId, SIGNALING_TERMINATED);
  }
  
  s32 sceNpSignalingGetConnectionStatus(SceNpSignalingCtxId ctxId,
+@@ -228,9 +260,11 @@ s32 sceNpSignalingGetConnectionStatus(SceNpSignalingCtxId ctxId,
+                                         s32* connStatus,
+                                         u32* peerAddr, u16* peerPort)
+ {
+-    (void)ctxId;
+-    const SignalingConn* c = conn_get(connId);
+-    if (connStatus) vm_write32((u32)(uintptr_t)connStatus, (u32)(c ? c->status : SCE_NP_SIGNALING_CONN_STATUS_INACTIVE));
++    const s32 status = signaling_ctx_check(ctxId);
++    if (status != CELL_OK) return status;
++    const SignalingConn* c = conn_get(ctxId, connId);
++    if (connStatus) vm_write32((u32)(uintptr_t)connStatus, c && conn_is_active(c, ctxId)
++                               ? SCE_NP_SIGNALING_CONN_STATUS_ACTIVE : SCE_NP_SIGNALING_CONN_STATUS_INACTIVE);
+     if (peerAddr) vm_write32((u32)(uintptr_t)peerAddr, c ? conn_addr(c) : 0u);
+     if (peerPort) vm_write16((u32)(uintptr_t)peerPort, (u16)(c ? c->port : 0));
+     return c ? CELL_OK : (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND;
+@@ -240,9 +274,10 @@ s32 sceNpSignalingGetConnectionInfo(SceNpSignalingCtxId ctxId,
+                                       SceNpSignalingConnId connId,
+                                       s32 code, void* info)
+ {
+-    (void)ctxId;
++    const s32 status = signaling_ctx_check(ctxId);
++    if (status != CELL_OK) return status;
+     if (!info) return (s32)SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
+-    const SignalingConn* c = conn_get(connId);
++    const SignalingConn* c = conn_get(ctxId, connId);
+     if (!c) return (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND;
+     const u32 ea = (u32)(uintptr_t)info;
+     switch (code) {
+@@ -266,16 +301,16 @@ s32 sceNpSignalingGetConnectionInfo(SceNpSignalingCtxId ctxId,
+ s32 sceNpSignalingGetConnectionFromNpId(SceNpSignalingCtxId ctxId, const void* npId,
+                                           SceNpSignalingConnId* connId)
+ {
+-    (void)ctxId;
++    const s32 status = signaling_ctx_check(ctxId);
++    if (status != CELL_OK) return status;
+     if (!npId || !connId) return (s32)SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
+     char id[17] = {0};
+     for (u32 o = 0; o < 16; o++) id[o] = (char)vm_read8((u32)(uintptr_t)npId + o);
+-    for (int i = 0; i < SCE_NP_SIGNALING_CONN_MAX; i++)
+-        if (s_conn[i].used && strcmp(s_conn[i].online_id, id) == 0) {
+-            vm_write32((u32)(uintptr_t)connId, (u32)(i + 1));
+-            return CELL_OK;
+-        }
+-    return (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND;
++    const int idx = conn_find(id, 0);
++    if (idx < 0 || !conn_get(ctxId, (SceNpSignalingConnId)(idx + 1)))
++        return (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND;
++    vm_write32((u32)(uintptr_t)connId, (u32)(idx + 1));
++    return CELL_OK;
+ }
+
+ s32 sceNpSignalingGetLocalNetInfo(u32* localAddr, u16* localPort)
+@@ -289,8 +324,9 @@ s32 sceNpSignalingGetPeerNetInfo(SceNpSignalingCtxId ctxId,
+                                    SceNpSignalingConnId connId,
+                                    u32* peerAddr, u16* peerPort)
+ {
+-    (void)ctxId;
+-    const SignalingConn* c = conn_get(connId);
++    const s32 status = signaling_ctx_check(ctxId);
++    if (status != CELL_OK) return status;
++    const SignalingConn* c = conn_get(ctxId, connId);
+     if (peerAddr) vm_write32((u32)(uintptr_t)peerAddr, c ? conn_addr(c) : 0u);
+     if (peerPort) vm_write16((u32)(uintptr_t)peerPort, (u16)(c ? c->port : 0));
+     return c ? CELL_OK : (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND;
+diff --git a/libs/network/sceNpSignaling.h b/libs/network/sceNpSignaling.h
+index a37b2c8..428eb72 100644
 --- a/libs/network/sceNpSignaling.h
 +++ b/libs/network/sceNpSignaling.h
-@@ -16,13 +16,16 @@
+@@ -16,13 +16,16 @@ extern "C" {
  #endif
  
  /* Error codes */
@@ -2224,6 +2573,8 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  /* Constants */
  #define SCE_NP_SIGNALING_CTX_MAX           8
+diff --git a/libs/network/sceNpTus.c b/libs/network/sceNpTus.c
+index d60ce17..83941fe 100644
 --- a/libs/network/sceNpTus.c
 +++ b/libs/network/sceNpTus.c
 @@ -1,336 +1,383 @@
@@ -2254,60 +2605,57 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -#include <stdlib.h>
 -#include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
 -#include "../guest_struct.h"   /* GUEST_EA, vm_read/vm_write: guest EA -> host */
--
--/* ---------------------------------------------------------------------------
-- * Internal state
-- * -----------------------------------------------------------------------*/
--
--static int s_initialized = 0;
 +#include "../../runtime/ppu/ppu_context.h"
 +#include "../../runtime/ppu/ppu_memory.h"   /* vm_read, vm_write: guest EA -> host, byte-swapped */
 +#include "../../include/ps3emu/nid.h"
+
+-/* ---------------------------------------------------------------------------
+- * Internal state
+- * -----------------------------------------------------------------------*/
++int np_is_initialized(void);   /* sceNp.c: sceNpInit has run */
+
+-static int s_initialized = 0;
++#define TUS_COMMUNITY_ERROR_TOO_MANY_OBJECTS 0x8002a107   /* [src:rpcs3-scenp] */
++#define TUS_COMMUNITY_ERROR_ABORTED          0x8002a109
  
 -typedef struct {
 -    int in_use;
 -} TusCtxSlot;
 -
 -static TusCtxSlot s_ctx[SCE_NP_TUS_MAX_CTX];
-+int np_is_initialized(void);   /* sceNp.c: sceNpInit has run */
++enum { TUS_FREE, TUS_TITLE, TUS_TRANS };
  
 -/* Local variable storage */
--typedef struct {
+ typedef struct {
 -    int valid;
 -    s64 value;
 -    u64 timestamp;
 -} TusVarSlot;
-+#define TUS_COMMUNITY_ERROR_TOO_MANY_OBJECTS 0x8002a107   /* [src:rpcs3-scenp] */
-+#define TUS_COMMUNITY_ERROR_ABORTED          0x8002a109
- 
--static TusVarSlot s_variables[SCE_NP_TUS_MAX_SLOT_NUM];
-+enum { TUS_FREE, TUS_TITLE, TUS_TRANS };
- 
--/* Local data storage */
- typedef struct {
--    int valid;
--    u8* data;
--    u32 dataSize;
--    SceNpTusDataInfo info;
--} TusDataSlot;
--
--static TusDataSlot s_data[SCE_NP_TUS_MAX_SLOT_NUM];
 +    int kind;
 +    s32 title;      /* TRANS: its title context */
 +    int done;       /* TRANS: a request has finished */
 +    s32 result;     /* TRANS: that request's result */
 +    u32 timeout;
 +} tus_ctx;
-+
+ 
+-static TusVarSlot s_variables[SCE_NP_TUS_MAX_SLOT_NUM];
 +static int     s_initialized;
 +static tus_ctx s_ctx[SCE_NP_TUS_MAX_CTX_NUM + 1];   /* 1-based */
-+
+ 
+-/* Local data storage */
+-typedef struct {
+-    int valid;
+-    u8* data;
+-    u32 dataSize;
+-    SceNpTusDataInfo info;
+-} TusDataSlot;
 +static tus_ctx* ctx_get(s32 id, int kind)
 +{
 +    if (id < 1 || id > SCE_NP_TUS_MAX_CTX_NUM || s_ctx[id].kind != kind) return NULL;
 +    return &s_ctx[id];
 +}
-+
+
+-static TusDataSlot s_data[SCE_NP_TUS_MAX_SLOT_NUM];
 +static s32 ctx_new(int kind, s32 title)
 +{
 +    for (s32 i = 1; i <= SCE_NP_TUS_MAX_CTX_NUM; i++)
@@ -2350,13 +2698,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -
 -    if (!s_initialized)
 -        return (s32)SCE_NP_TUS_ERROR_NOT_INITIALIZED;
-+    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    if (!np_is_initialized()) return (s32)SCE_NP_ERROR_NOT_INITIALIZED;
-+    memset(s_ctx, 0, sizeof(s_ctx));
-+    s_initialized = 0;
-+    return CELL_OK;
-+}
- 
+-
 -    /* Free allocated data blobs */
 -    for (int i = 0; i < SCE_NP_TUS_MAX_SLOT_NUM; i++) {
 -        if (s_data[i].valid && s_data[i].data) {
@@ -2364,46 +2706,24 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -            s_data[i].data = NULL;
 -        }
 -    }
-+/* (const SceNpCommunicationId*, const SceNpCommunicationPassphrase*, const SceNpId* selfNpId): the id (> 0). */
-+s32 sceNpTusCreateTitleCtx(u32 communicationId, u32 passphrase, u32 selfNpId)
-+{
+-
 +    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    if (!communicationId || !passphrase || !selfNpId) return (s32)SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
-+    return ctx_new(TUS_TITLE, 0);
-+}
- 
--    s_initialized = 0;
-+s32 sceNpTusDestroyTitleCtx(s32 titleCtxId)
-+{
-+    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    if (!ctx_get(titleCtxId, TUS_TITLE)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-+    for (s32 i = 1; i <= SCE_NP_TUS_MAX_CTX_NUM; i++)   /* its transactions go with it */
-+        if (s_ctx[i].kind == TUS_TRANS && s_ctx[i].title == titleCtxId) s_ctx[i].kind = TUS_FREE;
-+    s_ctx[titleCtxId].kind = TUS_FREE;
++    if (!np_is_initialized()) return (s32)SCE_NP_ERROR_NOT_INITIALIZED;
++    memset(s_ctx, 0, sizeof(s_ctx));
+     s_initialized = 0;
      return CELL_OK;
  }
  
 -/* ---------------------------------------------------------------------------
 - * Context management
 - * -----------------------------------------------------------------------*/
-+s32 sceNpTusCreateTransactionCtx(s32 titleCtxId)
-+{
-+    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    if (!np_signed_in()) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
-+    if (!ctx_get(titleCtxId, TUS_TITLE)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-+    return ctx_new(TUS_TRANS, titleCtxId);
-+}
- 
+-
 -s32 sceNpTusCreateCtx(SceNpTusCtx* ctx)
-+s32 sceNpTusDestroyTransactionCtx(s32 transId)
++/* (const SceNpCommunicationId*, const SceNpCommunicationPassphrase*, const SceNpId* selfNpId): the id (> 0). */
++s32 sceNpTusCreateTitleCtx(u32 communicationId, u32 passphrase, u32 selfNpId)
  {
 -    printf("[sceNpTus] CreateCtx()\n");
-+    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    if (!ctx_get(transId, TUS_TRANS)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-+    s_ctx[transId].kind = TUS_FREE;
-+    return CELL_OK;
-+}
- 
+-
 -    if (!s_initialized)
 -        return (s32)SCE_NP_TUS_ERROR_NOT_INITIALIZED;
 -    if (!ctx)
@@ -2417,103 +2737,60 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -        }
 -    }
 -    return (s32)SCE_NP_TUS_ERROR_OUT_OF_MEMORY;
-+/* timeout in microseconds, at least 10 s */
-+s32 sceNpTusSetTimeout(s32 ctxId, u32 timeout)
-+{
 +    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    if (timeout < 10000000u) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-+    tus_ctx* c = ctx_get(ctxId, TUS_TRANS);
-+    if (!c) c = ctx_get(ctxId, TUS_TITLE);
-+    if (!c) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-+    c->timeout = timeout;
-+    return CELL_OK;
++    if (!communicationId || !passphrase || !selfNpId) return (s32)SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
++    return ctx_new(TUS_TITLE, 0);
  }
  
 -s32 sceNpTusDestroyCtx(SceNpTusCtx ctx)
-+/* Every request finishes at once, so there is nothing left to abort; a later poll still sees its result. */
-+s32 sceNpTusAbortTransaction(s32 transId)
++s32 sceNpTusDestroyTitleCtx(s32 titleCtxId)
  {
 -    printf("[sceNpTus] DestroyCtx(ctx=%u)\n", ctx);
-+    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    tus_ctx* t = ctx_get(transId, TUS_TRANS);
-+    if (!t) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-+    if (!t->done) { t->done = 1; t->result = (s32)TUS_COMMUNITY_ERROR_ABORTED; }
-+    return CELL_OK;
-+}
- 
+-
 -    if (ctx >= SCE_NP_TUS_MAX_CTX || !s_ctx[ctx].in_use)
 -        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
-+/* *result = the request's result; CELL_OK. */
-+s32 sceNpTusWaitAsync(s32 transId, u32 result)
-+{
-+    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    tus_ctx* t = ctx_get(transId, TUS_TRANS);
-+    if (!t) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-+    if (result) vm_write32(result, (u32)(t->done ? t->result : 0));
-+    return CELL_OK;
-+}
- 
+-
 -    s_ctx[ctx].in_use = 0;
-+/* 0 and *result once finished, 1 while running (ASSUMPTION: a transaction that never got a request counts as
-+ * running, as nothing finished). */
-+s32 sceNpTusPollAsync(s32 transId, u32 result)
-+{
 +    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    tus_ctx* t = ctx_get(transId, TUS_TRANS);
-+    if (!t) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-+    if (!t->done) return 1;
-+    if (result) vm_write32(result, (u32)t->result);
++    if (!ctx_get(titleCtxId, TUS_TITLE)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
++    for (s32 i = 1; i <= SCE_NP_TUS_MAX_CTX_NUM; i++)   /* its transactions go with it */
++        if (s_ctx[i].kind == TUS_TRANS && s_ctx[i].title == titleCtxId) s_ctx[i].kind = TUS_FREE;
++    s_ctx[titleCtxId].kind = TUS_FREE;
      return CELL_OK;
  }
  
- /* ---------------------------------------------------------------------------
+-/* ---------------------------------------------------------------------------
 - * Variable operations
-+ * Requests
-  * -----------------------------------------------------------------------*/
- 
+- * -----------------------------------------------------------------------*/
+-
 -s32 sceNpTusSetVariable(SceNpTusCtx ctx, u32 slotId, s64 variable,
 -                          void* option)
-+/* The common tail: initialised, the target, the sign-in, the transaction; then the server's answer. */
-+static s32 tus_request(s32 transId, u32 target, int async)
++s32 sceNpTusCreateTransactionCtx(s32 titleCtxId)
  {
 -    (void)ctx; (void)option;
-+    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-+    if (!target) return (s32)SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
-+    if (!np_signed_in()) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
-+    tus_ctx* t = ctx_get(transId, TUS_TRANS);
-+    if (!t) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
-+    t->done = 1;
-+    t->result = (s32)SCE_NP_COMMUNITY_SERVER_ERROR_NO_SUCH_TITLE;
-+    return async ? CELL_OK : t->result;
-+}
- 
+-
 -    printf("[sceNpTus] SetVariable(slot=%u, val=%lld)\n",
 -           slotId, (long long)variable);
-+static int slots_valid(u32 slotIdArray, s32 n)
-+{
-+    for (s32 i = 0; i < n; i++)
-+        if ((s32)vm_read32(slotIdArray + 4u * (u32)i) < 0) return 0;
-+    return 1;
-+}
- 
+-
 -    if (!s_initialized)
 -        return (s32)SCE_NP_TUS_ERROR_NOT_INITIALIZED;
 -    if (slotId >= SCE_NP_TUS_MAX_SLOT_NUM)
 -        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
--
++    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
++    if (!np_signed_in()) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
++    if (!ctx_get(titleCtxId, TUS_TITLE)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
++    return ctx_new(TUS_TRANS, titleCtxId);
++}
+
 -    s_variables[slotId].valid = 1;
 -    s_variables[slotId].value = variable;
 -    s_variables[slotId].timestamp++;
--    return CELL_OK;
-+/* (transId, const SceNpId* targetNpId, const SceNpTusSlotId* slotIdArray, const s64* variableArray, arrayNum, option) */
-+static s32 set_multislot_variable(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray, s32 arrayNum,
-+                                  u32 option, int async)
++s32 sceNpTusDestroyTransactionCtx(s32 transId)
 +{
-+    if (!slotIdArray || !variableArray) return (s32)SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
-+    if (arrayNum == 0 || option) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-+    if (arrayNum > SCE_NP_TUS_MAX_SLOT_NUM_PER_TRANS) return (s32)SCE_NP_COMMUNITY_ERROR_TOO_MANY_SLOTID;
-+    if (!slots_valid(slotIdArray, arrayNum)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-+    return tus_request(transId, targetNpId, async);
++    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
++    if (!ctx_get(transId, TUS_TRANS)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
++    s_ctx[transId].kind = TUS_FREE;
+     return CELL_OK;
  }
  
 -/* SceNpTusVariable is { s64 variable; u64 lastChangedDate; char ownerNpId[20];
@@ -2521,7 +2798,9 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 - * word-at-a-time copy -- big-endian puts the high word first and a
 - * little-endian host the low one -- so it goes out field by field. */
 -static void tus_variable_store(u32 ea, const SceNpTusVariable* h)
--{
++/* timeout in microseconds, at least 10 s */
++s32 sceNpTusSetTimeout(s32 ctxId, u32 timeout)
+ {
 -    if (!ea)
 -        return;
 -    vm_write64(ea + (u32)offsetof(SceNpTusVariable, variable),        (u64)h->variable);
@@ -2531,11 +2810,20 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -    vm_write8(ea + (u32)offsetof(SceNpTusVariable, hasData), h->hasData);
 -    for (u32 i = 0; i < sizeof(h->reserved); i++)
 -        vm_write8(ea + (u32)offsetof(SceNpTusVariable, reserved) + i, 0);
--}
--
++    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
++    if (timeout < 10000000u) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
++    tus_ctx* c = ctx_get(ctxId, TUS_TRANS);
++    if (!c) c = ctx_get(ctxId, TUS_TITLE);
++    if (!c) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
++    c->timeout = timeout;
++    return CELL_OK;
+ }
+
 -s32 sceNpTusGetVariable(SceNpTusCtx ctx, const void* npId, u32 slotId,
 -                          SceNpTusVariable* outVariable, void* option)
--{
++/* Every request finishes at once, so there is nothing left to abort; a later poll still sees its result. */
++s32 sceNpTusAbortTransaction(s32 transId)
+ {
 -    (void)ctx; (void)npId; (void)option;
 -
 -    if (!s_initialized)
@@ -2553,16 +2841,18 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -    hv.hasData         = 1;
 -    strncpy(hv.ownerNpId, "ps3recomp_user", sizeof(hv.ownerNpId) - 1);
 -    tus_variable_store(GUEST_EA(outVariable), &hv);
--    return CELL_OK;
-+s32 sceNpTusSetMultiSlotVariable(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray, s32 arrayNum, u32 option)
-+{
-+    return set_multislot_variable(transId, targetNpId, slotIdArray, variableArray, arrayNum, option, 0);
++    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
++    tus_ctx* t = ctx_get(transId, TUS_TRANS);
++    if (!t) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
++    if (!t->done) { t->done = 1; t->result = (s32)TUS_COMMUNITY_ERROR_ABORTED; }
+     return CELL_OK;
  }
  
 -s32 sceNpTusTryAndSetVariable(SceNpTusCtx ctx, u32 slotId,
 -                                s32 opType, s64 variable,
 -                                SceNpTusVariable* outVariable, void* option)
-+s32 sceNpTusSetMultiSlotVariableAsync(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray, s32 arrayNum, u32 option)
++/* *result = the request's result; CELL_OK. */
++s32 sceNpTusWaitAsync(s32 transId, u32 result)
  {
 -    (void)opType;
 -    s32 rc = sceNpTusSetVariable(ctx, slotId, variable, option);
@@ -2570,18 +2860,101 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -        sceNpTusGetVariable(ctx, NULL, slotId, outVariable, option);
 -    }
 -    return rc;
-+    return set_multislot_variable(transId, targetNpId, slotIdArray, variableArray, arrayNum, option, 1);
++    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
++    tus_ctx* t = ctx_get(transId, TUS_TRANS);
++    if (!t) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
++    if (result) vm_write32(result, (u32)(t->done ? t->result : 0));
++    return CELL_OK;
  }
  
 -s32 sceNpTusAddAndGetVariable(SceNpTusCtx ctx, u32 slotId,
 -                                s64 inVariable, SceNpTusVariable* outVariable,
 -                                void* option)
-+/* (transId, targetNpId*, slotIdArray*, SceNpTusVariable* variableArray, variableArraySize, arrayNum, option) */
-+static s32 get_multislot_variable(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray,
-+                                  u32 variableArraySize, s32 arrayNum, u32 option, int async)
++/* 0 and *result once finished, 1 while running (ASSUMPTION: a transaction that never got a request counts as
++ * running, as nothing finished). */
++s32 sceNpTusPollAsync(s32 transId, u32 result)
  {
 -    if (slotId >= SCE_NP_TUS_MAX_SLOT_NUM)
 -        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
+-
+-    s64 current = s_variables[slotId].valid ? s_variables[slotId].value : 0;
+-    return sceNpTusTryAndSetVariable(ctx, slotId, 0, current + inVariable,
+-                                      outVariable, option);
++    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
++    tus_ctx* t = ctx_get(transId, TUS_TRANS);
++    if (!t) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
++    if (!t->done) return 1;
++    if (result) vm_write32(result, (u32)t->result);
++    return CELL_OK;
+ }
+ 
+-s32 sceNpTusDeleteMultiSlotVariable(SceNpTusCtx ctx, const u32* slotIds,
+-                                      u32 slotNum, void* option)
++/* ---------------------------------------------------------------------------
++ * Requests
++ * -----------------------------------------------------------------------*/
++
++/* The common tail: initialised, the target, the sign-in, the transaction; then the server's answer. */
++static s32 tus_request(s32 transId, u32 target, int async)
+ {
+-    (void)ctx; (void)option;
++    if (!s_initialized) return (s32)SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
++    if (!target) return (s32)SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
++    if (!np_signed_in()) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
++    tus_ctx* t = ctx_get(transId, TUS_TRANS);
++    if (!t) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ID;
++    t->done = 1;
++    t->result = (s32)SCE_NP_COMMUNITY_SERVER_ERROR_NO_SUCH_TITLE;
++    return async ? CELL_OK : t->result;
++}
+ 
+-    if (!slotIds)
+-        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
++static int slots_valid(u32 slotIdArray, s32 n)
++{
++    for (s32 i = 0; i < n; i++)
++        if ((s32)vm_read32(slotIdArray + 4u * (u32)i) < 0) return 0;
++    return 1;
++}
+ 
+-    for (u32 i = 0; i < slotNum; i++) {
+-        if (slotIds[i] < SCE_NP_TUS_MAX_SLOT_NUM)
+-            s_variables[slotIds[i]].valid = 0;
+-    }
+-    return CELL_OK;
++/* (transId, const SceNpId* targetNpId, const SceNpTusSlotId* slotIdArray, const s64* variableArray, arrayNum, option) */
++static s32 set_multislot_variable(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray, s32 arrayNum,
++                                  u32 option, int async)
++{
++    if (!slotIdArray || !variableArray) return (s32)SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
++    if (arrayNum == 0 || option) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
++    if (arrayNum > SCE_NP_TUS_MAX_SLOT_NUM_PER_TRANS) return (s32)SCE_NP_COMMUNITY_ERROR_TOO_MANY_SLOTID;
++    if (!slots_valid(slotIdArray, arrayNum)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
++    return tus_request(transId, targetNpId, async);
+ }
+ 
+-/* ---------------------------------------------------------------------------
+- * Data operations
+- * -----------------------------------------------------------------------*/
++s32 sceNpTusSetMultiSlotVariable(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray, s32 arrayNum, u32 option)
++{
++    return set_multislot_variable(transId, targetNpId, slotIdArray, variableArray, arrayNum, option, 0);
++}
+ 
+-s32 sceNpTusSetData(SceNpTusCtx ctx, u32 slotId,
+-                      const void* data, u32 dataSize,
+-                      const SceNpTusDataInfo* info, void* option)
++s32 sceNpTusSetMultiSlotVariableAsync(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray, s32 arrayNum, u32 option)
+ {
+-    (void)ctx; (void)option;
++    return set_multislot_variable(transId, targetNpId, slotIdArray, variableArray, arrayNum, option, 1);
++}
+
+-    printf("[sceNpTus] SetData(slot=%u, size=%u)\n", slotId, dataSize);
++/* (transId, targetNpId*, slotIdArray*, SceNpTusVariable* variableArray, variableArraySize, arrayNum, option) */
++static s32 get_multislot_variable(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray,
++                                  u32 variableArraySize, s32 arrayNum, u32 option, int async)
++{
 +    if (!slotIdArray || !variableArray) return (s32)SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
 +    if (arrayNum == 0 || option) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
 +    if (variableArraySize != (u32)arrayNum * SCE_NP_TUS_VARIABLE_SIZE) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
@@ -2589,27 +2962,31 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if (!slots_valid(slotIdArray, arrayNum)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
 +    return tus_request(transId, targetNpId, async);
 +}
- 
--    s64 current = s_variables[slotId].valid ? s_variables[slotId].value : 0;
--    return sceNpTusTryAndSetVariable(ctx, slotId, 0, current + inVariable,
--                                      outVariable, option);
+
+-    if (!s_initialized)
+-        return (s32)SCE_NP_TUS_ERROR_NOT_INITIALIZED;
+-    if (slotId >= SCE_NP_TUS_MAX_SLOT_NUM || !data)
+-        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
 +s32 sceNpTusGetMultiSlotVariable(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray,
 +                                 u32 variableArraySize, s32 arrayNum, u32 option)
 +{
 +    return get_multislot_variable(transId, targetNpId, slotIdArray, variableArray, variableArraySize, arrayNum, option, 0);
- }
- 
--s32 sceNpTusDeleteMultiSlotVariable(SceNpTusCtx ctx, const u32* slotIds,
--                                      u32 slotNum, void* option)
++}
+
+-    /* Free existing data */
+-    if (s_data[slotId].data) {
+-        free(s_data[slotId].data);
+-        s_data[slotId].data = NULL;
+-    }
 +s32 sceNpTusGetMultiSlotVariableAsync(s32 transId, u32 targetNpId, u32 slotIdArray, u32 variableArray,
 +                                      u32 variableArraySize, s32 arrayNum, u32 option)
- {
--    (void)ctx; (void)option;
++{
 +    return get_multislot_variable(transId, targetNpId, slotIdArray, variableArray, variableArraySize, arrayNum, option, 1);
 +}
- 
--    if (!slotIds)
--        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
+
+-    s_data[slotId].data = (u8*)malloc(dataSize);
+-    if (!s_data[slotId].data)
+-        return (s32)SCE_NP_TUS_ERROR_OUT_OF_MEMORY;
 +/* (transId, const SceNpId* targetNpIdArray, slotId, variableArray*, variableArraySize, arrayNum, option) */
 +static s32 get_multiuser_variable(s32 transId, u32 targetNpIdArray, s32 slotId, u32 variableArray,
 +                                  u32 variableArraySize, s32 arrayNum, u32 option, int async)
@@ -2621,54 +2998,16 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if (slotId < 0) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
 +    return tus_request(transId, targetNpIdArray, async);
 +}
- 
--    for (u32 i = 0; i < slotNum; i++) {
--        if (slotIds[i] < SCE_NP_TUS_MAX_SLOT_NUM)
--            s_variables[slotIds[i]].valid = 0;
--    }
--    return CELL_OK;
+
+-    memcpy(s_data[slotId].data, GUEST_PTR(data, const void*), dataSize);
+-    s_data[slotId].dataSize = dataSize;
+-    s_data[slotId].valid = 1;
 +s32 sceNpTusGetMultiUserVariable(s32 transId, u32 targetNpIdArray, s32 slotId, u32 variableArray,
 +                                 u32 variableArraySize, s32 arrayNum, u32 option)
 +{
 +    return get_multiuser_variable(transId, targetNpIdArray, slotId, variableArray, variableArraySize, arrayNum, option, 0);
- }
- 
--/* ---------------------------------------------------------------------------
-- * Data operations
-- * -----------------------------------------------------------------------*/
-+s32 sceNpTusGetMultiUserVariableAsync(s32 transId, u32 targetNpIdArray, s32 slotId, u32 variableArray,
-+                                      u32 variableArraySize, s32 arrayNum, u32 option)
-+{
-+    return get_multiuser_variable(transId, targetNpIdArray, slotId, variableArray, variableArraySize, arrayNum, option, 1);
 +}
- 
--s32 sceNpTusSetData(SceNpTusCtx ctx, u32 slotId,
--                      const void* data, u32 dataSize,
--                      const SceNpTusDataInfo* info, void* option)
--{
--    (void)ctx; (void)option;
--
--    printf("[sceNpTus] SetData(slot=%u, size=%u)\n", slotId, dataSize);
--
--    if (!s_initialized)
--        return (s32)SCE_NP_TUS_ERROR_NOT_INITIALIZED;
--    if (slotId >= SCE_NP_TUS_MAX_SLOT_NUM || !data)
--        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
--
--    /* Free existing data */
--    if (s_data[slotId].data) {
--        free(s_data[slotId].data);
--        s_data[slotId].data = NULL;
--    }
--
--    s_data[slotId].data = (u8*)malloc(dataSize);
--    if (!s_data[slotId].data)
--        return (s32)SCE_NP_TUS_ERROR_OUT_OF_MEMORY;
--
--    memcpy(s_data[slotId].data, GUEST_PTR(data, const void*), dataSize);
--    s_data[slotId].dataSize = dataSize;
--    s_data[slotId].valid = 1;
--
+
 -    if (info) {
 -        s_data[slotId].info.infoSize = vm_read32(GUEST_EA(info));
 -        memcpy(s_data[slotId].info.data,
@@ -2676,6 +3015,13 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -               sizeof(s_data[slotId].info.data));
 -    } else
 -        memset(&s_data[slotId].info, 0, sizeof(SceNpTusDataInfo));
++s32 sceNpTusGetMultiUserVariableAsync(s32 transId, u32 targetNpIdArray, s32 slotId, u32 variableArray,
++                                      u32 variableArraySize, s32 arrayNum, u32 option)
++{
++    return get_multiuser_variable(transId, targetNpIdArray, slotId, variableArray, variableArraySize, arrayNum, option, 1);
++}
+
+-    return CELL_OK;
 +/* (transId, targetNpId*, slotId, s64 inVariable, SceNpTusVariable* outVariable, outVariableSize, OptParam* option) */
 +static s32 add_and_get_variable(s32 transId, u32 targetNpId, s32 slotId, u32 outVariableSize, u32 option, int async)
 +{
@@ -2684,45 +3030,23 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if ((option && vm_read32(option) != SCE_NP_TUS_ADD_AND_GET_OPT_SIZE) || outVariableSize != SCE_NP_TUS_VARIABLE_SIZE)
 +        return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
 +    return tus_request(transId, targetNpId, async);
-+}
- 
--    return CELL_OK;
-+s32 sceNpTusAddAndGetVariable(s32 transId, u32 targetNpId, s32 slotId, s64 inVariable, u32 outVariable,
-+                              u32 outVariableSize, u32 option)
-+{
-+    (void)inVariable; (void)outVariable;
-+    return add_and_get_variable(transId, targetNpId, slotId, outVariableSize, option, 0);
  }
  
 -s32 sceNpTusGetData(SceNpTusCtx ctx, const void* npId, u32 slotId,
 -                      void* data, u32 dataSize, u32* outDataSize,
 -                      SceNpTusDataInfo* outInfo, void* option)
--{
++s32 sceNpTusAddAndGetVariable(s32 transId, u32 targetNpId, s32 slotId, s64 inVariable, u32 outVariable,
++                              u32 outVariableSize, u32 option)
+ {
 -    (void)ctx; (void)npId; (void)option;
--
++    (void)inVariable; (void)outVariable;
++    return add_and_get_variable(transId, targetNpId, slotId, outVariableSize, option, 0);
++}
+
 -    if (!s_initialized)
 -        return (s32)SCE_NP_TUS_ERROR_NOT_INITIALIZED;
 -    if (slotId >= SCE_NP_TUS_MAX_SLOT_NUM)
 -        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
--
--    if (!s_data[slotId].valid)
--        return (s32)SCE_NP_TUS_ERROR_DATA_NOT_FOUND;
--
--    u32 copySize = s_data[slotId].dataSize;
--    if (copySize > dataSize)
--        copySize = dataSize;
--
--    if (data && copySize > 0)
--        memcpy(GUEST_PTR(data, void*), s_data[slotId].data, copySize);
--
--    if (outDataSize)
--        vm_write32((u32)(uintptr_t)outDataSize, (u32)s_data[slotId].dataSize);
--
--    if (outInfo) {
--        vm_write32(GUEST_EA(outInfo), s_data[slotId].info.infoSize);
--        memcpy(vm_base + GUEST_EA(outInfo) + offsetof(SceNpTusDataInfo, data),
--               s_data[slotId].info.data, sizeof(s_data[slotId].info.data));
--    }
 +s32 sceNpTusAddAndGetVariableAsync(s32 transId, u32 targetNpId, s32 slotId, s64 inVariable, u32 outVariable,
 +                                   u32 outVariableSize, u32 option)
 +{
@@ -2730,7 +3054,8 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    return add_and_get_variable(transId, targetNpId, slotId, outVariableSize, option, 1);
 +}
  
--    return CELL_OK;
+-    if (!s_data[slotId].valid)
+-        return (s32)SCE_NP_TUS_ERROR_DATA_NOT_FOUND;
 +/* (transId, targetNpId*, slotId, opeType, s64 variable, resultVariable*, resultVariableSize, OptParam* option) */
 +static s32 try_and_set_variable(s32 transId, u32 targetNpId, s32 slotId, u32 resultVariable,
 +                                u32 resultVariableSize, u32 option, int async)
@@ -2741,20 +3066,20 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if ((option && vm_read32(option) != SCE_NP_TUS_TRY_AND_SET_OPT_SIZE) || resultVariableSize != SCE_NP_TUS_VARIABLE_SIZE)
 +        return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
 +    return tus_request(transId, targetNpId, async);
- }
++}
  
--s32 sceNpTusDeleteMultiSlotData(SceNpTusCtx ctx, const u32* slotIds,
--                                  u32 slotNum, void* option)
+-    u32 copySize = s_data[slotId].dataSize;
+-    if (copySize > dataSize)
+-        copySize = dataSize;
 +s32 sceNpTusTryAndSetVariable(s32 transId, u32 targetNpId, s32 slotId, s32 opeType, s64 variable,
 +                              u32 resultVariable, u32 resultVariableSize, u32 option)
- {
--    (void)ctx; (void)option;
++{
 +    (void)opeType; (void)variable;
 +    return try_and_set_variable(transId, targetNpId, slotId, resultVariable, resultVariableSize, option, 0);
 +}
  
--    if (!slotIds)
--        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
+-    if (data && copySize > 0)
+-        memcpy(GUEST_PTR(data, void*), s_data[slotId].data, copySize);
 +s32 sceNpTusTryAndSetVariableAsync(s32 transId, u32 targetNpId, s32 slotId, s32 opeType, s64 variable,
 +                                   u32 resultVariable, u32 resultVariableSize, u32 option)
 +{
@@ -2762,14 +3087,8 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    return try_and_set_variable(transId, targetNpId, slotId, resultVariable, resultVariableSize, option, 1);
 +}
  
--    for (u32 i = 0; i < slotNum; i++) {
--        if (slotIds[i] < SCE_NP_TUS_MAX_SLOT_NUM && s_data[slotIds[i]].valid) {
--            free(s_data[slotIds[i]].data);
--            s_data[slotIds[i]].data = NULL;
--            s_data[slotIds[i]].valid = 0;
--        }
--    }
--    return CELL_OK;
+-    if (outDataSize)
+-        vm_write32((u32)(uintptr_t)outDataSize, (u32)s_data[slotId].dataSize);
 +/* (transId, targetNpId*, slotIdArray*, arrayNum, option) */
 +static s32 delete_multislot_variable(s32 transId, u32 targetNpId, u32 slotIdArray, s32 arrayNum, u32 option, int async)
 +{
@@ -2778,56 +3097,64 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +    if (arrayNum > SCE_NP_TUS_MAX_SLOT_NUM_PER_TRANS) return (s32)SCE_NP_COMMUNITY_ERROR_TOO_MANY_SLOTID;
 +    if (!slots_valid(slotIdArray, arrayNum)) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
 +    return tus_request(transId, targetNpId, async);
- }
++}
  
--/* ---------------------------------------------------------------------------
-- * Async polling (all operations are synchronous in this stub)
-- * -----------------------------------------------------------------------*/
+-    if (outInfo) {
+-        vm_write32(GUEST_EA(outInfo), s_data[slotId].info.infoSize);
+-        memcpy(vm_base + GUEST_EA(outInfo) + offsetof(SceNpTusDataInfo, data),
+-               s_data[slotId].info.data, sizeof(s_data[slotId].info.data));
+-    }
 +s32 sceNpTusDeleteMultiSlotVariable(s32 transId, u32 targetNpId, u32 slotIdArray, s32 arrayNum, u32 option)
 +{
 +    return delete_multislot_variable(transId, targetNpId, slotIdArray, arrayNum, option, 0);
 +}
  
--s32 sceNpTusPollAsync(SceNpTusRequestId reqId, s32* result)
-+s32 sceNpTusDeleteMultiSlotVariableAsync(s32 transId, u32 targetNpId, u32 slotIdArray, s32 arrayNum, u32 option)
- {
--    (void)reqId;
--    if (result) vm_write32((u32)(uintptr_t)result, (u32)0); /* always done */
 -    return CELL_OK;
++s32 sceNpTusDeleteMultiSlotVariableAsync(s32 transId, u32 targetNpId, u32 slotIdArray, s32 arrayNum, u32 option)
++{
 +    return delete_multislot_variable(transId, targetNpId, slotIdArray, arrayNum, option, 1);
  }
  
--s32 sceNpTusWaitAsync(SceNpTusRequestId reqId, s32* result)
+-s32 sceNpTusDeleteMultiSlotData(SceNpTusCtx ctx, const u32* slotIds,
+-                                  u32 slotNum, void* option)
 +/* (transId, targetNpId*, slotId, SceNpTusDataStatus* dataStatus, dataStatusSize, void* data, recvSize, option).
 + * The target is checked first here ([src:rpcs3-scenptus]). */
 +static s32 get_data(s32 transId, u32 targetNpId, s32 slotId, u32 dataStatusSize, u32 option, int async)
  {
--    (void)reqId;
--    if (result) vm_write32((u32)(uintptr_t)result, (u32)0);
--    return CELL_OK;
+-    (void)ctx; (void)option;
 +    if (!targetNpId) return (s32)SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
 +    if (option || slotId < 0) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
 +    if (dataStatusSize != SCE_NP_TUS_DATA_STATUS_SIZE) return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
 +    return tus_request(transId, targetNpId, async);
- }
++}
  
--s32 sceNpTusAbortRequest(SceNpTusRequestId reqId)
+-    if (!slotIds)
+-        return (s32)SCE_NP_TUS_ERROR_INVALID_ARGUMENT;
 +s32 sceNpTusGetData(s32 transId, u32 targetNpId, s32 slotId, u32 dataStatus, u32 dataStatusSize, u32 data,
 +                    u32 recvSize, u32 option)
- {
--    (void)reqId;
--    return CELL_OK;
++{
 +    (void)dataStatus; (void)data; (void)recvSize;
 +    return get_data(transId, targetNpId, slotId, dataStatusSize, option, 0);
 +}
-+
+
+-    for (u32 i = 0; i < slotNum; i++) {
+-        if (slotIds[i] < SCE_NP_TUS_MAX_SLOT_NUM && s_data[slotIds[i]].valid) {
+-            free(s_data[slotIds[i]].data);
+-            s_data[slotIds[i]].data = NULL;
+-            s_data[slotIds[i]].valid = 0;
+-        }
+-    }
+-    return CELL_OK;
 +s32 sceNpTusGetDataAsync(s32 transId, u32 targetNpId, s32 slotId, u32 dataStatus, u32 dataStatusSize, u32 data,
 +                         u32 recvSize, u32 option)
 +{
 +    (void)dataStatus; (void)data; (void)recvSize;
 +    return get_data(transId, targetNpId, slotId, dataStatusSize, option, 1);
-+}
-+
+ }
+
+-/* ---------------------------------------------------------------------------
+- * Async polling (all operations are synchronous in this stub)
+- * -----------------------------------------------------------------------*/
 +/* (transId, targetNpId*, slotId, totalSize, sendSize, const void* data, const SceNpTusDataInfo* info, infoStructSize,
 + *  SceNpTusSetDataOptParam* option) */
 +s32 np_tus_set_data(s32 transId, u32 targetNpId, s32 slotId, u32 totalSize, u32 sendSize, u32 data, u32 info,
@@ -2839,29 +3166,42 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +        return (s32)SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
 +    return tus_request(transId, targetNpId, async);
 +}
-+
+
+-s32 sceNpTusPollAsync(SceNpTusRequestId reqId, s32* result)
 +static u64 tus_stack_arg(ppu_context* ctx, int n)   /* n >= 9 */
-+{
+ {
+-    (void)reqId;
+-    if (result) vm_write32((u32)(uintptr_t)result, (u32)0); /* always done */
+-    return CELL_OK;
 +    return vm_read64((u32)ctx->gpr[1] + 112u + 8u * (u32)(n - 9));
-+}
-+
+ }
+
+-s32 sceNpTusWaitAsync(SceNpTusRequestId reqId, s32* result)
 +static void tus_set_data_ctx(ppu_context* ctx, int async)
-+{
+ {
+-    (void)reqId;
+-    if (result) vm_write32((u32)(uintptr_t)result, (u32)0);
+-    return CELL_OK;
 +    s32 r = np_tus_set_data((s32)ctx->gpr[3], (u32)ctx->gpr[4], (s32)ctx->gpr[5], (u32)ctx->gpr[6], (u32)ctx->gpr[7],
 +                            (u32)ctx->gpr[8], (u32)ctx->gpr[9], (u32)ctx->gpr[10], (u32)tus_stack_arg(ctx, 9), async);
 +    ctx->gpr[3] = (u64)(s64)r;
-+}
-+
+ }
+
+-s32 sceNpTusAbortRequest(SceNpTusRequestId reqId)
 +static void hle_tus_set_data(ppu_context* ctx)       { tus_set_data_ctx(ctx, 0); }
 +static void hle_tus_set_data_async(ppu_context* ctx) { tus_set_data_ctx(ctx, 1); }
 +
 +extern void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
 +
 +void np_tus_register_ctx(void)
-+{
+ {
+-    (void)reqId;
+-    return CELL_OK;
 +    ps3_hle_register_ctx(ps3_compute_nid("sceNpTusSetData"), "sceNpTusSetData", hle_tus_set_data);
 +    ps3_hle_register_ctx(ps3_compute_nid("sceNpTusSetDataAsync"), "sceNpTusSetDataAsync", hle_tus_set_data_async);
  }
+diff --git a/libs/network/sceNpTus.h b/libs/network/sceNpTus.h
+index ebaeedf..fe3a890 100644
 --- a/libs/network/sceNpTus.h
 +++ b/libs/network/sceNpTus.h
 @@ -1,8 +1,11 @@
@@ -2928,6 +3268,9 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 -/* ---------------------------------------------------------------------------
 - * Functions
 - * -----------------------------------------------------------------------*/
+-
+-/* Lifecycle */
+-s32 sceNpTusInit(s32 prio, s32 stackSize, void* option);
 +/* Constants ([src:rpcs3-scenptus]) */
 +#define SCE_NP_TUS_DATA_INFO_MAX_SIZE        384
 +#define SCE_NP_TUS_MAX_CTX_NUM               32
@@ -2941,9 +3284,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
 +#define SCE_NP_TUS_ADD_AND_GET_OPT_SIZE      12    /* SceNpTusAddAndGetVariableOptParam */
 +#define SCE_NP_TUS_TRY_AND_SET_OPT_SIZE      16    /* SceNpTusTryAndSetVariableOptParam */
 +#define SCE_NP_TUS_SET_DATA_OPT_SIZE         12    /* SceNpTusSetDataOptParam */
- 
--/* Lifecycle */
--s32 sceNpTusInit(s32 prio, s32 stackSize, void* option);
++
 +/* Every pointer is a guest address. */
 +s32 sceNpTusInit(s32 prio);
  s32 sceNpTusTerm(void);
@@ -3021,9 +3362,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  #ifdef __cplusplus
  }
+diff --git a/libs/network/tests/test_np_commerce2.c b/libs/network/tests/test_np_commerce2.c
+index e5a1341..26a52a8 100644
 --- a/libs/network/tests/test_np_commerce2.c
 +++ b/libs/network/tests/test_np_commerce2.c
-@@ -24,6 +24,7 @@
+@@ -24,6 +24,7 @@ void spu_lockline_lock(void) {}
  void spu_lockline_unlock(void) {}
  void spu_coh_notify_write(uint32_t addr) { (void)addr; }
  void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width) { (void)addr; (void)val; (void)width; }
@@ -3031,9 +3374,11 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  
  typedef int32_t (*create_ctx5_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
  
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 9e34bd4..217c175 100644
 --- a/runtime/ppu/ppu_sysprx.cpp
 +++ b/runtime/ppu/ppu_sysprx.cpp
-@@ -612,6 +612,7 @@
+@@ -612,6 +612,7 @@ static void hle_cellGcmInitBody(ppu_context* ctx)
  extern "C" void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int, unsigned int));
  extern "C" int ps3_net_online(void);   /* libs/network/net_policy.c (KZ3 4001) */
  extern "C" void np_score_register_ctx(void);   /* libs/network/sceNpScore.c */
@@ -3041,7 +3386,7 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
  extern "C" void cellSaveData_register_ctx_handlers(void); /* libs/system/cellSaveData.c */
  extern "C" void avconf_register_ctx(void);     /* libs/misc/cellAvconfExt.c */
  static uint32_t g_net_errno_ea = 0;
-@@ -944,6 +945,7 @@
+@@ -944,6 +945,7 @@ extern "C" void ppu_sysprx_register(void)
      /* sceNpScore ranking calls take up to 15 arguments: the ones past r10
       * come off the stack, so they need the full context. */
      np_score_register_ctx();
@@ -3049,3 +3394,181 @@ sys_net (libnet) is patch 7033. Host test: port/rc/tests/run_net_test.sh (R&C re
      /* cellSaveDataUserAutoLoad/UserAutoSave take nine arguments; the ninth
       * (userdata) is on the guest stack, so they need the full context too.
       * Registered here so no project has to remember the call. */
+
+diff --git a/libs/network/tests/test_np_signaling_rooms.c b/libs/network/tests/test_np_signaling_rooms.c
+index 9b1d28c..7c6412f 100644
+--- a/libs/network/tests/test_np_signaling_rooms.c
++++ b/libs/network/tests/test_np_signaling_rooms.c
+@@ -5,12 +5,9 @@
+  *
+  * Compiles sceNpSignaling.c into this file with sysutil stubbed: the stub
+  * records what would be queued for the title's handlers. Checks that context
+- * ids are not 0 (titles read 0 as "no context"), that ActivateConnection gives a
+- * connection that stays PENDING until the room member is up, that "up" reaches
+- * the handler and the extended handler as ESTABLISHED and the extended handler
+- * also as EXT_PEER_ACTIVATED then EXT_MUTUAL_ACTIVATED, with the SDK values, that
+- * the status, peer address, peer NP ID and FromNpId answers come from the member
+- * record, and that "down" is DEAD.
++ * IDs are one-based, offline activation fails without allocating, matching
++ * room events supply the address and ID, and closing one context's connection
++ * leaves a second context's room link intact.
+  */
+ #include "../sceNpSignaling.c"
+
+@@ -28,9 +25,10 @@ void spu_lockline_unlock(void) {}
+ void spu_linelock_lock(uint32_t a) { (void)a; }   /* ppu_memory.h's per-line lock, where it has one */
+ void spu_linelock_release(uint32_t a) { (void)a; }
+
+-int np_is_initialized(void) { return 1; }   /* sceNpInit has run */
++static int np_initialized;
++int np_is_initialized(void) { return np_initialized; }
+
+-#define QMAX 16
++#define QMAX 64
+ static struct { u32 opd; u64 a[8]; } s_q[QMAX];
+ static int s_nq;
+ s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
+@@ -67,73 +65,98 @@ int main(void)
+     const u32 ctx_ea = 0x100, conn_ea = 0x104, st_ea = 0x108, addr_ea = 0x10C, port_ea = 0x110, info_ea = 0x200,
+               npid_ea = 0x300;
+
+-    /* Context ids start at 1. */
+-    assert(sceNpSignalingCreateCtx(NULL, (SceNpSignalingHandler)EA(H), EA(HARG), (SceNpSignalingCtxId*)EA(ctx_ea)) == CELL_OK);
++    const s32 not_init = (s32)SCE_NP_SIGNALING_ERROR_NOT_INITIALIZED;
++    const s32 no_ctx = (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
++    const s32 no_conn = (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND;
++    const s32 unreachable = (s32)SCE_NP_SIGNALING_ERROR_NOT_CONNECTED;
++    assert(sceNpSignalingCreateCtx(NULL, NULL, NULL, EA(ctx_ea)) == not_init);
++    assert(sceNpSignalingDeactivateConnection(1, 1) == not_init);
++    assert(sceNpSignalingTerminateConnection(1, 1) == not_init);
++    assert(sceNpSignalingDestroyCtx(1) == not_init);
++    assert(sceNpSignalingActivateConnection(1, EA(npid_ea), EA(conn_ea)) == not_init);
++
++    np_initialized = 1;   /* Signaling inherits readiness from sceNpInit. */
++    assert(sceNpSignalingCreateCtx(NULL, (SceNpSignalingHandler)EA(H), EA(HARG), EA(ctx_ea)) == CELL_OK);
+     const u32 ctx = be32_at(ctx_ea);
+-    assert(ctx != 0);
++    assert(ctx == 1);
++    assert(sceNpSignalingCreateCtx(NULL, NULL, NULL, EA(ctx_ea)) == CELL_OK);
++    const u32 second = be32_at(ctx_ea);
++    assert(second == 2);
+     assert(sceNpSignalingAddExtendedHandler(ctx, (SceNpSignalingHandler)EA(X), EA(XARG)) == CELL_OK);
+-    assert(sceNpSignalingAddExtendedHandler(0, (SceNpSignalingHandler)EA(X), EA(XARG)) == (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND);
++    assert(sceNpSignalingAddExtendedHandler(0, (SceNpSignalingHandler)EA(X), EA(XARG)) == no_ctx);
+
+-    /* The title activates its connection to a room member first: pending, no event yet. */
+-    memset(mem + npid_ea, 0, 36);
+     memcpy(mem + npid_ea, "peer-2", 6);
+-    assert(sceNpSignalingActivateConnection(ctx, EA(npid_ea), (SceNpSignalingConnId*)EA(conn_ea)) == CELL_OK);
+-    const u32 conn = be32_at(conn_ea);
+-    assert(conn != 0);
+-    assert(sceNpSignalingGetConnectionStatus(ctx, conn, (s32*)EA(st_ea), NULL, NULL) == CELL_OK);
+-    assert(be32_at(st_ea) == SCE_NP_SIGNALING_CONN_STATUS_PENDING);
+-    assert(s_nq == 0);
++    vm_write32(conn_ea, 0xAABBCCDDu);
++    assert(sceNpSignalingActivateConnection(0, EA(npid_ea), EA(conn_ea)) == no_ctx);
++    assert(sceNpSignalingActivateConnection(ctx, EA(npid_ea), EA(conn_ea)) == unreachable);
++    assert(be32_at(conn_ea) == 0xAABBCCDDu && s_nq == 0);
++    assert(sceNpSignalingGetConnectionFromNpId(ctx, EA(npid_ea), EA(conn_ea)) == no_conn);
++    assert(sceNpSignalingDeactivateConnection(ctx, 1) == no_conn);
++    assert(sceNpSignalingTerminateConnection(ctx, 1) == no_conn);
+
+-    /* Matching2 says the member is up. */
+-    const u8 ip[4] = { 192, 168, 1, 20 };
++    const u8 ip[4] = { 192, 0, 2, 20 };
++    np_signaling_room_peer("peer-2", ip, 3659, 1);
++    assert(s_nq == 2);
++    assert(sceNpSignalingActivateConnection(ctx, EA(npid_ea), EA(conn_ea)) == CELL_OK);
++    const u32 conn = be32_at(conn_ea);
++    assert(conn == 1 && s_nq == 6);
++    expect(0, H, ctx, conn, 1, HARG);    /* room established */
++    expect(1, X, ctx, conn, 1, XARG);
++    expect(4, X, ctx, conn, 10, XARG);   /* EXT_PEER_ACTIVATED, extended handler only */
++    expect(5, X, ctx, conn, 12, XARG);   /* EXT_MUTUAL_ACTIVATED */
+     np_signaling_room_peer("peer-2", ip, 3659, 1);
+-    assert(s_nq == 4);
+-    expect(0, H, ctx, conn, 1, HARG);    /* SCE_NP_SIGNALING_EVENT_ESTABLISHED */
+-    expect(1, X, ctx, conn, 1, XARG);    /* the extended handler gets the normal events too */
+-    expect(2, X, ctx, conn, 10, XARG);   /* EXT_PEER_ACTIVATED, extended handler only */
+-    expect(3, X, ctx, conn, 12, XARG);   /* EXT_MUTUAL_ACTIVATED */
+-    np_signaling_room_peer("peer-2", ip, 3659, 1);   /* no change, no event */
+-    assert(s_nq == 4);
++    assert(sceNpSignalingActivateConnection(ctx, EA(npid_ea), EA(conn_ea)) == CELL_OK && s_nq == 6);
+
+     assert(sceNpSignalingGetConnectionStatus(ctx, conn, (s32*)EA(st_ea), (u32*)EA(addr_ea), (u16*)EA(port_ea)) == CELL_OK);
+     assert(be32_at(st_ea) == SCE_NP_SIGNALING_CONN_STATUS_ACTIVE);
+-    assert(be32_at(addr_ea) == 0xC0A80114u && be16_at(port_ea) == 3659);
++    assert(be32_at(addr_ea) == 0xC0000214u && be16_at(port_ea) == 3659);
+     assert(sceNpSignalingGetConnectionInfo(ctx, conn, SCE_NP_SIGNALING_CONN_INFO_PEER_ADDRESS, EA(info_ea)) == CELL_OK);
+-    assert(be32_at(info_ea) == 0xC0A80114u && be16_at(info_ea + 4) == 3659);
++    assert(be32_at(info_ea) == 0xC0000214u && be16_at(info_ea + 4) == 3659);
+     assert(sceNpSignalingGetConnectionInfo(ctx, conn, SCE_NP_SIGNALING_CONN_INFO_PEER_NPID, EA(info_ea)) == CELL_OK);
+     assert(memcmp(mem + info_ea, "peer-2", 7) == 0);
+     assert(sceNpSignalingGetConnectionInfo(ctx, conn, 99, EA(info_ea)) == (s32)SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT);
+     assert(sceNpSignalingGetPeerNetInfo(ctx, conn, (u32*)EA(addr_ea), (u16*)EA(port_ea)) == CELL_OK);
+-    assert(be32_at(addr_ea) == 0xC0A80114u && be16_at(port_ea) == 3659);
++    assert(be32_at(addr_ea) == 0xC0000214u && be16_at(port_ea) == 3659);
+     vm_write32(conn_ea, 0);
+     assert(sceNpSignalingGetConnectionFromNpId(ctx, EA(npid_ea), (SceNpSignalingConnId*)EA(conn_ea)) == CELL_OK);
+     assert(be32_at(conn_ea) == conn);
+     assert(sceNpSignalingGetConnectionStatus(ctx, conn + 1, (s32*)EA(st_ea), NULL, NULL) == (s32)SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND);
+
+-    /* A member that comes up before the title activates it: ESTABLISHED now, mutual once activated. */
+-    const u8 ip3[4] = { 192, 168, 1, 30 };
+-    np_signaling_room_peer("peer-3", ip3, 3660, 1);
+-    assert(s_nq == 6);
+-    memcpy(mem + npid_ea, "peer-3", 6);
+-    assert(sceNpSignalingActivateConnection(ctx, EA(npid_ea), (SceNpSignalingConnId*)EA(conn_ea)) == CELL_OK);
+-    const u32 conn3 = be32_at(conn_ea);
+-    assert(conn3 != conn);
+-    expect(4, H, ctx, conn3, 1, HARG);
+-    expect(5, X, ctx, conn3, 1, XARG);
+-    expect(s_nq - 2, X, ctx, conn3, 10, XARG);
+-    expect(s_nq - 1, X, ctx, conn3, 12, XARG);
+-    const int before_down = s_nq;
+-
+-    /* The member leaves: DEAD (0) to both handlers. */
++    assert(sceNpSignalingDeactivateConnection(ctx, conn) == CELL_OK);
++    assert(s_nq == 8);
++    expect(6, H, ctx, conn, 0, HARG);
++    expect(7, X, ctx, conn, 0, XARG);
++    assert(sceNpSignalingGetConnectionStatus(ctx, conn, EA(st_ea), NULL, NULL) == CELL_OK);
++    assert(be32_at(st_ea) == SCE_NP_SIGNALING_CONN_STATUS_INACTIVE);
++    assert(sceNpSignalingGetConnectionStatus(second, conn, EA(st_ea), NULL, NULL) == CELL_OK);
++    assert(be32_at(st_ea) == SCE_NP_SIGNALING_CONN_STATUS_ACTIVE);
++
++    assert(sceNpSignalingTerminateConnection(ctx, conn) == CELL_OK && s_nq == 8);
++    assert(sceNpSignalingTerminateConnection(ctx, conn) == no_conn);
++    assert(sceNpSignalingGetConnectionStatus(ctx, conn, EA(st_ea), NULL, NULL) == no_conn);
++    assert(sceNpSignalingGetConnectionFromNpId(ctx, EA(npid_ea), EA(conn_ea)) == no_conn);
++    assert(sceNpSignalingActivateConnection(ctx, EA(npid_ea), EA(conn_ea)) == CELL_OK);
++    assert(s_nq == 12 && be32_at(conn_ea) == conn);
++
+     np_signaling_room_peer("peer-2", ip, 3659, 0);
+-    assert(s_nq == before_down + 2);
+-    expect(before_down, H, ctx, conn, 0, HARG);
+-    expect(before_down + 1, X, ctx, conn, 0, XARG);
+-    assert(sceNpSignalingGetConnectionStatus(ctx, conn, (s32*)EA(st_ea), NULL, NULL) == CELL_OK);
++    assert(s_nq == 14);
++    expect(12, H, ctx, conn, 0, HARG);
++    expect(13, X, ctx, conn, 0, XARG);
++    assert(sceNpSignalingGetConnectionStatus(ctx, conn, EA(st_ea), NULL, NULL) == CELL_OK);
+     assert(be32_at(st_ea) == SCE_NP_SIGNALING_CONN_STATUS_INACTIVE);
++    assert(sceNpSignalingActivateConnection(ctx, EA(npid_ea), EA(conn_ea)) == unreachable);
+
+     assert(sceNpSignalingDestroyCtx(ctx) == CELL_OK);
+-    assert(sceNpSignalingDestroyCtx(ctx) == (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND);
+-    printf("test_np_signaling_rooms: ok (ctx %u, conns %u and %u, %d events)\n", ctx, conn, conn3, s_nq);
++    assert(sceNpSignalingDestroyCtx(ctx) == no_ctx);
++    assert(sceNpSignalingDeactivateConnection(ctx, conn) == no_ctx);
++    assert(sceNpSignalingDestroyCtx(second) == CELL_OK);
++    assert(sceNpSignalingCreateCtx(NULL, NULL, NULL, EA(ctx_ea)) == CELL_OK && be32_at(ctx_ea) == ctx);
++    assert(sceNpSignalingInit() == CELL_OK && sceNpSignalingDestroyCtx(ctx) == CELL_OK);
++    np_initialized = 0;
++    assert(sceNpSignalingTerm() == CELL_OK && sceNpSignalingDestroyCtx(ctx) == not_init);
++    assert(sceNpSignalingInit() == CELL_OK);
++    assert(sceNpSignalingCreateCtx(NULL, NULL, NULL, EA(ctx_ea)) == CELL_OK && be32_at(ctx_ea) == 1);
++    assert(sceNpSignalingGetConnectionFromNpId(1, EA(npid_ea), EA(conn_ea)) == no_conn);
++    printf("test_np_signaling_rooms: PASS (context %u, connection %u, %d events)\n", ctx, conn, s_nq);
+     return 0;
+ }

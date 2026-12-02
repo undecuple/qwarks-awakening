@@ -1,0 +1,429 @@
+From Killzone 3's vulkan-linux, commit db3f5dfeaf5016a558d41aadbdc3813223737754 (patch 8020).
+
+Linux VFS case-folding for direct mount paths and layout fallbacks. Fold alternate candidates before stat,
+recognize mixed-case layout markers, and preserve the spelling of missing components during creation.
+
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index 5f18241..93b1d50 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -142,7 +142,11 @@ extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+
+ /* Translate a guest path to a host path under ppu_vfs_root. Known PS3 mount
+  * prefixes are stripped; the rest is appended to the root. */
++#if defined(__linux__) && !defined(_WIN32)
++static void host_path_raw(char* out, size_t cap, const char* guest)
++#else
+ static void host_path(char* out, size_t cap, const char* guest)
++#endif
+ {
+     const char* rel = guest;
+     /* /dev_hdd0 overlays the installed game-update dir (a disc title patched to
+@@ -218,6 +222,16 @@ static void host_path(char* out, size_t cap, const char* guest)
+     ps3_vfs_ps3game_fallback(out, cap);
+ }
+
++#if defined(__linux__) && !defined(_WIN32)
++/* Weak for host tests that provide their own VFS fallback without sys_fs.c. */
++extern "C" __attribute__((weak)) void ps3_vfs_casefold(char* path, size_t cap);
++static void host_path(char* out, size_t cap, const char* guest)
++{
++    host_path_raw(out, cap, guest);
++    if (ps3_vfs_casefold) ps3_vfs_casefold(out, cap);
++}
++#endif
++
+ /* ---- fd / dir handle tables ---- */
+ #define FS_MAX 256
+ static FILE* g_files[FS_MAX];
+diff --git a/runtime/syscalls/sys_fs.c b/runtime/syscalls/sys_fs.c
+index 86145b8..5a76184 100644
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -130,13 +130,224 @@ extern __attribute__((weak)) const char* cellGame_get_hdd_title_id(void);
+ void (*g_ps3_vfs_miss_hook)(char* path, size_t cap) = NULL;
+
+ static void ps3game_layout_fallback(char* path, size_t cap);
++#if defined(__linux__) && !defined(_WIN32)
++/* ---------------------------------------------------------------------------
++ * Case-insensitive host lookup (Linux)
++ *
++ * The console's file system and NTFS are case-insensitive for the names a title builds; ext4, btrfs and xfs are
++ * not. A dump read with a wrong-case name ("Data/models.bin" for "DATA/Models.bin") fails there while it works on
++ * Windows. ps3_vfs_casefold(path) leaves an existing path alone (one stat); on ENOENT it walks the components,
++ * and at the first one that does not exist matches it case-insensitively against its parent directory's listing.
++ * Components that match are rewritten to the on-disk spelling; a component with no match (a file the guest is
++ * about to create) keeps the guest's exact case, so writes are never renamed. The walk stops at the first
++ * component with no match, leaving the rest as given.
++ *
++ * Listings are cached per parent directory (a hash table of directories, each a sorted array of names) under a
++ * lock. A listing is revalidated on a miss by the directory's mtime, and is not trusted at all when it was read
++ * within one second of that mtime (a coarse file-system clock could hide a later change); ps3_vfs_casefold_invalidate
++ * drops a directory explicitly (the rename/unlink/mkdir/rmdir syscalls call it). Hits cost no listing. */
++#include <ctype.h>
++#include <pthread.h>
++#include <strings.h>
++#include <time.h>
++
++typedef struct fold_dir {
++    char*            path;     /* directory, as walked (already folded prefix) */
++    char**           names;    /* on-disk names, sorted by lowercase form, then exact */
++    size_t           n;
++    struct timespec  mtime;
++    time_t           listed;   /* wall-clock second of the listing */
++    struct fold_dir* next;
++} fold_dir;
++
++#define FOLD_BUCKETS 256
++static fold_dir*       g_fold_tab[FOLD_BUCKETS];
++static pthread_mutex_t g_fold_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static unsigned fold_hash(const char* s)
++{
++    unsigned h = 2166136261u;
++    for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
++    return h % FOLD_BUCKETS;
++}
++
++static int fold_cmp_ci(const char* a, const char* b)
++{
++    for (;; a++, b++) {
++        int ca = tolower((unsigned char)*a), cb = tolower((unsigned char)*b);
++        if (ca != cb) return ca < cb ? -1 : 1;
++        if (!ca) return 0;
++    }
++}
++
++static int fold_qsort_cmp(const void* x, const void* y)
++{
++    const char* a = *(char* const*)x; const char* b = *(char* const*)y;
++    int c = fold_cmp_ci(a, b);
++    return c ? c : strcmp(a, b);
++}
++
++static void fold_free(fold_dir* d)
++{
++    for (size_t i = 0; i < d->n; i++) free(d->names[i]);
++    free(d->names); free(d->path); free(d);
++}
++
++static void fold_drop_locked(const char* dir)
++{
++    for (fold_dir **pp = &g_fold_tab[fold_hash(dir)]; *pp; pp = &(*pp)->next)
++        if (strcmp((*pp)->path, dir) == 0) { fold_dir* d = *pp; *pp = d->next; fold_free(d); return; }
++}
++
++/* the listing of dir, relisted when forced, changed or untrusted; NULL if unreadable. Lock held. */
++static fold_dir* fold_listing_locked(const char* dir, int force, int* fresh)
++{
++    *fresh = 0;
++    struct stat st;
++    if (stat(dir, &st) != 0) return NULL;
++    fold_dir* d;
++    for (d = g_fold_tab[fold_hash(dir)]; d; d = d->next) if (strcmp(d->path, dir) == 0) break;
++    time_t now = time(NULL);
++    if (d && !force && d->mtime.tv_sec == st.st_mtim.tv_sec && d->mtime.tv_nsec == st.st_mtim.tv_nsec
++        && d->listed - st.st_mtim.tv_sec > 1)
++        return d;
++    if (d) { fold_drop_locked(dir); d = NULL; }
++    DIR* dp = opendir(dir);
++    if (!dp) return NULL;
++    d = (fold_dir*)calloc(1, sizeof *d);
++    if (!d) { closedir(dp); return NULL; }
++    size_t cap = 64;
++    d->names = (char**)malloc(cap * sizeof(char*));
++    d->path = strdup(dir);
++    if (!d->names || !d->path) { closedir(dp); fold_free(d); return NULL; }
++    struct dirent* e;
++    while ((e = readdir(dp)) != NULL) {
++        if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
++        if (d->n == cap) {
++            char** nn = (char**)realloc(d->names, (cap *= 2) * sizeof(char*));
++            if (!nn) break;
++            d->names = nn;
++        }
++        char* c = strdup(e->d_name);
++        if (c) d->names[d->n++] = c;
++    }
++    closedir(dp);
++    qsort(d->names, d->n, sizeof(char*), fold_qsort_cmp);
++    d->mtime = st.st_mtim; d->listed = now; *fresh = 1;
++    unsigned h = fold_hash(dir);
++    d->next = g_fold_tab[h]; g_fold_tab[h] = d;
++    return d;
++}
++
++/* on-disk spelling of comp in dir into out, 1 if found. Prefers the exact spelling. */
++static int fold_find(const char* dir, const char* comp, char* out, size_t outcap)
++{
++    int found = 0;
++    pthread_mutex_lock(&g_fold_lock);
++    for (int pass = 0; pass < 2 && !found; pass++) {   /* pass 1 relists once: a file may be new */
++        int fresh;
++        fold_dir* d = fold_listing_locked(dir, pass, &fresh);
++        if (!d) break;
++        size_t lo = 0, hi = d->n;
++        while (lo < hi) {                               /* first entry >= comp case-insensitively */
++            size_t mid = (lo + hi) / 2;
++            if (fold_cmp_ci(d->names[mid], comp) < 0) lo = mid + 1; else hi = mid;
++        }
++        const char* first = NULL;
++        for (size_t i = lo; i < d->n && fold_cmp_ci(d->names[i], comp) == 0; i++) {
++            if (strcmp(d->names[i], comp) == 0) { first = d->names[i]; break; }
++            if (!first) first = d->names[i];
++        }
++        if (first && strlen(first) < outcap) { memcpy(out, first, strlen(first) + 1); found = 1; }
++        if (!found && fresh) break;                      /* a miss on a listing just made needs no second pass */
++    }
++    pthread_mutex_unlock(&g_fold_lock);
++    return found;
++}
++
++void ps3_vfs_casefold_invalidate(const char* path)
++{
++    if (!path || !*path) return;
++    char dir[1024];
++    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir) return;
++    char* slash = strrchr(dir, '/');
++    pthread_mutex_lock(&g_fold_lock);
++    if (!slash) fold_drop_locked(".");
++    else if (slash == dir) { dir[1] = 0; fold_drop_locked(dir); }
++    else { *slash = 0; fold_drop_locked(dir); }
++    pthread_mutex_unlock(&g_fold_lock);
++}
++
++void ps3_vfs_casefold(char* path, size_t cap)
++{
++    struct stat st;
++    if (!path || !cap || !*path) return;
++    char out[1024] = { 0 };
++    size_t len = strnlen(path, cap);
++    if (len >= sizeof out || len >= cap || stat(path, &st) == 0) return;
++    if (errno != ENOENT && errno != ENOTDIR) return;
++    size_t o = 0;
++    const char* p = path;
++    if (*p == '/') { out[o++] = '/'; p++; }
++    while (*p) {
++        while (*p == '/') { if (o && out[o - 1] != '/') out[o++] = '/'; p++; }
++        if (!*p) break;
++        const char* e = p;
++        while (*e && *e != '/') e++;
++        size_t cl = (size_t)(e - p);
++        char comp[256];
++        if (cl >= sizeof comp) return;
++        memcpy(comp, p, cl); comp[cl] = 0;
++        if (o + cl >= sizeof out) return;
++        memcpy(out + o, comp, cl); out[o + cl] = 0;
++        if (stat(out, &st) != 0) {                      /* this component is missing as spelled */
++            char dir[1024], fixed[256];
++            if (o == 0) snprintf(dir, sizeof dir, ".");
++            else { memcpy(dir, out, o); dir[o] = 0; if (o > 1) dir[o - 1] = 0; }
++            if (!fold_find(dir, comp, fixed, sizeof fixed)) {
++                /* no match: keep this and the rest as the guest wrote them */
++                snprintf(out + o, sizeof out - o, "%s%s", comp, e);
++                break;
++            }
++            cl = strlen(fixed);
++            if (o + cl >= sizeof out) return;
++            memcpy(out + o, fixed, cl + 1);
++        }
++        o += cl;
++        p = e;
++        if (*p == '/' && o + 1 < sizeof out) { out[o++] = '/'; out[o] = 0; }
++    }
++    if (*out && strlen(out) < cap) memcpy(path, out, strlen(out) + 1);
++}
++
++/* A partial fold can change a layout marker's case before the path is resolved. */
++static char* fs_find_layout_marker(char* path, const char* marker)
++{
++    const size_t marker_len = strlen(marker);
++    for (char* p = strchr(path, marker[0]); p; p = strchr(p + 1, marker[0])) {
++        if (strncasecmp(p, marker, marker_len) == 0) return p;
++    }
++    return NULL;
++}
++#endif
++
+ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
+ {
+     struct stat st;
+     if (!path || !*path) return;
++#if defined(__linux__) && !defined(_WIN32)
++    ps3_vfs_casefold(path, cap);
++#endif
+     ps3game_layout_fallback(path, cap);
++#if defined(__linux__) && !defined(_WIN32)
++    if (g_ps3_vfs_miss_hook && stat(path, &st) != 0) {
++        g_ps3_vfs_miss_hook(path, cap);
++        ps3_vfs_casefold(path, cap);
++    }
++#else
+     if (g_ps3_vfs_miss_hook && stat(path, &st) != 0)
+         g_ps3_vfs_miss_hook(path, cap);
++#endif
+ }
+
+ static void ps3game_layout_fallback(char* path, size_t cap)
+@@ -155,25 +366,42 @@ static void ps3game_layout_fallback(char* path, size_t cap)
+         char key[48];
+         char* g;
+         if (id && snprintf(key, sizeof key, "/game/%s/", id) < (int)sizeof key
++#if defined(__linux__) && !defined(_WIN32)
++            && ((g = fs_find_layout_marker(path, key)) != NULL
++                || (snprintf(key, sizeof key, "\\game\\%s\\", id), g = fs_find_layout_marker(path, key)) != NULL)) {
++#else
+             && ((g = strstr(path, key)) != NULL
+                 || (snprintf(key, sizeof key, "\\game\\%s\\", id), g = strstr(path, key)) != NULL)) {
++#endif
+             char alt[1024];
+             const size_t head = (size_t)(g - path);
+             if (head + 10 + strlen(g + strlen(key)) < sizeof alt) {
+                 memcpy(alt, path, head);
+                 snprintf(alt + head, sizeof alt - head, "/PS3_GAME/%s", g + strlen(key));
+                 fs_normalize_sep(alt);
++#if defined(__linux__) && !defined(_WIN32)
++                ps3_vfs_casefold(alt, sizeof alt);
++#endif
+                 if (stat(alt, &st) == 0) { snprintf(path, cap, "%s", alt); return; }
+             }
+         }
+     }
++#if defined(__linux__) && !defined(_WIN32)
++    char* p = fs_find_layout_marker(path, "/PS3_GAME/");
++#else
+     char* p = strstr(path, "/PS3_GAME/");
++#endif
+     if (!p) {
+         /* The reverse: sys_fs flattens any "USRDIR/" path to <root>/USRDIR/...,
+          * which misses on a disc-layout tree. GH3's Bink movies (ATVI, INTRO --
+          * the attract loop) opened as <root>/USRDIR/DATA/MOVIES and failed. */
++#if defined(__linux__) && !defined(_WIN32)
++        char* u = fs_find_layout_marker(path, "/USRDIR/");
++        if (!u) u = fs_find_layout_marker(path, "\\USRDIR\\");
++#else
+         char* u = strstr(path, "/USRDIR/");
+         if (!u) u = strstr(path, "\\USRDIR\\");
++#endif
+         if (!u) return;
+         char alt[1024];
+         size_t head = (size_t)(u - path);
+@@ -181,6 +409,9 @@ static void ps3game_layout_fallback(char* path, size_t cap)
+         memcpy(alt, path, head);
+         snprintf(alt + head, sizeof alt - head, "/PS3_GAME%s", u);
+         fs_normalize_sep(alt);
++#if defined(__linux__) && !defined(_WIN32)
++        ps3_vfs_casefold(alt, sizeof alt);
++#endif
+         if (stat(alt, &st) == 0) snprintf(path, cap, "%s", alt);
+         return;
+     }
+@@ -190,6 +421,9 @@ static void ps3game_layout_fallback(char* path, size_t cap)
+         return;
+     memcpy(alt, path, head);
+     snprintf(alt + head, sizeof alt - head, "/%s", p + 10);
++#if defined(__linux__) && !defined(_WIN32)
++    ps3_vfs_casefold(alt, sizeof alt);
++#endif
+     if (stat(alt, &st) != 0)
+         return;
+     snprintf(path, cap, "%s", alt);
+@@ -198,7 +432,11 @@ static void ps3game_layout_fallback(char* path, size_t cap)
+ /* R&C patch 7014: PS3_HDD0_LOWER under PS3_HDD0_ROOT (hdd0_overlay.h). */
+ static hdd0ov_dir* g_sys_fs_ovdirs[SYS_FS_DIR_MAX];
+
++#if defined(__linux__) && !defined(_WIN32)
++static void sys_fs_translate_path_raw(const char* ps3_path, char* host_path, int host_path_size)
++#else
+ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
++#endif
+ {
+     /* Lazily adopt PS3_VFS_ROOT if the root is still the default ".", so this
+      * sys_fs layer points at the same place as the cellFs layer (ppu_vfs_root). */
+@@ -311,6 +549,10 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+      * layout holds the assets; a genuinely-missing direct path is handled by the
+      * caller's open retry + the extracted-dump fallback below. */
+
++#if defined(__linux__) && !defined(_WIN32)
++    ps3_vfs_casefold(host_path, (size_t)host_path_size);
++#endif
++
+     /* Extracted-dump fallback: our test setups often hold a title's data at
+      * <root>/extracted/USRDIR/... rather than the full /dev_hdd0/game/<ID>/USRDIR
+      * install tree the guest opens. If the primary path doesn't exist but a
+@@ -323,6 +565,9 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+             char alt[1024];
+             snprintf(alt, sizeof(alt), "%s/extracted/USRDIR/%s", g_sys_fs_root, usr + 8);
+             fs_normalize_sep(alt);
++#if defined(__linux__) && !defined(_WIN32)
++            ps3_vfs_casefold(alt, sizeof alt);
++#endif
+             if (stat(alt, &st) == 0)
+                 snprintf(host_path, (size_t)host_path_size, "%s", alt);
+         }
+@@ -347,12 +592,25 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+         char alt2[1024];
+         snprintf(alt2, sizeof(alt2), "%s/USRDIR/%s", g_sys_fs_root, rel);
+         fs_normalize_sep(alt2);
++#if defined(__linux__) && !defined(_WIN32)
++        ps3_vfs_casefold(alt2, sizeof alt2);
++#endif
+         if (stat(alt2, &st) == 0)
+             snprintf(host_path, (size_t)host_path_size, "%s", alt2);
+     }
+     ps3_vfs_ps3game_fallback(host_path, (size_t)host_path_size);
+ }
+
++#if defined(__linux__) && !defined(_WIN32)
++/* Every branch of the raw translation (the /dev_hdd0, /dev_hdd1 and /dev_flash overlays return early) goes through
++ * the case-insensitive host lookup. */
++void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
++{
++    sys_fs_translate_path_raw(ps3_path, host_path, host_path_size);
++    ps3_vfs_casefold(host_path, (size_t)host_path_size);
++}
++#endif
++
+ /* ---------------------------------------------------------------------------
+  * sys_fs_open
+  *
+@@ -1115,6 +1373,9 @@ int64_t sys_fs_mkdir(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_ENOENT;
+     }
+
++#if defined(__linux__) && !defined(_WIN32)
++    ps3_vfs_casefold_invalidate(host_path);
++#endif
+     return CELL_OK;
+ }
+
+@@ -1147,6 +1408,10 @@ int64_t sys_fs_rename(ppu_context* ctx)
+     if (rename(old_host, new_host) != 0)
+         return (int64_t)(int32_t)CELL_ENOENT;
+
++#if defined(__linux__) && !defined(_WIN32)
++    ps3_vfs_casefold_invalidate(old_host);
++    ps3_vfs_casefold_invalidate(new_host);
++#endif
+     return CELL_OK;
+ }
+
+@@ -1190,6 +1455,9 @@ int64_t sys_fs_unlink(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EIO;
+     }
+
++#if defined(__linux__) && !defined(_WIN32)
++    ps3_vfs_casefold_invalidate(host_path);
++#endif
+     return CELL_OK;
+ }
+
+@@ -1233,5 +1501,8 @@ int64_t sys_fs_rmdir(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EIO;
+     }
+
++#if defined(__linux__) && !defined(_WIN32)
++    ps3_vfs_casefold_invalidate(host_path);
++#endif
+     return CELL_OK;
+ }

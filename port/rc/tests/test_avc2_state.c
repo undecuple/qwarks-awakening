@@ -8,8 +8,15 @@
 #define INVALID  ((s32)0x8002B705)
 #define NOT_ACT  ((s32)0x8002B708)
 
-static unsigned events, last_event;
-s32 cellSysutilQueueGuestCallbackArgs(u32 cb, const u64 args[8]) { (void)cb; events++; last_event = (unsigned)args[0]; return 0; }
+static unsigned events, last_event, last_callback, last_userdata;
+s32 cellSysutilQueueGuestCallbackArgs(u32 cb, const u64 args[8])
+{
+    events++;
+    last_event = (unsigned)args[0];
+    last_callback = cb;
+    last_userdata = (unsigned)args[2];
+    return CELL_OK;
+}
 
 int main(void)
 {
@@ -59,6 +66,25 @@ int main(void)
     assert(cellSysutilAvc2Unload() == CELL_OK && events == before);
     assert(cellSysutilAvc2Unload() == NOT_INIT && cellSysutilAvc2StartStreaming() == NOT_INIT);
     assert(cellSysutilAvc2GetPlayerInfo(1, 0x300) == NOT_INIT);
+
+    /* An async unload of an unloaded library cannot queue a second success. */
+    assert(cellSysutilAvc2UnloadAsync() == NOT_INIT && events == before);
+
+    /* The sync Load registers its callback and queues success, like LoadAsync. */
+    assert(cellSysutilAvc2Load(0, 0, 0x7000, 0x8000, 0) == CELL_OK &&
+           events == before + 1 && last_event == AVC2_EVENT_LOAD_SUCCEEDED &&
+           last_callback == 0x7000 && last_userdata == 0x8000);
+    assert(cellSysutilAvc2JoinChatRequest(7) == CELL_OK && cellSysutilAvc2StartStreaming() == CELL_OK);
+    before = events;
+    assert(cellSysutilAvc2UnloadAsync() == CELL_OK && events == before + 1 &&
+           last_event == AVC2_EVENT_UNLOAD_SUCCEEDED && last_callback == 0x7000 && last_userdata == 0x8000);
+    assert(cellSysutilAvc2StartStreaming() == NOT_INIT && cellSysutilAvc2SetAttribute(0x100) == NOT_INIT);
+    assert(cellSysutilAvc2Unload() == NOT_INIT && cellSysutilAvc2UnloadAsync() == NOT_INIT && events == before + 1);
+    /* The completion owns copied arguments. Later calls cannot reach the unloaded callback. */
+    assert(cellSysutilAvc2LeaveChatRequest() == CELL_OK && events == before + 1);
+    assert(cellSysutilAvc2LoadAsync(0, 0, 0x9000, 0xA000, 0) == CELL_OK &&
+           last_callback == 0x9000 && last_userdata == 0xA000);
+    assert(cellSysutilAvc2StartStreaming() == NOT_ACT);
 
     puts("Avc2 state machine checks passed");
     return 0;

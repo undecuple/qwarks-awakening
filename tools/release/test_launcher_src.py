@@ -144,7 +144,7 @@ def test_build_play():
     streamed; Cancel is firstrun.py's stop file; no fake build is left."""
     with open(os.path.join(ROOT, "launcher", "src", "main.cpp"), encoding="utf-8") as f:
         code = re.sub(r"//[^\n]*", "", f.read())
-    check('{"build", "--library"}' in code and '"--stop-file"' in code and '{"play", "--library"}' in code,
+    check('{"build", "--library"}' in code and '"--stop-file"' in code and '{"play", "--library", A.libPath, "--game", id}' in code,
           "main.cpp: Build runs `build --library F --game ID --stop-file S`, Play runs `play --library F --game ID`")
     check("SDL_GetProcessOutput" in code and "SDL_ReadIO" in code, "main.cpp: the engine's output is read as it streams")
     check("A.task.running.exchange(true)" in code, "main.cpp: one build or game at a time")
@@ -153,6 +153,25 @@ def test_build_play():
     check("kBuildSeconds" not in code and "A.job" not in code and "buildTemp" not in code, "main.cpp: the fake build is gone")
     m = re.search(r"static void DetailsScreen\(\) \{(.*?)\n\}", code, re.S)
     check(m is not None and "BuildAndPlay(" in m.group(1), "main.cpp: the Details page has Build and play")
+
+
+def test_exit_status():
+    with open(os.path.join(ROOT, "launcher", "src", "main.cpp"), encoding="utf-8") as f:
+        code = f.read()
+    main = code[code.index("int main(int argc, char** argv)"):]
+    direct = code[code.index("static int DirectPlay("):code.index("static void StartTask(")]
+    launch = code[code.index("static void StartTask("):code.index("static void StartBuild(const Game& g) {")]
+    check('a == "--play"' in main and main.index("return DirectPlay(playId);") < main.index("SDL_Init("),
+          "main.cpp: only the explicit single-title option enters direct play before the menu")
+    check('"--exit-with-game"' in direct and '"--exit-with-game"' not in launch and "PlayArgs(g.id)" in launch
+          and '"--stop-file"' in launch and "std::thread(TaskThread, argv).detach();" in launch,
+          "main.cpp: only direct play asks the shared engine command for a game status")
+    check("GameResult(id, line)" in direct and "lines == 1 && result && result == rc" in direct and "}, false);" in direct,
+          "main.cpp: direct play requires a matching result on the engine's separate output stream")
+    check("A.errText = EngineError(rc, std::move(out));" in code and "rc == kBadOptions || rc == 2 ||" in code,
+          "main.cpp: interactive launcher refusals retain the complete message for current and older engines")
+    check("int rc = 0;" in main and "rc = kStartupFailure;" in main and not re.search(r"\b(?:return|rc\s*=)\s*[12]\s*;", main),
+          "main.cpp: interactive close remains 0, including after play, and launcher errors never return 1 or 2")
 
 
 def test_phase4():
@@ -281,6 +300,7 @@ def main():
     test_theme()
     test_library_navigation()
     test_build_play()
+    test_exit_status()
     test_phase4()
     test_unofficial()
     print("test_launcher_src:", "FAIL" if FAILS else "PASS")

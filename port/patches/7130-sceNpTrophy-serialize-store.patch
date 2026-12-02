@@ -1,0 +1,746 @@
+R&C patch 7130 (2026-11-30): sceNpTrophy serialises every entry point with one library lock (concurrent unlocks).
+
+Problem: A4O starts one guest thread per trophy unlock ("Unlock TrophyThread"); two of them (tids 49/50, trophies #39
+and #40) call sceNpTrophyUnlockTrophy in the same frame. Nothing in the library was locked: both threads ran
+trophy_save() at once with the same temp name TROPUSR.json.tmp, and the second MoveFileExA failed ("WARNING: could not
+replace <hdd0>\home\00000001\trophy\NPWR01008_00\TROPUSR.json", all 9 A4O port runs that hit the double unlock, e.g.
+a scripted location-4 run from a save on 2026-11-25). Either thread can find the temp file already renamed away (ENOENT /
+ERROR_FILE_NOT_FOUND) or still open in the other (ERROR_SHARING_VIOLATION: msvcrt opens without FILE_SHARE_DELETE),
+and both can fopen("w") the same file, so the store can be truncated or lose an unlock. The unlock itself raced too:
+the unlocked[] check-then-set and the platinum "every member unlocked" scan could award the platinum twice or never
+when its last two members unlock on two threads, and the getters could read half-updated arrays.
+
+Fix (libs/network/sceNpTrophy.c):
+- One lock, s_trophy_lock (SRWLOCK on Windows, as cellSysutil.c / np_psnr.c; pthread mutex elsewhere). Every public
+  entry point (SetStoragePath, Init, Term, Create/DestroyContext, Create/Destroy/AbortHandle, GetRequiredDiskSpace,
+  GetGameInfo, GetTrophyInfo, GetTrophyUnlockState, GetGameProgress, ps3_trophy_set_notify/_set_user) runs its old body
+  (now static trophy_*_locked) under it.
+- UnlockTrophy: argument checks, the unlock, the platinum scan, the log line and trophy_save() run under the lock; the
+  notices (comm id, id, grade, hidden, name, detail) are copied out under it, and the guest *platinumId write and the
+  host notify callback run after it is released, with the copies.
+- RegisterContext: checks, trophy_load() and registered = 1 under the lock; the guest status callback runs outside it
+  (guest code may call back into the library), the post-callback checks and the completion-queue failure path relock.
+- trophy_save(): still temp file + atomic replace, now MoveFileExA(REPLACE_EXISTING | WRITE_THROUGH) so the store is
+  on disk when the call returns; the "could not save" / "could not replace" warnings print GetLastError() (Windows) or
+  errno so any future failure names its cause. No retry, no sleep.
+`// @` addresses: not applicable (HLE library, no game function).
+
+Test: libs/network/tests/test_trophy_store_race.c (R&C runner with the negative control:
+port/rc/tests/run_trophy_store_race_test.sh). A synthetic TROPHY.TRP written by the test (id 0 platinum, ids 1-8 bronze
+with pid 0; no game data); per round a fresh store, Init/CreateContext/CreateHandle/RegisterContext, 8 threads behind a
+barrier unlock ids 1-8 at once; 200 rounds. Checks: every unlock CELL_OK, exactly one platinumId == 0, the host notify
+sees each id once (the platinum once), a second context registered on the same store reads 9 unlocked from disk, and
+the runner finds no "could not replace" / "could not save" line. PASS on Linux (also under -fsanitize=thread, 0
+reports). Without this patch: FAIL (1380 "could not replace" lines in 200 rounds, platinum reported twice in several
+rounds, a reload with 6 of 9 unlocked). sceNpTrophy.c compiles without warnings with x86_64-w64-mingw32-gcc -Wall -Wextra.
+
+diff --git a/libs/network/sceNpTrophy.c b/libs/network/sceNpTrophy.c
+--- a/libs/network/sceNpTrophy.c
++++ b/libs/network/sceNpTrophy.c
+@@ -23,6 +23,13 @@
+  * The library never draws: ps3_trophy_set_notify() registers a host callback
+  * that receives each unlock (and the platinum after the trophy that completes
+  * it), on the unlocking thread. It should only enqueue.
++ *
++ * Threads (R&C patch 7130): titles unlock from several threads at once (A4O
++ * starts one "Unlock TrophyThread" per trophy, two in the same frame). One
++ * library lock serialises every entry point that touches s_contexts[] /
++ * s_handles[] and the store (unlock incl. the platinum check, save, load and
++ * the getters). Guest callbacks and the host notify run outside the lock;
++ * the notify gets copies of the strings.
+  */
+ 
+ #include "sceNpTrophy.h"
+@@ -48,10 +55,21 @@
+ #define PATH_SEP '\\'
+ /* MoveFileExA without <windows.h> (its macros clash with HLE names). */
+ __declspec(dllimport) int __stdcall MoveFileExA(const char* from, const char* to, unsigned long flags);
++/* win32_dirent.h above already brought in <windows.h> (lean): SRWLOCK, GetLastError. */
++static SRWLOCK s_trophy_lock = SRWLOCK_INIT;
++#define TLOCK()   AcquireSRWLockExclusive(&s_trophy_lock)
++#define TUNLOCK() ReleaseSRWLockExclusive(&s_trophy_lock)
++#define TROPHY_LAST_ERROR() ((unsigned long)GetLastError())
+ #else
+ #include <unistd.h>
++#include <errno.h>
++#include <pthread.h>
+ #define mkdir_p(path) mkdir(path, 0755)
+ #define PATH_SEP '/'
++static pthread_mutex_t s_trophy_lock = PTHREAD_MUTEX_INITIALIZER;
++#define TLOCK()   pthread_mutex_lock(&s_trophy_lock)
++#define TUNLOCK() pthread_mutex_unlock(&s_trophy_lock)
++#define TROPHY_LAST_ERROR() ((unsigned long)errno)
+ #endif
+ 
+ /* The boot harness's VFS root (the directory holding PS3_GAME). */
+@@ -424,6 +442,7 @@ static void trophy_load_trp(TrophyContext* ctx)
+  * Persistent storage helpers
+  * -----------------------------------------------------------------------*/
+ 
++/* Caller holds s_trophy_lock: the temp name is shared by every writer of this store. */
+ static void trophy_save(TrophyContext* ctx)
+ {
+     char filepath[1024], tmp[1100];
+@@ -436,7 +455,7 @@ static void trophy_save(TrophyContext* ctx)
+ 
+     fp = fopen(tmp, "w");
+     if (!fp) {
+-        printf("[sceNpTrophy] WARNING: Could not save trophies to %s\n", tmp);
++        printf("[sceNpTrophy] WARNING: Could not save trophies to %s (error %lu)\n", tmp, TROPHY_LAST_ERROR());
+         return;
+     }
+ 
+@@ -458,11 +477,12 @@ static void trophy_save(TrophyContext* ctx)
+         return;
+     }
+ #ifdef _WIN32
+-    if (!MoveFileExA(tmp, filepath, 0x1 /* MOVEFILE_REPLACE_EXISTING */)) {
++    /* Atomic replace; WRITE_THROUGH: the store is on disk before the call returns. */
++    if (!MoveFileExA(tmp, filepath, 0x1 /* MOVEFILE_REPLACE_EXISTING */ | 0x8 /* MOVEFILE_WRITE_THROUGH */)) {
+ #else
+     if (rename(tmp, filepath) != 0) {
+ #endif
+-        printf("[sceNpTrophy] WARNING: could not replace %s\n", filepath);
++        printf("[sceNpTrophy] WARNING: could not replace %s (error %lu)\n", filepath, TROPHY_LAST_ERROR());
+         remove(tmp);
+     }
+ }
+@@ -523,17 +543,38 @@ static u32 trophy_count_unlocked(TrophyContext* ctx)
+     return count;
+ }
+ 
+-static void trophy_notify(TrophyContext* ctx, s32 id)
++/* A notice copied out under the lock, delivered after it is released (the
++ * host callback may take its own locks, and the context may be reused). */
++typedef struct {
++    char cid[16];
++    s32  id;
++    s32  grade;
++    u8   hidden;
++    char name[SCE_NP_TROPHY_NAME_MAX_SIZE];
++    char detail[SCE_NP_TROPHY_DESC_MAX_SIZE];
++} TrophyNoticeCopy;
++
++static void trophy_notice_copy(const TrophyContext* ctx, s32 id, TrophyNoticeCopy* c)
+ {
+-    if (!s_notify) return;
++    memcpy(c->cid, ctx->cid, sizeof(c->cid));
++    c->id = id;
++    c->grade = (s32)ctx->meta[id].grade;
++    c->hidden = ctx->meta[id].hidden;
++    memcpy(c->name, ctx->meta[id].name, sizeof(c->name));
++    memcpy(c->detail, ctx->meta[id].detail, sizeof(c->detail));
++}
++
++static void trophy_notify(ps3_trophy_notify_fn fn, void* user, const TrophyNoticeCopy* c)
++{
++    if (!fn) return;
+     ps3_trophy_notice n;
+-    n.comm_id = ctx->cid;
+-    n.id = id;
+-    n.grade = (s32)ctx->meta[id].grade;
+-    n.hidden = ctx->meta[id].hidden;
+-    n.name = ctx->meta[id].name;
+-    n.detail = ctx->meta[id].detail;
+-    s_notify(&n, s_notify_user);
++    n.comm_id = c->cid;
++    n.id = c->id;
++    n.grade = c->grade;
++    n.hidden = c->hidden;
++    n.name = c->name;
++    n.detail = c->detail;
++    fn(&n, user);
+ }
+ 
+ static void put_be32(void* p, u32 v) { v = ps3_bswap32(v); memcpy(p, &v, 4); }
+@@ -544,20 +585,24 @@ static void put_be32(void* p, u32 v) { v = ps3_bswap32(v); memcpy(p, &v, 4); }
+ 
+ void ps3_trophy_set_notify(ps3_trophy_notify_fn fn, void* user)
+ {
++    TLOCK();
+     s_notify = fn;
+     s_notify_user = user;
++    TUNLOCK();
+ }
+ 
+ void ps3_trophy_set_user(u32 user_id)
+ {
++    TLOCK();
+     if (user_id) s_user_id = user_id;
++    TUNLOCK();
+ }
+ 
+ /* ---------------------------------------------------------------------------
+  * API implementations
+  * -----------------------------------------------------------------------*/
+ 
+-void sceNpTrophySetStoragePath(const char* path)
++static void trophy_SetStoragePath_locked(const char* path)
+ {
+     path = GUEST_PTR(path, const char*);
+     if (path) {
+@@ -567,7 +612,14 @@ void sceNpTrophySetStoragePath(const char* path)
+     }
+ }
+ 
+-s32 sceNpTrophyInit(void* poolPtr, u32 poolSize, u32 containerId, u64 options)
++void sceNpTrophySetStoragePath(const char* path)
++{
++    TLOCK();
++    trophy_SetStoragePath_locked(path);
++    TUNLOCK();
++}
++
++static s32 trophy_Init_locked(void* poolPtr, u32 poolSize, u32 containerId, u64 options)
+ {
+     (void)poolPtr; (void)poolSize; (void)containerId; (void)options;
+ 
+@@ -582,7 +634,15 @@ s32 sceNpTrophyInit(void* poolPtr, u32 poolSize, u32 containerId, u64 options)
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyTerm(void)
++s32 sceNpTrophyInit(void* poolPtr, u32 poolSize, u32 containerId, u64 options)
++{
++    TLOCK();
++    s32 r = trophy_Init_locked(poolPtr, poolSize, containerId, options);
++    TUNLOCK();
++    return r;
++}
++
++static s32 trophy_Term_locked(void)
+ {
+     printf("[sceNpTrophy] Term()\n");
+ 
+@@ -601,10 +661,18 @@ s32 sceNpTrophyTerm(void)
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
+-                             const SceNpCommunicationId* commId,
+-                             const SceNpCommunicationSignature* commSign,
+-                             u64 options)
++s32 sceNpTrophyTerm(void)
++{
++    TLOCK();
++    s32 r = trophy_Term_locked();
++    TUNLOCK();
++    return r;
++}
++
++static s32 trophy_CreateContext_locked(SceNpTrophyContext* context,
++                                       const SceNpCommunicationId* commId,
++                                       const SceNpCommunicationSignature* commSign,
++                                       u64 options)
+ {
+     (void)commSign; (void)options;
+ 
+@@ -635,7 +703,16 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
+     return SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY;
+ }
+ 
+-s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
++s32 sceNpTrophyCreateContext(SceNpTrophyContext* context, const SceNpCommunicationId* commId,
++                             const SceNpCommunicationSignature* commSign, u64 options)
++{
++    TLOCK();
++    s32 r = trophy_CreateContext_locked(context, commId, commSign, options);
++    TUNLOCK();
++    return r;
++}
++
++static s32 trophy_DestroyContext_locked(SceNpTrophyContext context)
+ {
+     if (!s_trophy_initialized)
+         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+@@ -652,7 +729,15 @@ s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
++s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
++{
++    TLOCK();
++    s32 r = trophy_DestroyContext_locked(context);
++    TUNLOCK();
++    return r;
++}
++
++static s32 trophy_CreateHandle_locked(SceNpTrophyHandle* handle)
+ {
+     if (!s_trophy_initialized)
+         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+@@ -672,7 +757,15 @@ s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
+     return SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY;
+ }
+ 
+-s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
++s32 sceNpTrophyCreateHandle(SceNpTrophyHandle* handle)
++{
++    TLOCK();
++    s32 r = trophy_CreateHandle_locked(handle);
++    TUNLOCK();
++    return r;
++}
++
++static s32 trophy_DestroyHandle_locked(SceNpTrophyHandle handle)
+ {
+     if (!s_trophy_initialized)
+         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+@@ -686,8 +779,16 @@ s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
+     return CELL_OK;
+ }
+ 
++s32 sceNpTrophyDestroyHandle(SceNpTrophyHandle handle)
++{
++    TLOCK();
++    s32 r = trophy_DestroyHandle_locked(handle);
++    TUNLOCK();
++    return r;
++}
++
+ /* Nothing here runs asynchronously, so there is nothing to abort. */
+-s32 sceNpTrophyAbortHandle(SceNpTrophyHandle handle)
++static s32 trophy_AbortHandle_locked(SceNpTrophyHandle handle)
+ {
+     if (!s_trophy_initialized)
+         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+@@ -700,14 +801,16 @@ s32 sceNpTrophyAbortHandle(SceNpTrophyHandle handle)
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
+-                               SceNpTrophyHandle handle,
+-                               u32 statusCb,
+-                               u32 arg,
+-                               u64 options)
++s32 sceNpTrophyAbortHandle(SceNpTrophyHandle handle)
+ {
+-    (void)options;
++    TLOCK();
++    s32 r = trophy_AbortHandle_locked(handle);
++    TUNLOCK();
++    return r;
++}
+ 
++static s32 trophy_RegisterContext_check(SceNpTrophyContext context, SceNpTrophyHandle handle)
++{
+     if (!s_trophy_initialized)
+         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+ 
+@@ -719,11 +822,26 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
+         !s_handles[handle].in_use)
+         return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
+ 
+-    if (s_contexts[context].registered)
+-        return SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG;
++    return CELL_OK;
++}
+ 
+-    if (!statusCb) return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
+-    if (!g_ps3_guest_caller) return SCE_NP_TROPHY_ERROR_UNKNOWN;
++s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
++                               SceNpTrophyHandle handle,
++                               u32 statusCb,
++                               u32 arg,
++                               u64 options)
++{
++    (void)options;
++
++    TLOCK();
++    s32 r = trophy_RegisterContext_check(context, handle);
++    if (r == CELL_OK && s_contexts[context].registered)
++        r = SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG;
++    else if (r == CELL_OK && !statusCb)
++        r = SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
++    else if (r == CELL_OK && !g_ps3_guest_caller)
++        r = SCE_NP_TROPHY_ERROR_UNKNOWN;
++    if (r != CELL_OK) { TUNLOCK(); return r; }
+ 
+     /* Load any previously saved trophy data (an unreadable store = all locked) */
+     trophy_load(&s_contexts[context]);
+@@ -732,29 +850,34 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
+     printf("[sceNpTrophy] RegisterContext(ctx=%d, handle=%d, statusCb=0x%08X, "
+            "arg=0x%08X) -> %u trophies, %u unlocked\n", context, handle, statusCb, arg,
+            s_contexts[context].total_trophies, trophy_count_unlocked(&s_contexts[context]));
++    TUNLOCK();
+ 
+     /* Use the runner's OPD bridge, not the optional code/TOC scaffold entry
+      * point. Registration status is synchronous; its terminal notification is
+      * delivered through sysutil polling, after the HLE storage load completes.
+-     * Intermediate firmware installation progress is not simulated here. */
++     * Intermediate firmware installation progress is not simulated here.
++     * Guest code runs outside the library lock (it may call back into it). */
+     g_ps3_guest_caller(statusCb, (u32)context, SCE_NP_TROPHY_STATUS_INSTALLED,
+                        0, 0, arg, 0, 0, 0);
+-    if (!s_trophy_initialized) return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+-    if (!s_contexts[context].in_use) return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT;
+-    if (!s_handles[handle].in_use) return SCE_NP_TROPHY_ERROR_INVALID_HANDLE;
++    TLOCK();
++    r = trophy_RegisterContext_check(context, handle);
++    TUNLOCK();
++    if (r != CELL_OK) return r;
+     const u64 completion[8] = {(u32)context, SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE,
+                                0, 0, arg, 0, 0, 0};
+     if (cellSysutilQueueGuestCallbackArgs(statusCb, completion) != CELL_OK) {
++        TLOCK();
+         s_contexts[context].registered = 0;
++        TUNLOCK();
+         return SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY;
+     }
+ 
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyGetRequiredDiskSpace(SceNpTrophyContext context,
+-                                    SceNpTrophyHandle handle,
+-                                    u64* reqSpace, u64 options)
++static s32 trophy_GetRequiredDiskSpace_locked(SceNpTrophyContext context,
++                                              SceNpTrophyHandle handle,
++                                              u64* reqSpace, u64 options)
+ {
+     (void)handle; (void)options;
+ 
+@@ -783,10 +906,19 @@ s32 sceNpTrophyGetRequiredDiskSpace(SceNpTrophyContext context,
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
+-                           SceNpTrophyHandle handle,
+-                           SceNpTrophyGameDetails* details,
+-                           SceNpTrophyGameData* data)
++s32 sceNpTrophyGetRequiredDiskSpace(SceNpTrophyContext context, SceNpTrophyHandle handle,
++                                    u64* reqSpace, u64 options)
++{
++    TLOCK();
++    s32 r = trophy_GetRequiredDiskSpace_locked(context, handle, reqSpace, options);
++    TUNLOCK();
++    return r;
++}
++
++static s32 trophy_GetGameInfo_locked(SceNpTrophyContext context,
++                                     SceNpTrophyHandle handle,
++                                     SceNpTrophyGameDetails* details,
++                                     SceNpTrophyGameData* data)
+ {
+     (void)handle;
+ 
+@@ -837,11 +969,20 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
+-                             SceNpTrophyHandle handle,
+-                             SceNpTrophyId trophyId,
+-                             SceNpTrophyDetails* details,
+-                             SceNpTrophyData* data)
++s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context, SceNpTrophyHandle handle,
++                           SceNpTrophyGameDetails* details, SceNpTrophyGameData* data)
++{
++    TLOCK();
++    s32 r = trophy_GetGameInfo_locked(context, handle, details, data);
++    TUNLOCK();
++    return r;
++}
++
++static s32 trophy_GetTrophyInfo_locked(SceNpTrophyContext context,
++                                       SceNpTrophyHandle handle,
++                                       SceNpTrophyId trophyId,
++                                       SceNpTrophyDetails* details,
++                                       SceNpTrophyData* data)
+ {
+     (void)handle;
+ 
+@@ -886,13 +1027,20 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
+-                            SceNpTrophyHandle handle,
+-                            SceNpTrophyId trophyId,
+-                            SceNpTrophyId* platinumId)
++s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context, SceNpTrophyHandle handle,
++                             SceNpTrophyId trophyId, SceNpTrophyDetails* details,
++                             SceNpTrophyData* data)
+ {
+-    (void)handle;
++    TLOCK();
++    s32 r = trophy_GetTrophyInfo_locked(context, handle, trophyId, details, data);
++    TUNLOCK();
++    return r;
++}
+ 
++/* Caller holds s_trophy_lock. Fills the notices to deliver after the unlock. */
++static s32 trophy_UnlockTrophy_locked(SceNpTrophyContext context, SceNpTrophyId trophyId,
++                                      s32* plat_out, TrophyNoticeCopy* notices, int* num_notices)
++{
+     if (!s_trophy_initialized)
+         return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
+ 
+@@ -940,18 +1088,46 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
+     /* Save immediately */
+     trophy_save(ctx);
+ 
++    *plat_out = plat;
++    *num_notices = 0;
++    if (s_notify) {
++        trophy_notice_copy(ctx, trophyId, &notices[(*num_notices)++]);
++        if (plat >= 0) trophy_notice_copy(ctx, plat, &notices[(*num_notices)++]);
++    }
++    return CELL_OK;
++}
++
++s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
++                            SceNpTrophyHandle handle,
++                            SceNpTrophyId trophyId,
++                            SceNpTrophyId* platinumId)
++{
++    (void)handle;
++
++    TrophyNoticeCopy notices[2];
++    int num_notices = 0;
++    s32 plat = SCE_NP_TROPHY_INVALID_TROPHY_ID;
++
++    TLOCK();
++    s32 r = trophy_UnlockTrophy_locked(context, trophyId, &plat, notices, &num_notices);
++    ps3_trophy_notify_fn fn = s_notify;
++    void* user = s_notify_user;
++    TUNLOCK();
++    if (r != CELL_OK)
++        return r;
++
+     if (platinumId)
+         vm_write32((u32)(uintptr_t)platinumId, (u32)plat);
+ 
+-    trophy_notify(ctx, trophyId);
+-    if (plat >= 0) trophy_notify(ctx, plat);
++    for (int i = 0; i < num_notices; i++)
++        trophy_notify(fn, user, &notices[i]);
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
+-                                    SceNpTrophyHandle handle,
+-                                    SceNpTrophyFlagArray* flags,
+-                                    u32* count)
++static s32 trophy_GetTrophyUnlockState_locked(SceNpTrophyContext context,
++                                              SceNpTrophyHandle handle,
++                                              SceNpTrophyFlagArray* flags,
++                                              u32* count)
+ {
+     (void)handle;
+ 
+@@ -984,9 +1160,18 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
+     return CELL_OK;
+ }
+ 
+-s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
+-                               SceNpTrophyHandle handle,
+-                               s32* percentage)
++s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context, SceNpTrophyHandle handle,
++                                    SceNpTrophyFlagArray* flags, u32* count)
++{
++    TLOCK();
++    s32 r = trophy_GetTrophyUnlockState_locked(context, handle, flags, count);
++    TUNLOCK();
++    return r;
++}
++
++static s32 trophy_GetGameProgress_locked(SceNpTrophyContext context,
++                                         SceNpTrophyHandle handle,
++                                         s32* percentage)
+ {
+     (void)handle;
+ 
+@@ -1013,3 +1198,12 @@ s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
+            context, pct);
+     return CELL_OK;
+ }
++
++s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context, SceNpTrophyHandle handle,
++                               s32* percentage)
++{
++    TLOCK();
++    s32 r = trophy_GetGameProgress_locked(context, handle, percentage);
++    TUNLOCK();
++    return r;
++}
+diff --git a/libs/network/tests/test_trophy_store_race.c b/libs/network/tests/test_trophy_store_race.c
+new file mode 100644
+--- /dev/null
++++ b/libs/network/tests/test_trophy_store_race.c
+@@ -0,0 +1,174 @@
++/* Concurrent unlocks keep the trophy store and the platinum consistent.
++ *
++ * cc -std=gnu17 -I include libs/network/tests/test_trophy_store_race.c
++ *    libs/system/cellSysutil.c -pthread -o /tmp/test_trophy_store_race
++ *
++ * A synthetic TROPHY.TRP (no game data): id 0 platinum, ids 1-8 bronze with
++ * pid 0. Per round: a fresh store, Init/CreateContext/CreateHandle/Register,
++ * then 8 threads behind a barrier unlock ids 1-8 at the same moment (as A4O's
++ * "Unlock TrophyThread"s do). Checks: every unlock returns CELL_OK, exactly one
++ * reports the platinum (platinumId == 0), the host notify sees 9 notices with
++ * the platinum exactly once, and a second context registered on the same store
++ * reads 9 unlocked from disk. The store warnings ("could not replace") go to
++ * stdout; the runner greps for them. Usage: test [rounds] (default 200).
++ */
++#include "../sceNpTrophy.c"
++#include <assert.h>
++#include <pthread.h>
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void cellMsgDialog_tick(void) {}
++void np_psnr_pump(void) {}
++void ps3_np_eula_tick(void) {}
++const char* ppu_vfs_root = ".";
++
++#define NUM 8
++#define EA_COMM   0x100u
++#define EA_CTX    0x200u
++#define EA_HANDLE 0x204u
++#define EA_CTX2   0x208u
++#define EA_PLAT   0x300u   /* NUM u32 slots */
++#define EA_FLAGS  0x400u   /* SceNpTrophyFlagArray */
++#define EA_COUNT  0x600u
++
++static void guest_cb(u32 opd, u64 c, u64 s, u64 d, u64 t, u64 a, u64 x, u64 y, u64 z)
++{
++    (void)opd; (void)c; (void)s; (void)d; (void)t; (void)a; (void)x; (void)y; (void)z;
++}
++
++static pthread_mutex_t s_seen_lock = PTHREAD_MUTEX_INITIALIZER;
++static unsigned s_seen[NUM + 1];
++static void on_notice(const ps3_trophy_notice* n, void* user)
++{
++    (void)user;
++    assert(n->id >= 0 && n->id <= NUM);
++    assert(strcmp(n->comm_id, "NPWR00000_00") == 0);
++    pthread_mutex_lock(&s_seen_lock);
++    s_seen[n->id]++;
++    pthread_mutex_unlock(&s_seen_lock);
++}
++
++static pthread_barrier_t s_barrier;
++static s32 s_ret[NUM];
++static void* unlocker(void* arg)
++{
++    int i = (int)(intptr_t)arg;
++    pthread_barrier_wait(&s_barrier);
++    s_ret[i] = sceNpTrophyUnlockTrophy((SceNpTrophyContext)vm_read32(EA_CTX), 1, i + 1,
++                                       (SceNpTrophyId*)(uintptr_t)(EA_PLAT + 4u * i));
++    return NULL;
++}
++
++static void put32(u8* p, u32 v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
++static void put64(u8* p, u64 v) { put32(p, (u32)(v >> 32)); put32(p + 4, (u32)v); }
++
++static void write_trp(const char* path)
++{
++    char sfm[4096];
++    int n = snprintf(sfm, sizeof(sfm), "<?xml version=\"1.0\"?>\n<trophyconf version=\"1.1\">\n"
++                     "<title-name>Store race</title-name>\n"
++                     "<trophy id=\"000\" hidden=\"no\" ttype=\"P\" pid=\"-1\"><name>All</name><detail>p</detail></trophy>\n");
++    for (int i = 1; i <= NUM; i++)
++        n += snprintf(sfm + n, sizeof(sfm) - (size_t)n,
++                      "<trophy id=\"%03d\" hidden=\"no\" ttype=\"B\" pid=\"0\"><name>T%d</name><detail>b</detail></trophy>\n", i, i);
++    n += snprintf(sfm + n, sizeof(sfm) - (size_t)n, "</trophyconf>\n");
++    u8 hdr[0x40] = {0}, ent[0x40] = {0};
++    put32(hdr, TRP_MAGIC); put32(hdr + 4, 1);
++    put64(hdr + 8, sizeof(hdr) + sizeof(ent) + (u64)n);
++    put32(hdr + 0x10, 1); put32(hdr + 0x14, sizeof(ent));
++    memcpy(ent, "TROP.SFM", 8);
++    put64(ent + 32, sizeof(hdr) + sizeof(ent)); put64(ent + 40, (u64)n);
++    FILE* f = fopen(path, "wb"); assert(f);
++    assert(fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr));
++    assert(fwrite(ent, 1, sizeof(ent), f) == sizeof(ent));
++    assert(fwrite(sfm, 1, (size_t)n, f) == (size_t)n);
++    assert(fclose(f) == 0);
++}
++
++int main(int argc, char** argv)
++{
++    int rounds = argc > 1 ? atoi(argv[1]) : 200;
++    char root[] = "/tmp/ps3recomp-trophy-race-XXXXXX";
++    assert(mkdtemp(root));
++    char trp[256], store[512], tmp[600];
++    snprintf(trp, sizeof(trp), "%s/TROPHY.TRP", root);
++    write_trp(trp);
++    setenv("PS3_TROPHY_TRP", trp, 1);
++    setenv("PS3_HDD0_ROOT", root, 1);
++    snprintf(store, sizeof(store), "%s/home/00000001/trophy/NPWR00000_00/TROPUSR.json", root);
++    snprintf(tmp, sizeof(tmp), "%s.tmp", store);
++
++    vm_base = calloc(1, 65536); assert(vm_base);
++    memcpy(vm_base + EA_COMM, "NPWR00000", 10);   /* data + term = 0, num = 0 */
++    g_ps3_guest_caller = guest_cb;
++    ps3_trophy_set_notify(on_notice, NULL);
++
++    int failed = 0;
++    for (int r = 0; r < rounds; r++) {
++        remove(store); remove(tmp);
++        memset(s_seen, 0, sizeof(s_seen));
++        assert(sceNpTrophyInit(NULL, 0, 0, 0) == CELL_OK);
++        assert(sceNpTrophyCreateContext((void*)(uintptr_t)EA_CTX, (void*)(uintptr_t)EA_COMM, NULL, 0) == CELL_OK);
++        assert(sceNpTrophyCreateHandle((void*)(uintptr_t)EA_HANDLE) == CELL_OK);
++        SceNpTrophyContext ctx = (SceNpTrophyContext)vm_read32(EA_CTX);
++        assert(s_contexts[ctx].have_trp && s_contexts[ctx].platinum_id == 0 && s_contexts[ctx].total_trophies == NUM + 1);
++        assert(sceNpTrophyRegisterContext(ctx, 1, 0x900, 0, 0) == CELL_OK);
++        cellSysutilCheckCallback();
++
++        pthread_t th[NUM];
++        assert(pthread_barrier_init(&s_barrier, NULL, NUM) == 0);
++        for (int i = 0; i < NUM; i++) {
++            vm_write32(EA_PLAT + 4u * i, 0xAAAAAAAAu);
++            assert(pthread_create(&th[i], NULL, unlocker, (void*)(intptr_t)i) == 0);
++        }
++        for (int i = 0; i < NUM; i++) pthread_join(th[i], NULL);
++        pthread_barrier_destroy(&s_barrier);
++
++        int ok = 1, plat_reports = 0;
++        for (int i = 0; i < NUM; i++) {
++            if (s_ret[i] != CELL_OK) { printf("round %d: unlock #%d returned 0x%08X\n", r, i + 1, (u32)s_ret[i]); ok = 0; }
++            u32 pid = vm_read32(EA_PLAT + 4u * i);
++            if (pid == 0) plat_reports++;
++            else if (pid != (u32)SCE_NP_TROPHY_INVALID_TROPHY_ID) { printf("round %d: platinumId[%d] = 0x%08X\n", r, i, pid); ok = 0; }
++        }
++        if (plat_reports != 1) { printf("round %d: %d unlocks reported the platinum (want 1)\n", r, plat_reports); ok = 0; }
++        if (s_seen[0] != 1) { printf("round %d: platinum notified %u times (want 1)\n", r, s_seen[0]); ok = 0; }
++        for (int i = 1; i <= NUM; i++)
++            if (s_seen[i] != 1) { printf("round %d: trophy #%d notified %u times\n", r, i, s_seen[i]); ok = 0; }
++
++        /* The store on disk, read back by a second context on the same commId. */
++        assert(sceNpTrophyCreateContext((void*)(uintptr_t)EA_CTX2, (void*)(uintptr_t)EA_COMM, NULL, 0) == CELL_OK);
++        SceNpTrophyContext ctx2 = (SceNpTrophyContext)vm_read32(EA_CTX2);
++        assert(ctx2 != ctx);
++        assert(sceNpTrophyRegisterContext(ctx2, 1, 0x900, 0, 0) == CELL_OK);
++        cellSysutilCheckCallback();
++        assert(sceNpTrophyGetTrophyUnlockState(ctx2, 1, (void*)(uintptr_t)EA_FLAGS, (void*)(uintptr_t)EA_COUNT) == CELL_OK);
++        u32 flags = vm_read32(EA_FLAGS), count = vm_read32(EA_COUNT), got = 0;
++        for (int i = 0; i <= NUM; i++) got += (flags >> i) & 1;
++        if (count != NUM + 1 || got != NUM + 1) {
++            printf("round %d: reload sees %u of %u unlocked (flags 0x%03X)\n", r, got, count, flags);
++            ok = 0;
++        }
++        assert(sceNpTrophyTerm() == CELL_OK);
++        if (!ok) failed++;
++    }
++    remove(store); remove(tmp); remove(trp);
++    char d[600];
++    snprintf(d, sizeof(d), "%s/home/00000001/trophy/NPWR00000_00", root); rmdir(d);
++    snprintf(d, sizeof(d), "%s/home/00000001/trophy", root); rmdir(d);
++    snprintf(d, sizeof(d), "%s/home/00000001", root); rmdir(d);
++    snprintf(d, sizeof(d), "%s/home", root); rmdir(d);
++    rmdir(root);
++    free(vm_base);
++    if (failed) { printf("FAIL: %d of %d rounds inconsistent\n", failed, rounds); return 1; }
++    printf("Concurrent trophy unlocks: %d rounds x %d threads, one platinum each, store reloads 9 unlocked\n", rounds, NUM);
++    return 0;
++}

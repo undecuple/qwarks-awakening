@@ -79,6 +79,20 @@ int main(int argc, char** argv)
         rc_log_exit(0, "levels");
         return 0;
     }
+    if (!strcmp(mode, "fmtword")) {   /* printf lines whose routing word comes from a %s (cellPad since patch 7132) */
+        rc_log_open(&ri, 0);
+        kz3_log_printf("[cellPad] %s: %d event(s)\n", "PAD_SCRIPT", 102);
+        kz3_log_printf("[cellPad] %s: anchor %s'@fs:%s', %d event(s) timed from it\n", "PAD_SCRIPT", "1/3 ", "a.bik", 4);
+        kz3_log_printf("[cellPad] %s anchor %s'@fs:%s' fired at %.1f s (pad clock)\n", "script", "", "hud.gfx", 50.0);
+        kz3_log_printf("[cellPad] %s t=%s%.1fs press 0x%04X for %d polls (at %.1fs)\n", "script2", "@+", 5.0, 0x4000, 40, 55.0);
+        kz3_log_printf("[cellPad] %s GetData port %d (hidden)\n", "debugword", 0);     /* formatted to a debug word */
+        kz3_log_printf("[cellPad] GetData port %d (hidden fast)\n", 1);              /* decided from the format */
+        kz3_log_printf("[cellPad] scr%s t=1.0s literal-split\n", "ipt");             /* word split across literal and %s */
+        kz3_log_printf("[cellPad] scx%s t=1.0s (hidden mismatch)\n", "ipt");         /* literal prefix contradicts */
+        kz3_log_printf("[fiber] %s deadlock seen\n", "S=7");
+        rc_log_exit(0, "fmtword");
+        return 0;
+    }
     if (!strcmp(mode, "crash")) {
         rc_log_open(&ri, 0);
         for (int i = 0; i < 300; i++) kz3_log(KZ3_LOG_INFO, "ring", "line %d at /home/zq_fakeuser_77/x", i);

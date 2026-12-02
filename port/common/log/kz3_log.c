@@ -2,6 +2,7 @@
  * R&C changes (symbol names kept for patches 2030/2032): the file prefix and the logs/<game id> folder come from
  * kz3_log_set_game(); RC_LOG_* / RC_INSTALL_DIR environment names are read first, the KZ3_* names stay as a fallback;
  * kz3_log_set_end_hook() lets rc_log_info.c write the end block from kz3_log_shutdown(); crash reports say who wrote them.
+ * The printf fast path no longer drops a line whose routing word comes from a %s argument (route_level_fmt, 2026-11-30).
  * The KZ3 game hooks at the end (HardExit, crashdump fields, link-miss) are Killzone 3 guest addresses and are unused
  * here (kept so the file stays diffable against its source). */
 /* kz3_log: the one logger of the Killzone 3 port and its runtime. See kz3_log.h for the contract.
@@ -388,6 +389,31 @@ static size_t parse_tag(const char* s, size_t n, const char** tag, const char** 
     return i - 1;
 }
 
+/* R&C fix (2026-11-30): the printf fast path below decides a line's level from its FORMAT before formatting. Only the
+ * rest's literal prefix (up to its first '%') is known then; a word entry whose word reaches past that prefix (and
+ * whose word the prefix does not already contradict) cannot be decided until the text is formatted: -1 then. Patch 7132
+ * turned cellPad's "[cellPad] PAD_SCRIPT: %d event(s)" into "[cellPad] %s: %d event(s)" (name = "PAD_SCRIPT"), so the
+ * format's rest "%s: ..." missed RW("cellPad", "PAD_SCRIPT") and every pad-script line fell to R("cellPad", D) and was
+ * dropped before formatting (A4O exe e0b7a930: no [cellPad] line in the log or on stdout). */
+static int route_level_fmt(const char* tag, size_t tl, const char* rest, size_t rl)
+{
+    size_t lit = 0;
+    while (lit < rl && rest[lit] != '%') lit++;
+    for (size_t i = 0; i < sizeof k_routes / sizeof k_routes[0]; i++) {
+        const route_t* r = &k_routes[i];
+        if (r->tag[r->tlen - 1] == '*') {
+            if (tl < (size_t)r->tlen - 1u || memcmp(r->tag, tag, r->tlen - 1u)) continue;
+        } else if (r->tlen != tl || memcmp(r->tag, tag, tl)) continue;
+        if (r->wlen) {
+            size_t k = r->wlen < lit ? r->wlen : lit;
+            if (memcmp(rest, r->word, k)) continue;        /* the literal prefix already differs: never matches */
+            if (r->wlen > lit) return -1;                  /* the word reaches into formatted text: undecided */
+        }
+        return r->lvl;
+    }
+    return KZ3_LOG_INFO;
+}
+
 int kz3_log_route(const char* line, size_t len, char* tag_out, size_t cap)
 {
     const char *tag, *rest;
@@ -632,8 +658,8 @@ int kz3_log_vprintf(const char* fmt, va_list ap)
         size_t fl = strlen(fmt);
         size_t tl = parse_tag(fmt, fl, &tag, &rest, 1);
         if (tl) {
-            int lvl = route_level(tag, tl, rest, fl - (size_t)(rest - fmt));
-            if (!enabled_n(lvl, tag, tl)) {
+            int lvl = route_level_fmt(tag, tl, rest, fl - (size_t)(rest - fmt));   /* -1: format it, route_one decides */
+            if (lvl >= 0 && !enabled_n(lvl, tag, tl)) {
                 size_t c = tl < TAG_MAX - 1 ? tl : TAG_MAX - 1;
                 memcpy(t->last_tag, tag, c); t->last_tag[c] = 0;
                 t->last_level = lvl; t->last_valid = 1;

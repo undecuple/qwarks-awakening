@@ -3,7 +3,7 @@
  * The Lua 5.0.2 twin of port/rc/ffa/ffa_lua_errmsg.inc and port/rc/acit120/acit120_lua_errmsg.inc (same output line, same
  * switch); the frame reads match ACiT's, the data layout is Lua 5.0's (the RE notes section 21).
  *
- * Why: run qfb-s1 (work/proton/qfb-s1/app/app_stdout.txt l.1991-2001 and after l.2360, measured) has 22 `[ljmp] caught` landings
+ * Why: a measured QfB run (its log at l.1991-2001 and after l.2360) has 22 `[ljmp] caught` landings
  * at site 0x005601E0, 2 with status 3 and 20 with status 1, one 3 + ten 1 at each level load, with no text.
  * RC_LUA_ERRMSG=N prints the first N of them (then every 1000th) as
  *   [lua-err] #n status=S (NAME) L=0x... lua_load|call f=0x... msg='<message>' chunk='<chunk name>' [src='...'] ra=...

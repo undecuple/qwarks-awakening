@@ -47,7 +47,7 @@
 # linked in under the GCC Runtime Library Exception).
 #
 # Published files (names from tools/release/names.py, checked by tools/release/test_names.py):
-#   Qwarks-Awakening-<version>-launcher-windows-x64.zip, Qwarks-Awakening-<version>-build-windows-x64.zip, the
+#   Qwarks-Awakening-<version>-launcher-only.zip, Qwarks-Awakening-<version>-Windows-x64.zip (RecompLauncher takes it), the
 #   Qwarks-Awakening-<version>-launcher-symbols.zip (the launcher's split debug file: the "Get launcher symbols"
 #   button fetches it), Qwarks-Awakening-<version>-setup-windows-x64.exe (the installer),
 #   qwarks-awakening-launcher-<version>-linux-x86_64.tar.gz (the Linux launcher), and SHA256SUMS (the setup exe, the

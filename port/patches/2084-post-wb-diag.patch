@@ -167,7 +167,7 @@ covers main memory only).
 +        const u64 next = (a | 0xFFFFFull) + 1u;
 +        const u32 n = (u32)((next < end ? next : end) - a);
 +        const u32 e = (u32)a;
-+        if (e >= s_config.localAddress && e - s_config.localAddress < s_config.localSize) {
++        if (gcm_ea_is_local(e)) {
 +            rsx_live_draw_note_spu_read(0u, e - s_config.localAddress, n);
 +        } else {
 +            const u16 io_page = s_io_address_table[e >> 20];

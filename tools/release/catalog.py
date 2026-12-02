@@ -85,6 +85,43 @@ import struct
 import subprocess
 import sys
 import threading
+import traceback
+
+STARTUP_FAILURE = 90
+BAD_OPTIONS = 91
+GAME_FAILURE = 92
+
+
+class LauncherArgumentParser(argparse.ArgumentParser):
+    def exit(self, status=0, message=None):
+        super().exit(BAD_OPTIONS if status else 0, message)
+
+
+def tool_status(rc):
+    """Translate the older exit codes of build and setup tools, which never run a game."""
+    return {1: STARTUP_FAILURE, 2: BAD_OPTIONS}.get(rc, rc)
+
+
+def game_status(gid, rc, result_out=None):
+    """Send the wait result on the engine's result stream, then choose its process status."""
+    kind = "signal" if rc < 0 else "exit"
+    if result_out is not None:
+        print(f"GAME_RESULT game={gid} kind={kind} code={abs(rc)}", file=result_out, flush=True)
+    if rc < 0 or rc in (STARTUP_FAILURE, BAD_OPTIONS) or (sys.platform != "win32" and rc > 255):
+        return GAME_FAILURE
+    return rc
+
+
+def launcher_cli(main):
+    try:
+        rc = main()
+    except Exception:
+        traceback.print_exc()
+        return STARTUP_FAILURE
+    # Popen reports an unsigned Windows exit status; sys.exit takes a signed int.
+    if sys.platform == "win32" and 0x80000000 <= rc <= 0xffffffff:
+        return rc - 0x100000000
+    return rc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CATALOG_PATH = os.path.join(HERE, "..", "..", "data", "titles", "catalog.json")
@@ -2050,7 +2087,7 @@ def _edit_library(path, edit):
     err = edit(lib, cat)
     if err:
         print(err, file=sys.stderr)
-        return 2, lib
+        return BAD_OPTIONS, lib
     find = (lib.get("locations") or {}).get("rpcs3_auto") is not False
     new = make_library(scan([], lib, cat, find=find), cat, lib)
     write_library(path, new)
@@ -2555,16 +2592,18 @@ def stop_tree(p):
         p.terminate()
 
 
-def run_play(library, gid, out=sys.stdout, dry_run=False, popen=subprocess.Popen, stop_file=None):
+def run_play(library, gid, out=sys.stdout, dry_run=False, popen=subprocess.Popen, stop_file=None,
+             exit_with_game=False, result_out=None):
+    """Report a game's status after waiting, optionally returning it in direct play."""
     lib = read_library(library)
     if lib is None:
         print("REASON The library has not been made yet; start the launcher once.", file=out, flush=True)
-        return 2
+        return STARTUP_FAILURE if exit_with_game else 2
     try:
         argv, env, cwd = play_command(lib, gid)
     except ValueError as e:
         print(f"REASON {e}", file=out, flush=True)
-        return 2
+        return STARTUP_FAILURE if exit_with_game else 2
     if dry_run:
         print(json.dumps({"argv": argv, "env": env, "cwd": cwd}, indent=1, ensure_ascii=False), file=out)
         return 0
@@ -2579,7 +2618,7 @@ def run_play(library, gid, out=sys.stdout, dry_run=False, popen=subprocess.Popen
                   encoding="utf-8", errors="replace", bufsize=1, **kw)
     except OSError:
         print("REASON The game program could not be started on this PC.", file=out, flush=True)
-        return 3
+        return STARTUP_FAILURE if exit_with_game else 3
     print(f"STARTED game={gid} pid={p.pid}", file=out, flush=True)
     # Stop: the launcher writes stop_file; the game (and what it started) is ended
     done, stopped = threading.Event(), threading.Event()
@@ -2604,7 +2643,7 @@ def run_play(library, gid, out=sys.stdout, dry_run=False, popen=subprocess.Popen
         print(f"STOPPED game={gid}", file=out, flush=True)
     secs = int((datetime.datetime.now() - t0).total_seconds())
     print(f"EXITED game={gid} code={rc} seconds={secs}", file=out, flush=True)
-    return 0
+    return game_status(gid, rc, result_out) if exit_with_game else 0
 
 
 def _parse_bool(v):
@@ -2615,14 +2654,25 @@ def _parse_bool(v):
 LINUX_TOOLS = {"proton": "proton.py", "linux-kit": "linux_kit.py"}   # Linux-only helpers, run as their own programs
 
 
+def run_linux_tool(name, args):
+    script = os.path.join(HERE, LINUX_TOOLS[name])
+    if not os.path.isfile(script):
+        print(f"REASON The launcher is missing {LINUX_TOOLS[name]}. Unpack the download again.",
+              file=sys.stderr, flush=True)
+        return STARTUP_FAILURE
+    sys.stdout.flush()
+    return subprocess.call([sys.executable, script, *args])
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] in LINUX_TOOLS:   # the launcher talks to one engine command; these verbs go to their scripts
         if not sys.platform.startswith("linux"):
             print("REASON This is for the Linux launcher only.", flush=True)
-            return 2
-        return subprocess.call([sys.executable, os.path.join(HERE, LINUX_TOOLS[argv[0]]), *argv[1:]])
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+            return BAD_OPTIONS
+        rc = run_linux_tool(argv[0], argv[1:])
+        return tool_status(rc) if argv[0] == "linux-kit" else rc
+    ap = LauncherArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan")
     s.add_argument("dirs", nargs="*")
@@ -2667,7 +2717,7 @@ def main(argv=None):
     ss.add_argument("key", help="e.g. display.mode, keyboard.cross, mouse.sensitivity")
     ss.add_argument("value", nargs="?")
     ss.add_argument("--unset", action="store_true", help="per game: use the shared value; shared: use the default")
-    ce = sub.add_parser("check-eboot", help="say which build an EBOOT is for one game (exit 1 when it cannot be used)")
+    ce = sub.add_parser("check-eboot", help="say which build an EBOOT is for one game (exit 90 when it cannot be used)")
     ce.add_argument("--game", required=True)
     ce.add_argument("--title-id", help="the title ID of the player's game files, for the region note")
     ce.add_argument("--json", action="store_true")
@@ -2697,6 +2747,7 @@ def main(argv=None):
     pp = sub.add_parser("play", help="start a built game and wait for it; prints STARTED and EXITED code=N")
     pp.add_argument("--library", required=True)
     pp.add_argument("--game", required=True)
+    pp.add_argument("--exit-with-game", action="store_true", help="return the game's exit status after reporting it")
     pp.add_argument("--dry-run", action="store_true", help="print the command, environment and folder only")
     pp.add_argument("--stop-file", help="the launcher's Stop: the game is ended when this file appears")
     pp.add_argument("--data", help="Linux: the launcher's settings folder, linked into the game folder (proton.py)")
@@ -2721,19 +2772,23 @@ def main(argv=None):
                 if c.returncode != 0:
                     print(c.stdout.rstrip() or "REASON The Linux build tools could not be started.", flush=True)
                     print("RESULT ok=0 step=check elapsed=0", flush=True)
-                    return 1
+                    return STARTUP_FAILURE
         extra += build_config_args(read_library(a.library), a.config, a.debug_info)
-        return run_build(a.library, a.game, extra)
+        return tool_status(run_build(a.library, a.game, extra))
 
     if a.cmd == "play":
         if sys.platform.startswith("linux") and not a.dry_run:   # the Windows game through Proton (proton.py)
-            args = [sys.executable, os.path.join(HERE, "proton.py"), "play", "--library", a.library, "--game", a.game]
+            args = ["play", "--library", a.library, "--game", a.game]
             for k in ("data", "stop_file"):
                 if getattr(a, k):
                     args += ["--" + k.replace("_", "-"), getattr(a, k)]
-            sys.stdout.flush()
-            return subprocess.call(args)
-        return run_play(a.library, a.game, dry_run=a.dry_run, stop_file=a.stop_file)
+            if a.exit_with_game:
+                args.append("--exit-with-game")
+            return run_linux_tool("proton", args)
+        direct = a.exit_with_game and not a.dry_run
+        rc = run_play(a.library, a.game, out=sys.stderr if direct else sys.stdout, dry_run=a.dry_run,
+                      stop_file=a.stop_file, exit_with_game=a.exit_with_game, result_out=sys.stdout if direct else None)
+        return rc if a.exit_with_game or rc == 0 else STARTUP_FAILURE
 
     if a.cmd in ("get-online", "set-online"):
         folder = os.path.abspath(a.shared_dir) if a.shared_dir else online_dir()
@@ -2747,7 +2802,7 @@ def main(argv=None):
                                  a.delete_preset, a.active)
         except (ValueError, OSError) as e:
             print(str(e), file=sys.stderr)
-            return 2
+            return BAD_OPTIONS
         print(json.dumps(res, indent=1, ensure_ascii=False))
         return 0
 
@@ -2758,29 +2813,29 @@ def main(argv=None):
             next((g for e in cat["games"] for g in [e] + list(e.get("children", [])) if g["id"] == a.game), None)
         if entry is None:
             print(f"Unknown game id: {a.game}", file=sys.stderr)
-            return 2
+            return BAD_OPTIONS
         chk = check_eboot(entry, a.path, known, a.title_id)
         if a.json:
             print(json.dumps(chk, indent=1, ensure_ascii=False))
         else:
             print(f"{chk['level'].upper()} [{chk['tag']}] {chk['message']}")
-        return 1 if chk["level"] == "fail" else 0
+        return STARTUP_FAILURE if chk["level"] == "fail" else 0
 
     if a.cmd in ("get-settings", "set-setting"):
         data = os.path.abspath(a.data) if a.data else default_data_dir()
         ids = setting_game_ids()
         if a.game is not None and a.game not in ids:
             print(f"Unknown game id: {a.game}", file=sys.stderr)
-            return 2
+            return BAD_OPTIONS
         if a.cmd == "set-setting":
             if not a.unset and a.value is None:
                 print(f"set-setting {a.key}: give a VALUE (or --unset)", file=sys.stderr)
-                return 2
+                return BAD_OPTIONS
             try:
                 set_setting(data, a.key, a.value, None if a.shared else a.game, a.unset)
             except (ValueError, OSError) as e:
                 print(str(e), file=sys.stderr)
-                return 2
+                return BAD_OPTIONS
         print(json.dumps(read_settings(data, [a.game] if a.game and a.cmd == "get-settings" else ids), indent=1,
                          ensure_ascii=False))
         return 0
@@ -2789,7 +2844,7 @@ def main(argv=None):
         allowed = PREFS[a.key]
         if not a.reset and a.value not in allowed:
             print(f"set-pref {a.key}: give one of {', '.join(allowed)} (or --reset)", file=sys.stderr)
-            return 2
+            return BAD_OPTIONS
         lib = read_library(a.library)
         if lib is None:
             lib = make_library(scan([], None, load()))
@@ -2816,13 +2871,13 @@ def main(argv=None):
             err, warn = set_unofficial_exe(lib, a.game, a.path)
             if err:
                 print(err, file=sys.stderr)
-                return 2
+                return BAD_OPTIONS
             if warn:
                 print("WARN " + warn)
         else:
             if not any(k["id"] == a.game for k in unofficial_known()):
                 print(f"Unknown unofficial game id: {a.game}", file=sys.stderr)
-                return 2
+                return BAD_OPTIONS
             clear_unofficial_exe(lib, a.game)
         write_library(a.library, lib)
         print(json.dumps(lib.get("unofficial_exes") or {}, ensure_ascii=False))
@@ -2931,4 +2986,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(launcher_cli(main))

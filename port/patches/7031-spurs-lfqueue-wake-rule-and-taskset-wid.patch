@@ -1,3 +1,6 @@
+v0.19.0 rebase: keep upstream #629 taskset registration. The decoded LFQueue
+waiter rule still accepts workload IDs 0 through 15.
+
 cellSpurs: wake an LFQueue waiter by the SPU library's own rule, and give each taskset a real workload id.
 
 Games: A Crack in Time 1.20 (run acit-boot2): _LFQueueInitialize(owner = spurs|1 = 0x00FDF981, q = 0x00F77400, dir 3), the Edge
@@ -51,7 +54,7 @@ Host test: port/rc/tests/test_lfqueue.c (case owner = spurs|1, waiter in the tas
  static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
                                  u64 args, const u8* priority, u32 maxContention,
                                  u32 taskset_size)
-@@ -1136,12 +1140,17 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
+@@ -1136,16 +1140,21 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
      /* Write the REAL big-endian CellSpursTaskset layout (fork Option-B) so the lifted
       * SPU leaf + spurs_pm_build_context read valid data (the native writes above are
       * little-endian = garbage to the SPU). Overwrites 0x00-0x80 with BE fields. */
@@ -66,6 +69,10 @@ Host test: port/rc/tests/test_lfqueue.c (case owner = spurs|1, waiter in the tas
      g_ydkj_real_taskset_ea = taskset_ea;
  
      g_ydkj_real_spurs_ea = spurs_ea;   /* capture for the taskset-policy handoff (LS[0x1C0]) */
+     /* Known to the runtime from now on, so tasks an SPU creates in it start
+      * (spu_taskset_line_committed). */
+     extern void spu_taskset_register(uint32_t ea);
+     spu_taskset_register(taskset_ea);
 -    printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea);
 +    printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X wid=%u (real BE layout)\n", taskset_ea, spurs_ea, ts_wid);
      return CELL_OK;

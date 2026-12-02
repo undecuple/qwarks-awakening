@@ -1,0 +1,435 @@
+R&C patch 7134 (2026-11-30): texture gather across several same-pitch colour surfaces (A4O location 1 black smoke and
+dark capsules).
+
+Problem: A4O location 1 (the crumbler) draws its Vac-U steam as an opaque black plume and its glass capsules dark
+purple; RPCS3 shows white translucent steam and pale capsules (draw dumps of both, 2026-11-30). The
+smoke sprites (draws 22507, 22523 of frame 12951) and glass meshes (22502-22509) bind unit 10 = a 480x352 A8R8G8B8
+linear texture C at 0:0x01BA9180, pitch 1920. C is no surface of its own: rows 0-223 are rows 128-351 of the half-res
+post surface B (0x01B6D180), rows 224-351 are rows 0-127 of D (0x01C12180), same pitch and format; this frame's
+1536x1536 shadow depth (0x01BE8180, pitch 3072) overwrites the range from C + 0x3F000. The readers run before this
+frame's post chain (A -> D -> B, draws 22538-22540), so on the RSX they read last frame's B and D. 7129 rejects the
+single-surface window (128 + 352 rows overrun B) and the fallback reads guest VRAM, all zeros (live draw keeps local
+surfaces on the GPU). The C-reading FPs (P_83E4..., P_F084...) branch on C > 0, so C = 0 leaves alpha and drops colour.
+Fix (rsx_live_draw.c, new rsx_tex_gather.h):
+1. rsx_tex_gather.h (pure, host-tested): per texture row, the newest writer (largest g_ld_cw_gen generation, time
+   order, not "this frame") among same-pitch RGBA8 colour surfaces whose column window fits (7129's rules: host row
+   within the pitch, window within the surface) serves the row; a depth buffer overlapping the row and newer than every
+   colour writer of it, or no colour writer at all, leaves the row to guest memory. Consecutive rows of one source make
+   a band. No colour row, or one surface serving every row (the 7005 window / base-offset alias case): -1, old paths.
+2. ld_tex_gather (bind loop, right after ld_colour_window returned -1, for A8R8G8B8 LINEAR textures): collects the
+   overlapping same-pitch colour surfaces (written ones) and written zetas, plans, and keeps the result in one of 4
+   cached textures (own SRV slots after the 7005 windows) keyed on the plan, each used source's generation and resource
+   and a per-frame hash of the guest rows; on a key change it stages the guest rows in the upload ring (guest A,R,G,B
+   -> host R,G,B,A as ld_gv_upload_rows), then copies each band (CopyTextureRegion from the surface, RENDER_TARGET <->
+   COPY_SOURCE around it, as 7005).
+Default on: it is a correctness fix in the same sense as 7129 (the RSX reads guest bytes at the texture's pitch; the
+newest writer of those bytes is a live surface, so the guest copy is wrong by construction). It only engages where
+today's result is guest VRAM that live draw never wrote for those rows. LD_TEX_GATHER=0 = old behaviour (A/B);
+LD_TEX_GATHER=2 = diagnostic: depth writers left out of the plan (rows a newer depth overwrote come from the colour
+surfaces too), to see whether the depth rule is what still leaves rows zero.
+Log: "[tex-gather] on|off (LD_TEX_GATHER)" once; the first 16 new plans as "[tex-gather] plan tex L:0x.. WxH pitch P:
+rows a-b surface[i] 0x.. yN (gen G); rows c-d guest (zeta[j] 0x.. newer, gen G); ..."; the first depth overlap as
+"[tex-gather] depth zeta[j] ... rows a-b come from guest memory (depth is not read as colour)"; a counter line
+"[tex-gather] gathers=N binds=M frame=F" at the 1st, 257th, ... gather.
+ASSUMPTION: the zeta pitch is not kept; a zeta's byte span is taken as h rows of w * 2 (Z16) or w * 4 (Z24S8) bytes,
+which is what A4O's 1536x1536 Z16 shadow depth at pitch 3072 has. Used only to find the rows it overwrote.
+Not covered (left as before): depth bytes read as colour (those rows stay guest bytes, a second step),
+colour surfaces of another pitch overlapping the range (never sources, as 7129), swizzled or non-A8R8G8B8 textures.
+Source: own reading of the bind path and the loc-1 draw dumps. The idea is the one of RPCS3's texture cache, which
+builds a texture from the overlapping surfaces it finds (rsx/Common/texture_cache.h, named only as a lead; not
+read for this patch, no code copied). `// @` addresses: not applicable (runtime code, no game function).
+Host test: port/rc/tests/run_tex_gather_test.sh. Not run in the game yet.
+
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -317,7 +317,10 @@
+ /* R&C patch 7005: colour windows -- a texture whose offset lies INSIDE a live colour surface (not at its base). */
+ #define LD_CWIN_N          8
+ #define SRV_CWIN_BASE      (UAV_SURF_RG16_BASE + MAX_SURFACES)
+-#define SRV_CPU_HEAP_SLOTS (SRV_CWIN_BASE + LD_CWIN_N)
++/* R&C patch 7134: gathered textures -- one texture copied band by band from several colour surfaces. */
++#define LD_TGATH_N         4
++#define SRV_TGATH_BASE     (SRV_CWIN_BASE + LD_CWIN_N)
++#define SRV_CPU_HEAP_SLOTS (SRV_TGATH_BASE + LD_TGATH_N)
+ #define SRV_TABLE_SIZE   16
+ #define SRV_RING_TABLES  4096
+ 
+@@ -6976,6 +6979,230 @@
+     return (int)(SRV_CWIN_BASE + k);
+ }
+ 
++/* R&C patch 7134: texture gather (rsx_tex_gather.h). A4O location 1 (the crumbler) binds a 480x352 A8R8G8B8 linear
++ * texture C at 0:0x01BA9180 (pitch 1920) on unit 10 of its smoke and glass draws. C is not a surface of its own: rows
++ * 0-223 are rows 128-351 of the half-res post surface B (0x01B6D180), rows 224-351 rows 0-127 of D (0x01C12180), same
++ * pitch; this frame's 1536x1536 shadow depth (0x01BE8180) overwrites the tail. The readers run before this frame's post
++ * chain writes B and D, so on the RSX they read the newest bytes in time order: last frame's B and D. 7129 rightly
++ * refuses the single-surface window (128 + 352 rows overrun B), and the guest bytes are zeros (live draw keeps local
++ * surfaces on the GPU), so the smoke and glass composited black. Here: plan per row which writer is newest
++ * (rsx_tex_gather.h), GPU-copy each colour band from its surface, upload the other rows from guest memory (rows whose
++ * newest writer is a depth buffer stay guest bytes: no depth-as-colour view in this patch), and cache the result keyed
++ * on the plan, the sources' colour generations and resources, and a per-frame hash of the guest rows. Same format
++ * family as 7005 (an A8R8G8B8 read of RGBA8 surfaces). LD_TEX_GATHER=0 = old behaviour (A/B). The idea is the one
++ * of RPCS3's texture cache, which builds a texture from the overlapping surfaces it finds (rsx/Common/texture_cache.h;
++ * not read for this patch, no code copied). Returns the SRV slot, or -1. */
++#include "rsx_tex_gather.h"
++typedef struct { ID3D12Resource* tex; u32 loc, off, w, h, pitch, used, guest_frame; u64 key, plan_key, guest_hash; } ld_tgath_t;
++static ld_tgath_t g_ld_tgath[LD_TGATH_N];
++static unsigned long long g_ld_tgath_binds, g_ld_tgath_copies;
++/* 0 off (old behaviour), 1 on (default), 2 diagnostic: depth writers are left out of the plan, so rows a newer depth
++ * buffer overwrote come from the colour surfaces too (shows whether the depth rule is what still leaves rows zero). */
++static int ld_tgath_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_TEX_GATHER"); on = (e && e[0] == '0') ? 0 : (e && e[0] == '2') ? 2 : 1;
++                  fprintf(stderr, "[tex-gather] %s (LD_TEX_GATHER)\n",
++                          on == 2 ? "on, depth writers ignored (diagnostic)" : on ? "on" : "off"); }
++    return on;
++}
++static void ld_tgath_log_plan(const rsx_dsp_texture* t, const tg_src* src, const tg_band* b, int nb)
++{
++    char line[1024];
++    int n = snprintf(line, sizeof line, "[tex-gather] plan tex %u:0x%08X %ux%u pitch %u:", t->location, t->offset,
++                     t->width, t->height, t->pitch);
++    for (int i = 0; i < nb && n < (int)sizeof line - 96; i++) {
++        if (b[i].src >= 0)
++            n += snprintf(line + n, sizeof line - (size_t)n, " rows %u-%u surface[%u] 0x%08X y%u (gen %u);",
++                          b[i].row0, b[i].row0 + b[i].rows - 1u, src[b[i].src].id, src[b[i].src].off, b[i].sy,
++                          src[b[i].src].gen);
++        else if (b[i].other >= 0)
++            n += snprintf(line + n, sizeof line - (size_t)n, " rows %u-%u guest (zeta[%u] 0x%08X newer, gen %u);",
++                          b[i].row0, b[i].row0 + b[i].rows - 1u, src[b[i].other].id, src[b[i].other].off,
++                          src[b[i].other].gen);
++        else
++            n += snprintf(line + n, sizeof line - (size_t)n, " rows %u-%u guest;", b[i].row0, b[i].row0 + b[i].rows - 1u);
++    }
++    fprintf(stderr, "%s frame=%u\n", line, g_ld_frames);
++}
++static int ld_tex_gather(const rsx_dsp_texture* t, u32 target)
++{
++    if (!t->width || !t->height || !t->pitch || !ld_tgath_on()) return -1;
++    if ((t->format & TEX_FMT_BASE_MASK) != RSX_TEX_FMT_A8R8G8B8 || !(t->format & TEX_FMT_LINEAR)) return -1;
++    if ((u64)t->width * 4u > t->pitch) return -1;
++    if (target < g.n_surfaces && g.surfaces[target].location == t->location && g.surfaces[target].offset == t->offset)
++        return -1;   /* a self read: the feedback path serves it */
++    const u64 t_end = (u64)t->offset + (u64)t->pitch * t->height;
++    tg_src src[TG_MAX_SRC]; u64 res[TG_MAX_SRC]; u32 n = 0;
++    for (u32 i = 0; i < g.n_surfaces && n < TG_MAX_SRC; i++) {
++        const surface_t* s = &g.surfaces[i];
++        if (!s->tex || s->location != t->location || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !s->colour_gen) continue;
++        const u32 gp = s->pitch ? s->pitch : s->w * 4u;
++        if (gp != t->pitch) continue;   /* 7129: a surface of another pitch never holds this texture's texels */
++        if ((u64)s->offset >= t_end || (u64)s->offset + (u64)gp * s->h <= t->offset) continue;
++        src[n].off = s->offset; src[n].pitch = gp; src[n].w = s->w; src[n].h = s->h; src[n].gen = s->colour_gen;
++        src[n].kind = TG_COLOUR; src[n].id = i;
++        res[n] = (u64)(uintptr_t)s->tex;
++#if !defined(YZ_PERF_CLEAN)
++        res[n] ^= (u64)s->resource_serial << 48;
++#endif
++        n++;
++    }
++    if (!n) return -1;
++    for (u32 i = 0; ld_tgath_on() != 2 && i < g.n_zdepths && n < TG_MAX_SRC; i++) {
++        const zdepth_t* z = &g.zdepths[i];
++        if (!z->tex || z->location != t->location || !z->zwrite_gen) continue;
++        /* ASSUMPTION: the zeta pitch is not kept here; a packed buffer (w * 2 bytes Z16, w * 4 Z24S8), as A4O's
++         * 1536x1536 shadow depth at pitch 3072. Only used to find the texture rows it overwrote. */
++        const u32 zp = z->w * (z->depth_format == 1 ? 2u : 4u);
++        if (!zp || (u64)z->offset >= t_end || (u64)z->offset + (u64)zp * z->h <= t->offset) continue;
++        src[n].off = z->offset; src[n].pitch = zp; src[n].w = z->w; src[n].h = z->h; src[n].gen = z->zwrite_gen;
++        src[n].kind = TG_OTHER; src[n].id = i; res[n] = 0;
++        n++;
++    }
++    tg_band b[32];
++    const int nb = tg_plan(t->offset, t->pitch, t->width, t->height, src, n, b, 32);
++    if (nb <= 0) return -1;
++    const u64 plan_key = tg_key(b, nb, src, res, 0);
++    static u32 use_clock;
++    u32 k = LD_TGATH_N;
++    for (u32 j = 0; j < LD_TGATH_N; j++)
++        if (g_ld_tgath[j].tex && g_ld_tgath[j].loc == t->location && g_ld_tgath[j].off == t->offset &&
++            g_ld_tgath[j].w == t->width && g_ld_tgath[j].h == t->height && g_ld_tgath[j].pitch == t->pitch) { k = j; break; }
++    /* Guest rows: hashed once per frame while the plan holds (the texture cache also re-hashes guest bytes per frame). */
++    int any_guest = 0;
++    for (int i = 0; i < nb; i++) any_guest |= b[i].src < 0;
++    const u32 g_span = t->pitch * (t->height - 1u) + t->width * 4u;
++    u64 guest_hash = 0;
++    if (any_guest) {
++        if (k < LD_TGATH_N && g_ld_tgath[k].plan_key == plan_key && g_ld_tgath[k].guest_frame == g_ld_frames) {
++            guest_hash = g_ld_tgath[k].guest_hash;
++        } else {
++            const u8* gm = guest_ptr(t->location, t->offset, g_span);
++            if (!gm) return -1;
++            guest_hash = 1469598103934665603ull;
++            for (int i = 0; i < nb; i++)
++                if (b[i].src < 0)
++                    for (u32 r = b[i].row0; r < b[i].row0 + b[i].rows; r++)
++                        guest_hash = fnv1a(gm + (size_t)r * t->pitch, t->width * 4u, guest_hash);
++            if (!guest_hash) guest_hash = 1;
++        }
++    }
++    const u64 key = tg_key(b, nb, src, res, guest_hash);
++    g_ld_tgath_binds++;
++    if (k == LD_TGATH_N) {
++        k = 0;
++        for (u32 j = 1; j < LD_TGATH_N; j++)
++            if (!g_ld_tgath[j].tex || (g_ld_tgath[k].tex && g_ld_tgath[j].used < g_ld_tgath[k].used)) k = j;
++        if (g_ld_tgath[k].tex) retire_texture(g_ld_tgath[k].tex);   /* the open command list may still read it */
++        memset(&g_ld_tgath[k], 0, sizeof g_ld_tgath[k]);
++        D3D12_HEAP_PROPERTIES hp = {0};
++        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++        D3D12_RESOURCE_DESC rd = {0};
++        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        rd.Width = t->width; rd.Height = t->height;
++        rd.DepthOrArraySize = 1; rd.MipLevels = 1;
++        rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++        rd.SampleDesc.Count = 1;
++        ID3D12Resource* w = NULL;
++        if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL, &IID_ID3D12Resource, (void**)&w))) {
++            static u32 n_fail;
++            if (n_fail++ < 8) fprintf(stderr, "[tex-gather] create failed %ux%u: guest VRAM bound\n", t->width, t->height);
++            return -1;
++        }
++        g_ld_tgath[k].tex = w; g_ld_tgath[k].loc = t->location; g_ld_tgath[k].off = t->offset;
++        g_ld_tgath[k].w = t->width; g_ld_tgath[k].h = t->height; g_ld_tgath[k].pitch = t->pitch;
++        srv_write(SRV_TGATH_BASE + k, w);
++    }
++    ld_tgath_t* e = &g_ld_tgath[k];
++    e->used = ++use_clock;
++    if (any_guest) { e->guest_frame = g_ld_frames; e->guest_hash = guest_hash; }
++    if (e->key == key) return (int)(SRV_TGATH_BASE + k);   /* nothing changed since the last gather */
++    /* (Re-)gather. Log the first 16 plans that differ from the entry's previous plan, and the first depth overlap. */
++    { static u32 n_log, n_depth;
++      if (e->plan_key != plan_key && n_log++ < 16) ld_tgath_log_plan(t, src, b, nb);
++      for (int i = 0; i < nb; i++)
++          if (b[i].other >= 0 && n_depth++ < 1)
++              fprintf(stderr, "[tex-gather] depth zeta[%u] 0x%08X %ux%u fmt %u (gen %u) is the newest writer of tex "
++                      "0x%08X rows %u-%u: those rows come from guest memory (depth is not read as colour)\n",
++                      src[b[i].other].id, src[b[i].other].off, src[b[i].other].w, src[b[i].other].h,
++                      g.zdepths[src[b[i].other].id].depth_format, src[b[i].other].gen, t->offset, b[i].row0,
++                      b[i].row0 + b[i].rows - 1u); }
++    /* Stage the guest rows first: a full upload ring submits the list (ld_flush), which must not split the copies. */
++    u32 g_off[32] = {0};
++    const u32 row_pitch = (t->width * 4u + 255u) & ~255u;
++    if (any_guest) {
++        u64 total = 0;
++        for (int i = 0; i < nb; i++)
++            if (b[i].src < 0) total = ((total + 511u) & ~511ull) + (u64)row_pitch * b[i].rows;
++        if (total > UPLOAD_SIZE) return -1;
++        u32 start = (g.upload_used + 511u) & ~511u;
++        if ((u64)start + total > UPLOAD_SIZE) { ld_flush(LD_FLUSH_READBACK); start = 0; }
++        const u8* gm = guest_ptr(t->location, t->offset, g_span);
++        if (!gm) return -1;
++        u32 at = start;
++        for (int i = 0; i < nb; i++) {
++            if (b[i].src >= 0) continue;
++            at = (at + 511u) & ~511u;
++            g_off[i] = at;
++            for (u32 y = 0; y < b[i].rows; y++) {
++                const u8* sp = gm + (size_t)(b[i].row0 + y) * t->pitch;
++                u8* dp = g.upload_mapped + at + (size_t)y * row_pitch;
++                for (u32 x = 0; x < t->width; x++, sp += 4, dp += 4) {   /* guest A,R,G,B -> host R,G,B,A (ld_gv_upload_rows) */
++                    dp[0] = sp[1]; dp[1] = sp[2]; dp[2] = sp[3]; dp[3] = sp[0];
++                }
++            }
++            at += row_pitch * b[i].rows;
++        }
++        g.upload_used = at;
++    }
++    D3D12_RESOURCE_BARRIER bd = {0};
++    bd.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    bd.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    bd.Transition.pResource = e->tex;
++    bd.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    bd.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &bd);
++    D3D12_TEXTURE_COPY_LOCATION dst = {0};
++    dst.pResource = e->tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    for (int i = 0; i < nb; i++) {
++        D3D12_TEXTURE_COPY_LOCATION sl = {0};
++        if (b[i].src < 0) {
++            sl.pResource = g.upload; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++            sl.PlacedFootprint.Offset = g_off[i];
++            sl.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++            sl.PlacedFootprint.Footprint.Width = t->width;
++            sl.PlacedFootprint.Footprint.Height = b[i].rows;
++            sl.PlacedFootprint.Footprint.Depth = 1;
++            sl.PlacedFootprint.Footprint.RowPitch = row_pitch;
++            g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, b[i].row0, 0, &sl, NULL);
++            continue;
++        }
++        surface_t* s = &g.surfaces[src[b[i].src].id];
++        D3D12_RESOURCE_BARRIER bs = {0};
++        bs.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        bs.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        bs.Transition.pResource = s->tex;
++        bs.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        bs.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        g.list->lpVtbl->ResourceBarrier(g.list, 1, &bs);
++        sl.pResource = s->tex; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        D3D12_BOX box = { b[i].sx, b[i].sy, 0, b[i].sx + t->width, b[i].sy + b[i].rows, 1 };
++        g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, b[i].row0, 0, &sl, &box);
++        bs.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        bs.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        g.list->lpVtbl->ResourceBarrier(g.list, 1, &bs);
++    }
++    bd.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++    bd.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &bd);
++    e->key = key; e->plan_key = plan_key;
++    if ((++g_ld_tgath_copies & 0xFFull) == 1ull)
++        fprintf(stderr, "[tex-gather] gathers=%llu binds=%llu frame=%u\n", g_ld_tgath_copies, g_ld_tgath_binds, g_ld_frames);
++    return (int)(SRV_TGATH_BASE + k);
++}
++
+ /* NV3089 scaled-image blit whose SOURCE is a live surface: the pixels exist
+  * only on the GPU, so the guest-memory copy in cellGcmSys moves black. GH3
+  * copies its 1040x592 scene out to 0x1651500 every frame, runs its post pass
+@@ -16428,6 +16655,9 @@
+         if (sampled < 0 && !zeta_pref) {   /* R&C patch 7005: a texture inside a live colour surface */
+             const int cw = ld_colour_window(&t, target);
+             if (cw >= 0) { slots[u] = (u32)cw; g_ld_bind_surf++; continue; }
++            /* R&C patch 7134: a texture spanning several colour surfaces (and guest rows), newest writer per row */
++            const int tg = ld_tex_gather(&t, target);
++            if (tg >= 0) { slots[u] = (u32)tg; g_ld_bind_surf++; continue; }
+         }
+         if (sampled < 0 && !zeta_pref && !dxt_own && g.surfaces[target].location == t.location &&
+             g.surfaces[target].offset == t.offset) {
+--- /dev/null
++++ b/libs/video/rsx_tex_gather.h
+@@ -0,0 +1,135 @@
++/* R&C patch 7134: texture gather across several colour surfaces (A4O location 1, the crumbler).
++ *
++ * A linear texture reads guest rows at its own pitch. When its byte range is not inside one live colour surface but is
++ * covered, band by band, by several same-pitch colour surfaces (and maybe plain guest memory), the RSX simply reads
++ * whatever the newest writer left in each row. Live draw keeps local render targets on the GPU only, so the guest bytes
++ * of those rows are stale (zeros); the texture has to be gathered from the surfaces.
++ *
++ * This header is the pure part (no D3D12): which rows come from which writer, and the cache key that says when to
++ * gather again. rsx_live_draw.c (ld_tex_gather) does the copies. Host test: port/rc/tests/run_tex_gather_test.sh.
++ *
++ * Rules (per texture row r, guest bytes [t_off + r*pitch, + w*4)):
++ *  - a TG_COLOUR writer has the texture's pitch and format; it serves row r when that row lies inside its rows and
++ *    its column window (x .. x+w) fits inside its host width, which fits inside the pitch (patch 7129's rule);
++ *  - a TG_OTHER writer (a depth buffer) is never read as colour: when it overlaps row r and is newer than every colour
++ *    writer of the row, the row comes from guest memory (ASSUMPTION: the port has no colour view of depth bytes; this
++ *    patch does not reinterpret them);
++ *  - the newest writer wins (largest gen, the global write counter g_ld_cw_gen: time order, not "this frame");
++ *  - rows with no colour writer come from guest memory.
++ * tg_plan returns -1 (no gather) when no row has a colour writer, or when one colour writer serves every row (the
++ * single-surface paths 7005/7129 own that case). */
++#ifndef RSX_TEX_GATHER_H
++#define RSX_TEX_GATHER_H
++#include <stdint.h>
++
++#define TG_COLOUR 1u
++#define TG_OTHER  2u
++#define TG_GUEST  (-1)
++#define TG_MAX_SRC 16u
++
++typedef struct {
++    uint32_t off;      /* guest byte offset of row 0 (same location as the texture) */
++    uint32_t pitch;    /* guest row pitch in bytes */
++    uint32_t w, h;     /* host size in texels (TG_COLOUR: 4-byte texels); TG_OTHER: bytes per row = pitch, rows = h */
++    uint32_t gen;      /* write order (larger = newer); 0 = never written, ignored */
++    uint32_t kind;     /* TG_COLOUR or TG_OTHER */
++    uint32_t id;       /* caller's index (surface or zeta slot), carried into the bands */
++} tg_src;
++
++typedef struct {
++    uint32_t row0, rows;   /* texture rows [row0, row0 + rows) */
++    int src;               /* index into the tg_src array, or TG_GUEST */
++    uint32_t sx, sy;       /* TG_COLOUR: source texel of the band's first row */
++    int other;             /* TG_GUEST band caused by a newer TG_OTHER writer: its index, else -1 */
++} tg_band;
++
++/* Column x (texels) and row y (may be negative) of texture row 0 inside colour source s; 0 = not usable. */
++static inline int tg_colour_origin(uint32_t t_off, uint32_t t_pitch, uint32_t t_w, const tg_src* s, int64_t* y, uint32_t* x)
++{
++    if (s->kind != TG_COLOUR || s->pitch != t_pitch || !t_pitch || !s->w || !s->h) return 0;
++    if ((uint64_t)s->w * 4u > s->pitch) return 0;                    /* host row wider than the guest row (7129) */
++    const int64_t d = (int64_t)t_off - (int64_t)s->off;
++    int64_t yy = d / (int64_t)t_pitch, rem = d % (int64_t)t_pitch;
++    if (rem < 0) { rem += t_pitch; yy -= 1; }
++    if (rem % 4) return 0;
++    const uint32_t xx = (uint32_t)(rem / 4);
++    if ((uint64_t)xx + t_w > s->w) return 0;                         /* the window would leave the surface's columns */
++    *y = yy; *x = xx;
++    return 1;
++}
++
++/* Does writer s touch guest bytes [a, a + n)? */
++static inline int tg_overlaps(const tg_src* s, uint64_t a, uint64_t n)
++{
++    const uint64_t s0 = s->off, s1 = (uint64_t)s->off + (uint64_t)s->pitch * s->h;
++    return a < s1 && a + n > s0;
++}
++
++/* Plan the gather of a t_w x t_h texture at t_off with row pitch t_pitch (bytes). Returns the band count (<= max_out),
++ * or -1: not a gather case (see above) or more bands than max_out. */
++static inline int tg_plan(uint32_t t_off, uint32_t t_pitch, uint32_t t_w, uint32_t t_h, const tg_src* src, uint32_t n,
++                   tg_band* out, uint32_t max_out)
++{
++    if (!t_w || !t_h || !t_pitch || (uint64_t)t_w * 4u > t_pitch || n > TG_MAX_SRC) return -1;
++    int64_t oy[TG_MAX_SRC]; uint32_t ox[TG_MAX_SRC]; int ok[TG_MAX_SRC];
++    for (uint32_t i = 0; i < n; i++) ok[i] = src[i].gen && tg_colour_origin(t_off, t_pitch, t_w, &src[i], &oy[i], &ox[i]);
++    int nb = 0, first_colour = -2, colour_rows = 0, one_src = 1;
++    for (uint32_t r = 0; r < t_h; r++) {
++        int best = -1; uint32_t best_gen = 0;
++        for (uint32_t i = 0; i < n; i++) {
++            if (!ok[i]) continue;
++            const int64_t y = oy[i] + (int64_t)r;
++            if (y < 0 || y >= (int64_t)src[i].h) continue;
++            if (best < 0 || src[i].gen > best_gen) { best = (int)i; best_gen = src[i].gen; }
++        }
++        int other = -1; uint32_t other_gen = 0;
++        const uint64_t a = (uint64_t)t_off + (uint64_t)r * t_pitch;
++        for (uint32_t i = 0; i < n; i++) {
++            if (src[i].kind != TG_OTHER || !src[i].gen || !tg_overlaps(&src[i], a, (uint64_t)t_w * 4u)) continue;
++            if (src[i].gen > other_gen) { other = (int)i; other_gen = src[i].gen; }
++        }
++        int pick = best; uint32_t sx = 0, sy = 0;
++        if (other >= 0 && (best < 0 || other_gen > best_gen)) pick = TG_GUEST;
++        else if (best < 0) { pick = TG_GUEST; other = -1; }
++        else { other = -1; sx = ox[best]; sy = (uint32_t)(oy[best] + (int64_t)r); }
++        if (pick >= 0) {
++            colour_rows++;
++            if (first_colour == -2) first_colour = pick; else if (first_colour != pick) one_src = 0;
++        }
++        tg_band* last = nb ? &out[nb - 1] : 0;
++        if (last && last->src == pick && last->other == other && (pick < 0 || last->sy + last->rows == sy)) {
++            last->rows++;
++            continue;
++        }
++        if ((uint32_t)nb >= max_out) return -1;
++        out[nb].row0 = r; out[nb].rows = 1; out[nb].src = pick; out[nb].sx = sx; out[nb].sy = sy; out[nb].other = other;
++        nb++;
++    }
++    if (!colour_rows) return -1;                                     /* nothing on the GPU: the guest path serves it */
++    if (one_src && colour_rows == (int)t_h) return -1;               /* one surface holds it all: 7005/7129 own it */
++    return nb;
++}
++
++/* FNV-1a over the plan and its sources' identity: equal keys = the gathered texture is still current. `res` is one
++ * caller value per source (the host resource / serial, so a re-created surface changes the key); guest_hash is the
++ * hash of the guest rows of the TG_GUEST bands (0 when there are none). */
++static inline uint64_t tg_mix(uint64_t h, uint64_t v)
++{
++    for (int i = 0; i < 8; i++) { h ^= (v >> (i * 8)) & 0xFFu; h *= 1099511628211ull; }
++    return h;
++}
++static inline uint64_t tg_key(const tg_band* b, int nb, const tg_src* src, const uint64_t* res, uint64_t guest_hash)
++{
++    uint64_t h = 1469598103934665603ull;
++    for (int i = 0; i < nb; i++) {
++        h = tg_mix(h, ((uint64_t)b[i].row0 << 32) | b[i].rows);
++        h = tg_mix(h, ((uint64_t)(uint32_t)b[i].src << 32) | (uint32_t)b[i].other);
++        h = tg_mix(h, ((uint64_t)b[i].sx << 32) | b[i].sy);
++        if (b[i].src >= 0) {
++            h = tg_mix(h, ((uint64_t)src[b[i].src].id << 32) | src[b[i].src].gen);
++            h = tg_mix(h, res ? res[b[i].src] : 0);
++        }
++    }
++    return tg_mix(h, guest_hash);
++}
++#endif

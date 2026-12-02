@@ -1,0 +1,198 @@
+Subject: Vulkan RSX engine: finish RGBA16F colour target support
+
+Keep the existing float attachment and texture mapping. Apply guest blend
+constants per draw, reject stale attachments on format changes, and
+decode the FP16 centre pixel for the display diagnostic.
+
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 0585e176..fca0792e 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -677,4 +677,8 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+      * decoded a guest pointer as clip dimensions. */
+     if (want_w > ENG_MAX_SURFACE_DIM || want_h > ENG_MAX_SURFACE_DIM) {
++#ifdef __linux__
++        if (slot < g.n_surfaces && g.surfaces[slot].fmt != want_fmt)
++            return ENG_INVALID;
++#endif
+         static u32 logs = 0;
+         if (PS3_LOG_FIRST(logs, 8))
+@@ -701,4 +705,9 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+     const u32 handle = g.be->color_target_create(g.be->user, want_fmt,
+                                                  want_w, want_h, seed, seed_row);
++#ifdef __linux__
++    /* A previous size can cover this draw, a different texel format cannot. */
++    if (!handle && slot < g.n_surfaces && g.surfaces[slot].fmt != want_fmt)
++        return ENG_INVALID;
++#endif
+     if (!handle)
+         return (!evicted && slot < g.n_surfaces && g.surfaces[slot].handle) ? slot : ENG_INVALID;
+@@ -3365,4 +3374,10 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     g.be->set_stencil_ref(g.be->user,
+                           rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF) & 0xFFu);
++#ifdef __linux__
++    if (g.be->set_blend_color)
++        g.be->set_blend_color(g.be->user, g.surfaces[target].fmt,
++                              rsx_dsp_reg(&g.rsx, 0x031Cu),   /* SET_BLEND_COLOR */
++                              rsx_dsp_reg(&g.rsx, 0x037Cu));  /* SET_BLEND_COLOR2 */
++#endif
+     /* The bounds too: a deferred renderer moves them between its light and
+      * sky passes without changing anything else. Raw floats, as written. */
+@@ -3727,4 +3742,12 @@ u32 rsx_draw_engine_readback_center(void)
+     if (slot >= g.n_surfaces) return 0;
+     const eng_surface* s = &g.surfaces[slot];
++#ifdef __linux__
++    if (s->handle && s->w && s->h && s->fmt == RSX_BE_FMT_R16G16B16A16F) {
++        u16 px[4] = { 0 };
++        g.be->readback(g.be->user, s->handle, s->w / 2u, s->h / 2u, 1, 1, px, sizeof px);
++        return ((u32)pd_unit(pd_half(px[3])) << 24) | ((u32)pd_unit(pd_half(px[0])) << 16) |
++               ((u32)pd_unit(pd_half(px[1])) << 8)  |  (u32)pd_unit(pd_half(px[2]));
++    }
++#endif
+     if (!s->handle || s->fmt != RSX_BE_FMT_R8G8B8A8 || !s->w || !s->h) return 0;
+     u8 px[4] = { 0, 0, 0, 0 };
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index c5f588d4..3ca7e037 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -304,4 +304,8 @@ typedef struct rsx_draw_backend {
+                                      u32 x, u32 y, u32 w, u32 h);
+
++#ifdef __linux__
++    /* Dynamic NV4097 blend constants for the next draw. */
++    void (*set_blend_color)(void* user, rsx_be_format fmt, u32 color, u32 color2);
++#endif
+ } rsx_draw_backend;
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 8703ab5d..49bffa45 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -101,5 +101,5 @@
+     X(vkCmdBindVertexBuffers) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) \
+     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) \
+-    X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) \
++    X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) X(vkCmdSetBlendConstants) \
+     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
+     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage)
+@@ -2339,6 +2339,10 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32
+     const VkFormat vf = vk_eng_format(fmt, &bpp);
+     /* Only formats the E2 passes are built for (vk_eng_rt_index). */
+-    if (vk_eng_rt_index(vf) < 0 || !w || !h || w > vk_max_dim() || h > vk_max_dim()) {
+-        VK_LOG("engine: colour target format %d %ux%u not supported yet\n", (int)fmt, w, h);
++    if (vk_eng_rt_index(vf) < 0) {
++        VK_LOG("engine: colour target backend format %d %ux%u not supported yet\n", (int)fmt, w, h);
++        return 0;
++    }
++    if (!w || !h || w > vk_max_dim() || h > vk_max_dim()) {
++        VK_LOG("engine: colour target dimensions %ux%u out of range\n", w, h);
+         return 0;
+     }
+@@ -2491,4 +2495,5 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+     if (!o || !out || !out_pitch || !w || !h || x + w > o->w || y + h > o->h) return;
+     const size_t tight = (size_t)w * o->bpp;
++    if (out_pitch < tight) return;
+     vk_buffer* const st = vk_stage_get(&s_rb_stage, (VkDeviceSize)tight * h, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+     if (!st) return;
+@@ -2918,4 +2923,5 @@ static struct {
+     int          have_vp, have_sc;
+     u32          stencil_ref;
++    float        blend_color[4];      /* dynamic R,G,B,A */
+     float        depth_bounds[2];     /* min, max for the next draw */
+     vk_buffer    indices;
+@@ -2995,4 +3001,8 @@ static VkBlendFactor vk_gcm_blend_factor(u32 f)
+     case 0x0307: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+     case 0x0308: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
++    case 0x8001: return VK_BLEND_FACTOR_CONSTANT_COLOR;
++    case 0x8002: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
++    case 0x8003: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
++    case 0x8004: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+     default:     return VK_BLEND_FACTOR_ONE;
+     }
+@@ -3127,5 +3137,5 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+     const VkFormat cf = vk_eng_format(rt_fmt, &rt_bpp);
+     if (vk_eng_rt_index(cf) < 0) {
+-        if (!(s_e2.warned & 1u)) { VK_LOG("engine: colour format %d not supported yet\n", (int)rt_fmt); s_e2.warned |= 1u; }
++        if (!(s_e2.warned & 1u)) { VK_LOG("engine: colour backend format %d not supported yet\n", (int)rt_fmt); s_e2.warned |= 1u; }
+         return 0;
+     }
+@@ -3286,9 +3296,10 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = P->rt_count, .pAttachments = cba };
+-    VkDynamicState dyn[4] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+-                              VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BOUNDS };
++    VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
++                             VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
++                             VK_DYNAMIC_STATE_DEPTH_BOUNDS };
+     VkPipelineDynamicStateCreateInfo dy = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+-        .dynamicStateCount = s_vk.depth_bounds_ok ? 4u : 3u, .pDynamicStates = dyn };
++        .dynamicStateCount = s_vk.depth_bounds_ok ? 5u : 4u, .pDynamicStates = dyn };
+     VkGraphicsPipelineCreateInfo gci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+@@ -3383,4 +3394,36 @@ static void vk_eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
+ static void vk_eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_e2.stencil_ref = ref; }
+
++/* Match the D3D12 live-draw decode of signed binary16 blend constants. */
++static float vk_eng_blend_half(u16 half)
++{
++    const u32 exponent = (half >> 10) & 31u;
++    const u32 mantissa = half & 1023u;
++    float value;
++    if (!exponent) value = (float)mantissa / 16777216.0f;
++    else if (exponent == 31u) value = 65504.0f;
++    else {
++        const u32 bits = ((exponent + 112u) << 23) | (mantissa << 13);
++        memcpy(&value, &bits, sizeof value);
++    }
++    return (half & 0x8000u) ? -value : value;
++}
++
++static void vk_eng_set_blend_color(void* user, rsx_be_format fmt, u32 color, u32 color2)
++{
++    (void)user;
++    float* rgba = s_e2.blend_color;
++    if (fmt == RSX_BE_FMT_R16G16B16A16F) {
++        rgba[0] = vk_eng_blend_half((u16)color);
++        rgba[1] = vk_eng_blend_half((u16)(color >> 16));
++        rgba[2] = vk_eng_blend_half((u16)color2);
++        rgba[3] = vk_eng_blend_half((u16)(color2 >> 16));
++    } else {
++        rgba[0] = (float)((color >> 16) & 255u) / 255.0f;
++        rgba[1] = (float)((color >> 8) & 255u) / 255.0f;
++        rgba[2] = (float)(color & 255u) / 255.0f;
++        rgba[3] = (float)(color >> 24) / 255.0f;
++    }
++}
++
+ /* Vulkan wants the bounds inside [0, 1] without VK_EXT_depth_range_unrestricted;
+  * a NaN clamps to the open end so a garbage register cannot reject a draw. */
+@@ -3747,9 +3790,11 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     vk_eng_obj* rt0 = vk_eng_get(s_eng_bound.rt[0], VK_ENG_COLOR);
+     if (!rt0) return;
+-    for (u32 i = 1; i < n; i++)
+-        if (!vk_eng_get(s_eng_bound.rt[i], VK_ENG_COLOR)) return;
+-    if (rt0->fmt != P->rt_fmt) {
+-        if (!(s_e2.warned & 32u)) { VK_LOG("engine: draw into colour format %d with a pipeline built for %d skipped\n", (int)rt0->fmt, (int)P->rt_fmt); s_e2.warned |= 32u; }
+-        return;
++    for (u32 i = 0; i < n; i++) {
++        const vk_eng_obj* rt = vk_eng_get(s_eng_bound.rt[i], VK_ENG_COLOR);
++        if (!rt) return;
++        if (rt->fmt != P->rt_fmt) {
++            if (!(s_e2.warned & 32u)) { VK_LOG("engine: draw into colour format %d with a pipeline built for %d skipped\n", (int)rt->fmt, (int)P->rt_fmt); s_e2.warned |= 32u; }
++            return;
++        }
+     }
+     const u32 w = rt0->w, h = rt0->h;
+@@ -3851,4 +3896,5 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+     pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
++    pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
+     if (s_vk.depth_bounds_ok)
+         pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
+@@ -3895,4 +3941,5 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .set_scissor          = vk_eng_set_scissor,
+     .set_stencil_ref      = vk_eng_set_stencil_ref,
++    .set_blend_color      = vk_eng_set_blend_color,
+     .set_depth_bounds     = vk_eng_set_depth_bounds,
+     .draw                 = vk_eng_draw,

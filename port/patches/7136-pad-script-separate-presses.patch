@@ -1,0 +1,74 @@
+R&C patch 7136: PAD_SCRIPT digital presses stay separate presses -- at most one digital event fires per poll, and
+one whose buttons were down at the previous poll waits for a poll with them up.
+Why: a scripted A4O location-1 run from a save (2026-11-30, an A/B of patch 7134) ended its menu path on CHEATS, NOT-REACHED.
+Its pad log shows the game did not poll from 277.6 s to 287.5 s; the location-select DOWN presses at anchor +12 and
++16 (0x0040 for 0.15 s each) were both overdue then and both fired at 287.5 s. pad_script_poll ORs every active
+event's bits into one mask, so the game saw one DOWN where the script meant two, and the cursor stopped one row short.
+The same pad reached crumbler in the runs without such a gap. A polling gap (a load, a hitch, a stalled main thread)
+is normal; a press list that merges in one is not what any script means.
+What (libs/input/cellPad.c, pad_script_poll): a due digital event fires only if no other digital event fired or was
+held back at this poll (script order is kept) and its mask shares no bit with the script's own digital bits at the
+previous poll (PadScript.prev_mask, new). Held events fire at a later poll and are timed from that poll (fired_at),
+so their holds keep their length. Analog events are unchanged (they never wait and never hold a digital event back).
+Overlapping holds of different buttons still OR together. Each event still logs one line, with its real fire time.
+Tests: port/rc/tests/run_pad_anchor_test.sh, test_pad_anchor.c section 8 (two overdue DOWNs give two presses, different
+buttons fire on successive polls, a stick event is not held back, a held button's re-press waits for a release poll)
+and section 3's control updated; all fail on the patched tree without 7136 (6 FAIL), all pass with it. The nine chained
+A4O pads and the ToD anchored pad still fire every event on the replayed opens.
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -1943,6 +1943,11 @@
+  * and the sticks return to centre when none is active. One log line per fired event ("[cellPad] script
+  * t=..."), at most PAD_SCRIPT_LOG_PER_SEC per wall second. Up to PAD_SCRIPT_MAX events; a WARNING line names
+  * anything dropped past that or unparsable.
++ * R&C patch 7136: each digital press is its own press: at most one digital event fires per poll (the others due
++ * fire on the next polls, in script order), and one whose buttons were down at the previous poll waits for a poll
++ * with them up. Without it, presses that fall due together after a polling gap merged into one press:
++ * in an A4O location-1 run (2026-11-30) two DOWNs 4 s apart both fired at 287.5 s after a 10 s stall, the cursor moved
++ * once and the menu path ended on CHEATS.
+  * -----------------------------------------------------------------------*/
+ #include "pad_script_anchor.h"   /* R&C patch 7062: "@fs:TEXT" anchors */
+ #define PAD_SCRIPT_MAX         1024
+@@ -1968,6 +1973,7 @@
+     pad_anchor anchor; int in_anchor;   /* R&C patch 7062 */
+     int seq;                            /* R&C patch 7064: events fired so far */
+     int inst;                           /* R&C patch 7132: 0 = PAD_SCRIPT (port 0), 1 = PAD_SCRIPT2 (port 1): log tag */
++    unsigned prev_mask;                 /* R&C patch 7136: the script's own digital bits at the previous poll */
+ } PadScript;
+ 
+ static const char* pad_script_skip(const char* p)          /* separators and comments */
+@@ -2066,6 +2072,8 @@
+ static int pad_script_poll(PadScript* s, double now, unsigned* mask, unsigned char ax[6], int* ax_set)
+ {
+     int i, fired = 0, ax_seq = -1;
++    int dig_hold = 0;      /* R&C patch 7136: a digital event fired or was held back at this poll: later ones wait */
++    unsigned own = 0;      /* R&C patch 7136: this script's digital bits at this poll */
+     const char* tag = s->inst ? "script2" : "script";   /* R&C patch 7132: port 1's lines read "script2" */
+     *ax_set = 0;
+     int ak = pad_anchor_poll(&s->anchor, now);   /* R&C patch 7062 (7133: the part whose anchor fired, 1-based) */
+@@ -2084,6 +2092,10 @@
+         if (!e->fired) {
+             int sec;
+             if (!pad_anchor_due(&s->anchor, e->anchored, e->t, now)) continue;
++            if (!e->analog) {   /* R&C patch 7136: one digital press per poll, never onto its buttons still down */
++                if (dig_hold || (e->mask & s->prev_mask)) { dig_hold = 1; continue; }
++                dig_hold = 1;
++            }
+             e->fired = 1; e->fired_at = pad_anchor_clock(&s->anchor, e->anchored, now);   /* 7064: the event's clock */
+             e->seq = ++s->seq; e->polls_left = PAD_SCRIPT_HOLD_POLLS; fired++;
+             sec = (int)now;
+@@ -2108,10 +2120,11 @@
+         if (e->hold_s < 0) { active = e->polls_left > 0; if (active) e->polls_left--; }
+         else active = (pad_anchor_clock(&s->anchor, e->anchored, now) - e->fired_at) <= e->hold_s;
+         if (!active) continue;
+-        if (!e->analog) *mask |= e->mask;
++        if (!e->analog) own |= e->mask;
+         else if (e->seq >= ax_seq) { ax_seq = e->seq; memcpy(ax, e->ax, 6); *ax_set = 1; }   /* 7064: last fired wins */
+     }
+-    if (*ax_set) { if (ax[4] > 127) *mask |= 0x0100; if (ax[5] > 127) *mask |= 0x0200; }
++    if (*ax_set) { if (ax[4] > 127) own |= 0x0100; if (ax[5] > 127) own |= 0x0200; }
++    *mask |= own; s->prev_mask = own;   /* R&C patch 7136 */
+     return fired;
+ }
+ 

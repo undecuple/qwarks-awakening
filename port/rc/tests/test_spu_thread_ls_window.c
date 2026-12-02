@@ -123,6 +123,11 @@ int main(void)
     /* 5. SPURS instance: SPU 0's run leaves items in its LS, SPU 1's run GETs them through the window */
     { static uint8_t pm[0x100];
       const uint32_t spurs_ea = 0x00FC6380u;
+      /* The policy runner copies the SPURS instance's first line into LS. */
+      if (!VirtualAlloc(vm_base + (spurs_ea & ~0xFFFFu), 0x10000, MEM_COMMIT, PAGE_READWRITE)) {
+          printf("FAIL: commit SPURS instance\n");
+          return 2;
+      }
       memset(s_spurs_seen, 0, sizeof s_spurs_seen);
       spu_run_policy_module(pm_entry, -1, pm, sizeof pm, 0x00FBB240u, 2, spurs_ea, 0);
       spu_run_policy_module(pm_entry, -1, pm, sizeof pm, 0x00FBB240u, 2, spurs_ea, 1);

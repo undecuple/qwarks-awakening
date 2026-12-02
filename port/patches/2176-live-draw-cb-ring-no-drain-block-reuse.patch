@@ -1,0 +1,407 @@
+R&C patch 2176 (fps plan S1b, 2026-11-24): the vertex-constant ring waits only for the block's last reader on a wrap
+(LD_CB_RING_NODRAIN=1) and a draw with unchanged constants binds the last block again (LD_CB_REUSE=1). Both default off.
+
+Problem: every draw copies 8 KB (512 vec4 transform constants + the 2 vec4 viewport transform) into a new block of the
+per-slot upload ring and binds it as root CBV 0; a full ring drained the whole queue (submit, wait for every list).
+A4O Luminopolis: two drains per frame, 17.3-18.3 ms GPU wait, plus about 84 MB of upload writes per frame
+(measured in a 2026-11-24 A4O run).
+Fix (libs/video/rsx_cb_ring.h, no D3D12; the live-draw glue in rsx_live_draw.c):
+- NODRAIN: every block remembers the fence value of the list that last read it (the open list's value is the queue's
+  next fence value). A wrap only resets the ring position. Before a block is written (ld_cb_block_ready, before the
+  draw records anything, where the drain used to be): READY (its reader is done), WAIT (a submitted list reads it: wait
+  for that fence only), SUBMIT_THEN_WAIT (the open list reads it: submit the open list with the patch 2029 no-wait
+  submit, then wait). A refused submit (an open query with LD_OQ_SPLIT=0, or LD_SUBMIT_CHUNK=0) falls back to the old
+  drain, counted. Chunk submits (2029) already signal one fence per list (rsx_live_draw.c ld_submit_nowait).
+- REUSE: rsx_dispatch gets const_gen, bumped by every writer of constants[] (the upload window in
+  rsx_dispatch_method, rsx_dispatch_seed_transform_constants, and the a010 camera repair in sink_end_impl; the host test
+  counts the writers so a new one without a bump fails it). A draw whose const_gen and transform (8 words, bit for bit)
+  equal those of the last copied block, in the same frame slot, binds that block again and takes no new one. The reuse
+  is a new read: the block's fence moves to the reusing list, or a later wrap would overwrite it under that list.
+  REUSE needs NODRAIN: without the block fences a ring rewind keeps the reuse memo and later copies from block 0
+  overwrite the reused block under a list that has not run (stale constants); LD_CB_REUSE alone logs "[cb-ring]
+  LD_CB_REUSE needs LD_CB_RING_NODRAIN: reuse off" at init and copies every draw (review fix, 2026-11-24).
+  LD_CB_REUSE_VERIFY=1 compares the 8 KB on every reuse (a mismatch is counted, logged 8 times, and copied fresh).
+Counters: one "[perf-cb]" line per second while either switch is on (mode, blocks, wraps, waits, wait ms, open-list
+submits, fallbacks, reuses, copies, verify mismatches; period deltas). Block waits also count in [perf-walk] wait-other.
+Host test: R&C port/rc/tests/run_cb_ring_test.sh (a lazy GPU model that reads the ring when a list runs; stale-constant
+and deadlock checks; five header mutants and the live-draw guard lines each make it fail; red on a tree without 2176).
+ASSUMPTION: GetCompletedValue is cheap enough to call only when a block's recorded fence is above the cached value (one
+compare per draw otherwise). Not run in the game yet: plan.json a4o step save-luminopolis-nodrain (with LD_CB_REUSE=1)
+against save-luminopolis; screenshots must match, [perf-cb] verify-bad must stay 0 in a VERIFY run.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index cd2dd18..1a152c8 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2517,6 +2517,20 @@ static DWORD WINAPI rsx_perf_thread(LPVOID unused)
+                     (unsigned long long)e[1], (unsigned long long)e[2], (unsigned long long)e[3], (unsigned long long)e[5],
+                     (unsigned long long)q[12], (unsigned long long)q[13], (unsigned long long)q[14], (unsigned long long)q[15]);
+             }
++            {   /* R&C patch 2176: vertex-constant ring (LD_CB_RING_NODRAIN / LD_CB_REUSE), period deltas, only when on */
++                extern void rsx_live_draw_debug_cb_stats(u64 out[10]);
++                static u64 pb[10];
++                u64 o[10], q[10];
++                rsx_live_draw_debug_cb_stats(o);
++                for (int k = 0; k < 10; k++) { q[k] = o[k] - pb[k]; pb[k] = o[k]; }
++                if (o[0])
++                    fprintf(stderr,
++                        "[perf-cb] t=%.0fs mode %llu blocks %llu | wraps %llu waits %llu wait %.1fms submits %llu fallback %llu"
++                        " | reuse %llu copy %llu verify-bad %llu\n",
++                        tnow, (unsigned long long)o[0], (unsigned long long)o[9], (unsigned long long)q[1],
++                        (unsigned long long)q[2], (double)q[3] * tk, (unsigned long long)q[4], (unsigned long long)q[5],
++                        (unsigned long long)q[6], (unsigned long long)q[7], (unsigned long long)q[8]);
++            }
+             if (d[RSX_PERF_W_ON])   /* patch 2033: the vertex-fetch split, ms in the last period */
+                 fprintf(stderr,
+                     "[perf-vtx] t=%.0fs refs %.1fms remap %.1f fetch %.1f copy %.1f | refs %lld verts %lld payload %.1fMB\n",
+diff --git a/libs/video/rsx_cb_ring.h b/libs/video/rsx_cb_ring.h
+new file mode 100644
+index 0000000..2241094
+--- /dev/null
++++ b/libs/video/rsx_cb_ring.h
+@@ -0,0 +1,130 @@
++/* R&C patch 2176: vertex-constant ring bookkeeping without a queue drain, and constant-block reuse (no D3D12 here).
++ *
++ * The live-draw walker copies 8 KB of vertex constants (512 vec4 + the 2 vec4 viewport transform) into one block of a
++ * per-frame-slot upload ring for every draw, and binds that block as root CBV 0. Before this patch a full ring drained
++ * the whole queue (ld_flush(LD_FLUSH_VERTEX_CONSTANT_RING): submit, wait for every list, reset). Chunk submits (patch
++ * 2029) already give every list its own fence value, so a block can be reused as soon as the list that LAST read it is
++ * done; nothing else has to wait.
++ *
++ * LD_CB_RING_NODRAIN=1: every block remembers the fence value of the list that last read it (blk_fence; the open list's
++ * value is the queue's next fence value). Before a block is written again, cbr_block_need says:
++ *   CBR_READY            the list that read it is done (or nothing read it): write;
++ *   CBR_WAIT             a submitted list reads it: wait for that fence only;
++ *   CBR_SUBMIT_THEN_WAIT the open (unsubmitted) list reads it: submit the open list, then wait for its fence.
++ * LD_CB_REUSE=1: when neither a transform-constant write (const_gen, bumped by every writer of rsx_dispatch.constants)
++ * nor a different viewport transform (xf, compared bit for bit) happened since the draw that last filled a block, the
++ * draw binds that block again instead of copying 8 KB into a new one. A reused block is a new read of it: its fence is
++ * moved to the reusing list (cbr_reuse_take), or a later wrap would overwrite it under that list. A reuse never crosses
++ * a frame slot (each slot has its own ring buffer).
++ *
++ * Host test: R&C port/rc/tests/run_cb_ring_test.sh (a lazy GPU model that reads the ring when a list executes; the
++ * mutants below must each make it fail). */
++#ifndef RSX_CB_RING_H
++#define RSX_CB_RING_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { CBR_READY = 0, CBR_WAIT = 1, CBR_SUBMIT_THEN_WAIT = 2 };
++enum { CBR_SLOTS = 2, CBR_XF_WORDS = 8 };
++
++typedef struct cbr_state {
++    uint64_t* blk_fence[CBR_SLOTS];   /* NULL until cbr_init: no fence tracking (LD_CB_RING_NODRAIN off) */
++    uint32_t  nblk, blk_bytes;
++    uint64_t  done;                   /* last completed fence value seen (cache of GetCompletedValue) */
++    /* reuse memo: the block the last copying draw filled */
++    int       last_ok;
++    uint32_t  last_slot, last_off, last_gen;
++    uint32_t  last_xf[CBR_XF_WORDS];
++    /* counters (cumulative) */
++    uint64_t  n_wrap, n_wait, wait_ticks, n_submit, n_fallback, n_reuse, n_copy, n_verify_bad;
++} cbr_state;
++
++/* 0 on an allocation failure (the caller keeps the drain). */
++static inline int cbr_init(cbr_state* s, uint32_t nblk, uint32_t blk_bytes)
++{
++    for (int i = 0; i < CBR_SLOTS; i++) {
++        free(s->blk_fence[i]);
++        s->blk_fence[i] = (uint64_t*)calloc(nblk ? nblk : 1u, sizeof(uint64_t));
++    }
++    for (int i = 0; i < CBR_SLOTS; i++)
++        if (!s->blk_fence[i]) {   /* all or nothing: a half table would track one slot only */
++            for (int k = 0; k < CBR_SLOTS; k++) { free(s->blk_fence[k]); s->blk_fence[k] = NULL; }
++            return 0;
++        }
++    s->nblk = nblk; s->blk_bytes = blk_bytes; s->done = 0; s->last_ok = 0;
++    return 1;
++}
++
++static inline uint32_t cbr_blk(const cbr_state* s, uint32_t off) { return s->blk_bytes ? off / s->blk_bytes : 0u; }
++
++/* What must happen before the block at `off` of slot `slot` may be written. open_fence = the fence value the open
++ * list will signal (queue's last value + 1); completed = the queue fence's completed value. *need = the fence value to
++ * wait for (CBR_WAIT / CBR_SUBMIT_THEN_WAIT). */
++static inline int cbr_block_need(const cbr_state* s, uint32_t slot, uint32_t off, uint64_t open_fence,
++                                 uint64_t completed, uint64_t* need)
++{
++    if (!s->blk_fence[slot % CBR_SLOTS]) return CBR_READY;
++    const uint32_t b = cbr_blk(s, off);
++    if (b >= s->nblk) return CBR_READY;
++    const uint64_t f = s->blk_fence[slot % CBR_SLOTS][b];
++    *need = f;
++#if defined(CBR_MUTANT_NO_WAIT)
++    (void)open_fence; (void)completed; return CBR_READY;
++#else
++    if (f <= completed) return CBR_READY;
++#if defined(CBR_MUTANT_OPEN_AS_SUBMITTED)
++    (void)open_fence; return CBR_WAIT;
++#else
++    return f >= open_fence ? CBR_SUBMIT_THEN_WAIT : CBR_WAIT;
++#endif
++#endif
++}
++
++/* A list (signalling open_fence) reads the block at `off`. */
++static inline void cbr_note_use(cbr_state* s, uint32_t slot, uint32_t off, uint64_t open_fence)
++{
++    if (!s->blk_fence[slot % CBR_SLOTS]) return;
++    const uint32_t b = cbr_blk(s, off);
++    if (b < s->nblk && s->blk_fence[slot % CBR_SLOTS][b] < open_fence) s->blk_fence[slot % CBR_SLOTS][b] = open_fence;
++}
++
++/* May this draw bind the last filled block again? gen = the dispatcher's const_gen, xf = this draw's transform. */
++static inline int cbr_reuse_check(const cbr_state* s, uint32_t slot, uint32_t gen, const uint32_t xf[CBR_XF_WORDS])
++{
++    (void)slot; (void)gen;   /* unused only in the mutant builds */
++    if (!s->last_ok) return 0;
++#if !defined(CBR_MUTANT_REUSE_ANY_SLOT)
++    if (s->last_slot != slot) return 0;
++#endif
++#if !defined(CBR_MUTANT_REUSE_NO_GEN)
++    if (s->last_gen != gen) return 0;
++#endif
++    return memcmp(s->last_xf, xf, sizeof(s->last_xf)) == 0;
++}
++
++/* The draw reuses the last block: returns its offset and records the new read. */
++static inline uint32_t cbr_reuse_take(cbr_state* s, uint64_t open_fence)
++{
++    s->n_reuse++;
++#if !defined(CBR_MUTANT_REUSE_NO_FENCE)
++    cbr_note_use(s, s->last_slot, s->last_off, open_fence);
++#else
++    (void)open_fence;
++#endif
++    return s->last_off;
++}
++
++/* A draw filled the block at `off` (slot) with constants of generation gen and transform xf. */
++static inline void cbr_reuse_note(cbr_state* s, uint32_t slot, uint32_t off, uint32_t gen,
++                                  const uint32_t xf[CBR_XF_WORDS])
++{
++    s->n_copy++;
++    s->last_ok = 1; s->last_slot = slot; s->last_off = off; s->last_gen = gen;
++    memcpy(s->last_xf, xf, sizeof(s->last_xf));
++}
++
++static inline void cbr_reuse_forget(cbr_state* s) { s->last_ok = 0; }
++
++#endif /* RSX_CB_RING_H */
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+index 1fc7f08..5968286 100644
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -251,6 +251,7 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words,
+     if (count > max_words)
+         count = max_words;
+     memcpy(rsx->constants, words, count * sizeof(u32));
++    rsx->const_gen++;   /* R&C patch 2176 */
+ }
+ 
+ /* Every NV4097_SET_VERTEX_DATA* variant writes the same constant ("current")
+@@ -379,8 +380,10 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
+     if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4) {
+         const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
+         const u32 slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
+-        if (slot < RSX_DSP_NUM_CONSTANTS)
++        if (slot < RSX_DSP_NUM_CONSTANTS) {
+             rsx->constants[slot][word & 3] = arg;
++            rsx->const_gen++;   /* R&C patch 2176: the generation moves */
++        }
+         /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
+          * slot range (first 400) -- what a shader's constants really were. */
+         { static int lo = -2, hi = 0, n = 0;
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+index b45bc16..d2d586d 100644
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -126,6 +126,7 @@ struct rsx_dispatch {
+     u32 regs[RSX_DSP_NUM_REGS];       /* register file: regs[method >> 2]   */
+     u32 vp[RSX_DSP_VP_WORDS];         /* transform (vertex) program words   */
+     u32 constants[RSX_DSP_NUM_CONSTANTS][4]; /* vec4 f32 bit patterns       */
++    u32 const_gen;                    /* R&C patch 2176: bumped by every write to constants[] (live-draw block reuse) */
+ 
+     rsx_dispatch_sink sink;
+ 
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 0f05783..32d0873 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -54,6 +54,7 @@ int  rsx_live_draw_host_aa_active(void) { return 0; }
+ u32  rsx_live_draw_debug_host_aa_passes(void) { return 0; }
+ void rsx_live_draw_debug_cond_render_stats(u64 o[6]) { for (int i = 0; i < 6; i++) o[i] = 0; }
+ void rsx_live_draw_debug_oq_split_stats(u64 o[16]) { for (int i = 0; i < 16; i++) o[i] = 0; }   /* R&C patch 2173 */
++void rsx_live_draw_debug_cb_stats(u64 o[10]) { for (int i = 0; i < 10; i++) o[i] = 0; }   /* R&C patch 2176 */
+ void rsx_live_draw_debug_vc_stats(u64 o[6]) { for (int i = 0; i < 6; i++) o[i] = 0; }   /* patch 2047 */
+ u32  rsx_live_draw_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_live_draw_debug_report_readback_stats(u64 o[6]) { for (int i = 0; i < 6; i++) o[i] = 0; }
+@@ -115,6 +116,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include "rsx_vertex_compact.h"
+ #include "rsx_vtx_gpu.h"   /* KZ3 patch 2076 */
+ #include "rsx_upload_ring.h"   /* KZ3 patch 2142: a texture level that does not fit submits the list first */
++#include "rsx_cb_ring.h"       /* R&C patch 2176: vertex-constant ring without a drain, block reuse */
+ static int ld_vtx_gpu_on(void);   /* patch 2076, defined with the draw context */
+ #include "rsx_vp_decompiler.h"
+ 
+@@ -14227,6 +14229,53 @@ void rsx_live_draw_submit_pending(void)
+ /* Patch 2029 (test hook): no-wait submits so far. */
+ u64 rsx_live_draw_debug_chunk_submits(void) { return g_ld_chunk_submits; }
+ 
++/* R&C patch 2176 (rsx_cb_ring.h): LD_CB_RING_NODRAIN=1, a full vertex-constant ring waits only for the list that last
++ * read the block it reuses; LD_CB_REUSE=1, a draw whose constants and transform did not change binds the last block
++ * again; LD_CB_REUSE_VERIFY=1 also compares the 8 KB on every reuse (a mismatch is counted and copied fresh). */
++static cbr_state g_cbr;
++static int ld_cb_env(const char* name) { const char* e = getenv(name); return e && *e && *e != '0'; }
++static int ld_cb_nodrain(void) { static int on = -1; if (on < 0) on = ld_cb_env("LD_CB_RING_NODRAIN"); return on; }
++static int ld_cb_reuse(void) { static int on = -1; if (on < 0) on = ld_cb_env("LD_CB_REUSE"); return on; }
++static int ld_cb_reuse_verify(void) { static int on = -1; if (on < 0) on = ld_cb_env("LD_CB_REUSE_VERIFY"); return on; }
++static u8 g_cbr_shadow[RSX_DSP_NUM_CONSTANTS * 16];   /* LD_CB_REUSE_VERIFY: the constants the last copied block holds */
++/* Before the block at `off` is written: wait only for the list that last read it. 0 on a D3D12 failure (g.ready 0). */
++static int ld_cb_block_ready(u32 off)
++{
++    u64 need = 0;
++    const u64 open = g.fence_value + 1u;
++    int st = cbr_block_need(&g_cbr, g.fr_cur, off, open, g_cbr.done, &need);
++    if (st == CBR_READY) return 1;
++    g_cbr.done = g.fence->lpVtbl->GetCompletedValue(g.fence);
++    st = cbr_block_need(&g_cbr, g.fr_cur, off, open, g_cbr.done, &need);
++    if (st == CBR_READY) return 1;
++    const long long t0 = rsx_perf_now();
++    if (st == CBR_SUBMIT_THEN_WAIT) {   /* the open list reads it (the ring went round inside one chunk) */
++        ld_submit_nowait();
++        if (g.fence_value + 1u == open) {   /* refused (open query with LD_OQ_SPLIT=0, or chunks off): the old drain */
++            g_cbr.n_fallback++;
++            ld_flush(LD_FLUSH_VERTEX_CONSTANT_RING);
++            g_cbr.done = g.fence_value;
++            return g.ready;
++        }
++        g_cbr.n_submit++;
++    }
++    g_cbr.n_wait++;
++    if (!ld_wait_fence(need)) return 0;
++    if (need > g_cbr.done) g_cbr.done = need;
++    g_cbr.wait_ticks += (u64)(rsx_perf_now() - t0);
++    if (rsx_perf_walk_on()) rsx_perf_add(RSX_PERF_W_WAIT_OTHER_T, rsx_perf_now() - t0);
++    return 1;
++}
++/* [perf-cb] (cellGcmSys.c reporter): o[0] mode bits (1 nodrain, 2 reuse, 4 verify), then cumulative wraps, waits,
++ * wait ticks, submits, fallbacks, reuses, copies, verify mismatches, ring blocks. */
++void rsx_live_draw_debug_cb_stats(u64 o[10])
++{
++    o[0] = (u64)(ld_cb_nodrain() | (ld_cb_reuse() && g_cbr.blk_fence[0]) << 1 | ld_cb_reuse_verify() << 2);   /* reuse bit: in effect (needs NODRAIN) */
++    o[1] = g_cbr.n_wrap; o[2] = g_cbr.n_wait; o[3] = g_cbr.wait_ticks; o[4] = g_cbr.n_submit;
++    o[5] = g_cbr.n_fallback; o[6] = g_cbr.n_reuse; o[7] = g_cbr.n_copy; o[8] = g_cbr.n_verify_bad;
++    o[9] = ld_cb_ring_blocks();
++}
++
+ /* KZ3 patch 2113 (RSX pass 106): the 2D layer kept 16:9 and centred (rsx_hud169.h). Per frame (g_ld_frames): did a
+  * depth-tested draw run, was there a display-buffer draw yet. Per draw: does the pixel program sample a render target of
+  * (nearly) the target's size (the loading/pause blur composite of a screen copy: never squeezed, the copy holds the
+@@ -14456,6 +14505,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             for (u32 i = 0; i < 16; i++)
+                 g.rsx.constants[108 + i / 4][i % 4] =
+                     g_ld_a010_camera_bits[i];
++            g.rsx.const_gen++;   /* R&C patch 2176: a constant writer */
+             static u64 repairs = 0;
+             repairs++;
+             if (repairs <= 16 || (repairs & (repairs - 1)) == 0) {
+@@ -14636,9 +14686,13 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             (u32)g_ld_stats.groups_executed,
+             g_ld_fifo_get, g_ld_fifo_put);
+ #endif
+-        ld_flush(LD_FLUSH_VERTEX_CONSTANT_RING);
+-        if (!g.ready)
+-            return;
++        if (g_cbr.blk_fence[0]) {
++            g_cbr.n_wrap++;   /* R&C patch 2176: no drain; ld_cb_block_ready below waits for block 0's reader only */
++        } else {
++            ld_flush(LD_FLUSH_VERTEX_CONSTANT_RING);
++            if (!g.ready)
++                return;
++        }
+         g.cb_used = 0;
+         vertex_cb_plan = rsx_vertex_constant_ring_plan(
+             g.cb_used, CB_RING_BYTES, CB_BLOCK_ALIGNED,
+@@ -14649,6 +14703,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         g_ld_stats.group_drop_ring++;
+         return;
+     }
++    if (g_cbr.blk_fence[0] && !ld_cb_block_ready(vertex_cb_offset))   /* R&C patch 2176 */
++        return;
+     g.cb_used = vertex_cb_offset;
+     u32 ps_cb_offset = 0;
+     LDW_T0(pcb_t0);
+@@ -15458,10 +15514,35 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     const int ui_owner_direct = ui_direct && target < g.n_surfaces &&
+         rsx_ui_owner_extent_matches((u32)W, (u32)H, g.surfaces[target].w, g.surfaces[target].h,
+                                     (u32)Wv, (u32)Hv, g.width, g.height);
+-    u8* cbdst = g.cb_mapped + g.cb_used;
++    /* R&C patch 2176: LD_CB_REUSE binds the last block again when no constant write (const_gen) and no transform
++     * change happened since it was filled (g.cb_used points at it until the bind, then back at cb_next); otherwise the
++     * 8 KB copy into the block at g.cb_used, as before. */
++    const u32 cb_next = g.cb_used;   /* the ring position after this draw when it reuses */
++    int cb_reused = 0;
+     LDW_T0(vcb_t0);
+-    memcpy(cbdst, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16);
+-    memcpy(cbdst + 512 * 16, xf, sizeof(xf));
++    {
++        u32 xfw[CBR_XF_WORDS];
++        memcpy(xfw, xf, sizeof(xfw));
++        if (ld_cb_reuse() && g_cbr.blk_fence[0] && cbr_reuse_check(&g_cbr, g.fr_cur, g.rsx.const_gen, xfw)) {
++            if (ld_cb_reuse_verify() && memcmp(g_cbr_shadow, g.rsx.constants, sizeof(g_cbr_shadow)) != 0) {
++                g_cbr.n_verify_bad++;   /* a constant writer that does not bump const_gen: copy fresh */
++                static int nb; if (nb++ < 8) fprintf(stderr, "[perf-cb] verify: reuse refused, constants changed with const_gen %u\n", g.rsx.const_gen);
++            } else {
++                g.cb_used = cbr_reuse_take(&g_cbr, g.fence_value + 1u);   /* the CBV below binds g.cb_used */
++                cb_reused = 1;
++            }
++        }
++        if (!cb_reused) {
++            u8* cbdst = g.cb_mapped + g.cb_used;
++            memcpy(cbdst, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16);
++            memcpy(cbdst + 512 * 16, xf, sizeof(xf));
++            if (ld_cb_reuse() && g_cbr.blk_fence[0]) {   /* reuse needs the block fences (LD_CB_RING_NODRAIN) */
++                cbr_reuse_note(&g_cbr, g.fr_cur, g.cb_used, g.rsx.const_gen, xfw);
++                if (ld_cb_reuse_verify()) memcpy(g_cbr_shadow, g.rsx.constants, sizeof(g_cbr_shadow));
++            }
++            cbr_note_use(&g_cbr, g.fr_cur, g.cb_used, g.fence_value + 1u);   /* no-op without LD_CB_RING_NODRAIN */
++        }
++    }
+     LDW_ADD(RSX_PERF_W_CONST_T, vcb_t0);
+ 
+     if (!sm_on || g_ld_sm.pso != pso) { g.list->lpVtbl->SetPipelineState(g.list, pso); g_ld_sm.pso = pso; }
+@@ -15478,7 +15559,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     if (vtex_mask)
+         g.list->lpVtbl->SetGraphicsRootDescriptorTable(
+             g.list, 3, vtex_table);
+-    g.cb_used += CB_BLOCK_ALIGNED;
++    if (!cb_reused) g.cb_used += CB_BLOCK_ALIGNED;
++    else g.cb_used = cb_next;   /* R&C patch 2176: a reused block takes no new one */
+ 
+     D3D12_VIEWPORT dvp = {0, 0, W, H, 0.0f, 1.0f};
+     D3D12_RECT sc = {
+@@ -17059,6 +17141,21 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     }
+     ld_vbd_init();   /* patch 2053 */
+     fprintf(stderr, "[live-draw] frames in flight: %u\n", g.fif_n);
++    cbr_reuse_forget(&g_cbr);   /* R&C patch 2176: new ring buffers */
++    if (ld_cb_nodrain()) {
++        if (cbr_init(&g_cbr, ld_cb_ring_blocks(), CB_BLOCK_ALIGNED))
++            fprintf(stderr, "[cb-ring] no drain on wrap: %u blocks, a full ring waits for the block's last reader only\n",
++                    ld_cb_ring_blocks());
++        else
++            fprintf(stderr, "[cb-ring] LD_CB_RING_NODRAIN: block table alloc failed, wraps drain as before\n");
++    }
++    /* Reuse is safe only with the block fences: without them a ring rewind (wrap drain, vertex-ring recycle, movie
++     * reset, single-slot present) keeps the memo, and later copies from block 0 overwrite the reused block under a list
++     * that has not run yet (stale constants). */
++    if (ld_cb_reuse() && !g_cbr.blk_fence[0])
++        fprintf(stderr, "[cb-ring] LD_CB_REUSE needs LD_CB_RING_NODRAIN: reuse off\n");
++    else if (ld_cb_reuse())
++        fprintf(stderr, "[cb-ring] constant-block reuse on%s\n", ld_cb_reuse_verify() ? " (verify every reuse)" : "");
+     {
+         D3D12_SAMPLER_DESC def = {0};
+         def.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;

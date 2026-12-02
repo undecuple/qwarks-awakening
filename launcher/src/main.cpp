@@ -7,15 +7,20 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "imgui.h"
@@ -1102,6 +1107,17 @@ static void ProtonAction(const std::string& verb, const std::vector<std::string>
     A.lx.asked = true; RunEngine("p|" + verb, a);
 }
 static void ToolsStatus() { A.lx.toolsAsked = true; RunEngine("lk|status", {"linux-kit", "status"}); }
+static constexpr int kStartupFailure = 90;
+static constexpr int kBadOptions = 91;
+static constexpr int kGameFailure = 92;
+
+static std::string EngineError(int rc, std::string out) {
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
+    if (out.empty()) return "The engine failed without a message.";
+    size_t nl = out.find_last_of('\n');
+    return rc == kBadOptions || rc == 2 || nl == std::string::npos ? out : out.substr(nl + 1);
+}
+
 static void PumpEngine() {
     if (!A.eng.done.exchange(false)) return;
     std::string key, out; int rc;
@@ -1138,10 +1154,8 @@ static void PumpEngine() {
         auto back = [&](const Game& g) { if (g.id == A.addGame) { A.addDisc0 = g.disc; A.addUpd0 = g.update; } };
         for (auto& g : A.lib.games) { back(g); for (auto& c : g.children) back(c); }
     }
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
-    size_t nl = out.find_last_of('\n');
     A.errKey = key;
-    A.errText = out.empty() ? "The engine failed without a message." : (rc == 2 || nl == std::string::npos ? out : out.substr(nl + 1));   // exit 2 = the engine's own message
+    A.errText = EngineError(rc, std::move(out));
     if (key == "s|load") { A.set.loading = false; A.set.err = A.errText; }
     else if (settings) LoadSettings();   // a refused change: show the files as they are again
     else if (key == "o|load") { A.online.loading = false; A.online.err = A.errText; }
@@ -1193,32 +1207,55 @@ static void TaskLine(const std::string& raw) {
     t.lines.push_back(line);
     if (t.lines.size() > kTaskLines) t.lines.erase(t.lines.begin(), t.lines.begin() + (t.lines.size() - kTaskLines));
 }
-static void TaskThread(std::vector<std::string> argv) {
+template<class OnLine>
+static std::optional<int> RunTaskProcess(const std::vector<std::string>& argv, OnLine onLine, bool mergeOutput = true) {
     std::vector<const char*> a; for (auto& x : argv) a.push_back(x.c_str());
     a.push_back(nullptr);
     SDL_PropertiesID pr = SDL_CreateProperties();
     SDL_SetPointerProperty(pr, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void*)a.data());
     SDL_SetNumberProperty(pr, SDL_PROP_PROCESS_CREATE_STDIN_NUMBER, SDL_PROCESS_STDIO_NULL);
     SDL_SetNumberProperty(pr, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP);
-    SDL_SetBooleanProperty(pr, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true);
+    if (mergeOutput) SDL_SetBooleanProperty(pr, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true);
+    else SDL_SetNumberProperty(pr, SDL_PROP_PROCESS_CREATE_STDERR_NUMBER, SDL_PROCESS_STDIO_APP);
     SDL_Process* p = SDL_CreateProcessWithProperties(pr);
     SDL_DestroyProperties(pr);
-    int rc = -1;
-    if (!p) TaskLine(std::string("REASON The launcher could not start its setup engine (") + SDL_GetError() + ").");
+    std::optional<int> rc;
+    if (!p) {
+        std::string problem = std::string("REASON The launcher could not start its setup engine (") + SDL_GetError() + ").";
+        if (mergeOutput) onLine(problem);
+        else fprintf(stderr, "%s\n", problem.c_str());
+    }
     else {
         SDL_IOStream* io = SDL_GetProcessOutput(p);
+        auto* err = static_cast<SDL_IOStream*>(
+            SDL_GetPointerProperty(SDL_GetProcessProperties(p), SDL_PROP_PROCESS_STDERR_POINTER, nullptr));
         std::string buf; char chunk[4096];
-        while (io) {
-            size_t n = SDL_ReadIO(io, chunk, sizeof chunk);
-            if (n == 0) { if (SDL_GetIOStatus(io) == SDL_IO_STATUS_NOT_READY) { SDL_Delay(20); continue; } break; }
-            buf.append(chunk, n);
-            size_t nl;
-            while ((nl = buf.find('\n')) != std::string::npos) { TaskLine(buf.substr(0, nl)); buf.erase(0, nl + 1); }
+        auto read = [&](SDL_IOStream*& stream) -> size_t {
+            if (!stream) return 0;
+            size_t n = SDL_ReadIO(stream, chunk, sizeof chunk);
+            if (!n && SDL_GetIOStatus(stream) != SDL_IO_STATUS_NOT_READY) stream = nullptr;
+            return n;
+        };
+        while (io || err) {
+            size_t diagnostics = read(err);
+            if (diagnostics) { fwrite(chunk, 1, diagnostics, stderr); fflush(stderr); }
+            size_t output = read(io);
+            if (output) {
+                buf.append(chunk, output);
+                size_t nl;
+                while ((nl = buf.find('\n')) != std::string::npos) { onLine(buf.substr(0, nl)); buf.erase(0, nl + 1); }
+            }
+            if (!diagnostics && !output && (io || err)) SDL_Delay(20);
         }
-        if (!buf.empty()) TaskLine(buf);
-        SDL_WaitProcess(p, true, &rc);
+        if (!buf.empty()) onLine(buf);
+        int status;
+        if (SDL_WaitProcess(p, true, &status)) rc = status;
         SDL_DestroyProcess(p);
     }
+    return rc;
+}
+static void TaskThread(std::vector<std::string> argv) {
+    int rc = RunTaskProcess(argv, TaskLine).value_or(-1);
     {   // The engine ended without its closing line (RESULT for a build, EXITED for a game): the player still gets a row that
         // says so, with the exit code and the log, instead of a window that shows nothing.
         std::lock_guard<std::mutex> l(A.task.m); A.task.procRc = rc;
@@ -1262,6 +1299,50 @@ static bool ClaimTask(const std::string& kind, const std::string& id, const std:
     A.task.finished = false;
     return true;
 }
+static std::vector<std::string> PlayArgs(const std::string& id) {
+    std::vector<std::string> argv = A.engineCmd;
+    argv.insert(argv.end(), {"play", "--library", A.libPath, "--game", id});
+#ifdef __linux__
+    if (!A.dataDir.empty()) argv.insert(argv.end(), {"--data", A.dataDir});
+#endif
+    return argv;
+}
+static std::optional<int> GameResult(const std::string& id, const std::string& line) {
+    const std::string prefix = "GAME_RESULT game=" + id + " kind=";
+    if (line.rfind(prefix, 0) != 0) return {};
+    const char* first = line.data() + prefix.size();
+    bool signal = strncmp(first, "signal code=", 12) == 0;
+    if (signal) first += 12;
+    else if (strncmp(first, "exit code=", 10) == 0) first += 10;
+    else return {};
+    const char* last = line.data() + line.size();
+    uint32_t code;
+    auto parsed = std::from_chars(first, last, code);
+    if (parsed.ec != std::errc() || parsed.ptr != last || (signal && code == 0)) return {};
+    if (signal || code == kStartupFailure || code == kBadOptions) return kGameFailure;
+#ifdef _WIN32
+    // The Windows process API returns all 32 bits through an int.
+    return static_cast<int>(code >= 0x80000000u ? static_cast<int64_t>(code) - 0x100000000LL : code);
+#else
+    return code > 255 ? kGameFailure : static_cast<int>(code);
+#endif
+}
+static int DirectPlay(const std::string& id) {
+    auto argv = PlayArgs(id);
+    argv.push_back("--exit-with-game");
+    std::optional<int> result;
+    size_t lines = 0;
+    // Direct-mode stdout carries only the engine's result. The game and setup transcript goes to stderr.
+    auto rc = RunTaskProcess(argv, [&](std::string line) {
+        ++lines;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        result = GameResult(id, line);
+    }, false);
+    if (lines == 1 && result && result == rc) return *result;
+    if (lines == 0 && (rc == kStartupFailure || rc == kBadOptions)) return *rc;
+    fprintf(stderr, "launcher: the setup engine ended without a game result (exit code %d).\n", rc.value_or(-1));
+    return kStartupFailure;
+}
 static void StartTask(const std::string& kind, const Game& g) {
     if (kind == "build" && KitNeeded()) {
         A.kit.open = true; A.kit.pendingGame = g.id;
@@ -1281,11 +1362,8 @@ static void StartTask(const std::string& kind, const Game& g) {
         if (A.kit.allowLocal) argv.push_back("--allow-local");
         SDL_RemovePath(StopFile().c_str());
     } else {   // Stop writes the stop file; on Linux the game starts through Proton with the launcher's settings folder
-        for (const char* x : {"play", "--library"}) argv.push_back(x);
-        argv.push_back(A.libPath); argv.push_back("--game"); argv.push_back(g.id); argv.push_back("--stop-file"); argv.push_back(StopFile());
-#ifdef __linux__
-        if (!A.dataDir.empty()) { argv.push_back("--data"); argv.push_back(A.dataDir); }
-#endif
+        argv = PlayArgs(g.id);
+        argv.insert(argv.end(), {"--stop-file", StopFile()});
         SDL_RemovePath(StopFile().c_str());
     }
     if (A.shotMode && !A.liveShot) { A.task.running = false; return; }   // screenshots never start a process (unless --live)
@@ -3366,7 +3444,7 @@ static int StartupFail(const std::string& what) {
     std::string msg = "The launcher could not start.\n\n" + what + "\n\nInstall folder: " + (base ? base : "(unknown)") +
                       "\n\nCheck that the folder is complete (nothing deleted or blocked by antivirus) and unpack the download again.";
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Qwark's Awakening", msg.c_str(), nullptr);
-    return 1;
+    return kStartupFailure;
 }
 static ImFont* LoadFont(const char* file) {
     std::string p = A.fontDir + "/" + file;
@@ -3383,7 +3461,8 @@ static ImFont* LoadFont(const char* file) {
 // the environment is read with SDL_getenv (UTF-8) rather than getenv (ANSI on Windows).
 // test_launcher_src.py keeps SDL_main.h included, SDL_MAIN_HANDLED undefined and getenv unused.
 int main(int argc, char** argv) {
-    std::string shot, screenName = "library", selectId, engine, themeArg, keyList, replay, kitUrl, relApi, symUrl, kitState; int W = 1280, H = 720; float progress = -1.f;
+    std::string shot, screenName = "library", selectId, playId, engine, themeArg, keyList, replay, kitUrl, relApi, symUrl, kitState; int W = 1280, H = 720; float progress = -1.f;
+    bool screenshotRequested = false;
     const char* base = SDL_GetBasePath();
     A.libPath = std::string(base ? base : "") + "library.json";
 #ifdef __linux__   // XDG folders: the library and the games' data under ~/.local/share, the settings under ~/.config
@@ -3391,11 +3470,27 @@ int main(int argc, char** argv) {
     A.dataDir = LinuxUserDir("XDG_CONFIG_HOME", "/.config");
 #endif
     for (int i = 1; i < argc; i++) {
-        std::string a = argv[i]; auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+        std::string a = argv[i];
+        if (a == "--kit-allow-local") {
+            A.kit.allowLocal = true;   // tests: file:// and 127.0.0.1
+            continue;
+        }
+        if (i + 1 >= argc || !argv[i + 1][0] || strncmp(argv[i + 1], "--", 2) == 0) {
+            fprintf(stderr, "%s: %s\n", a.c_str(), a == "--play" ? "give one game ID" : "give a value");
+            return kBadOptions;
+        }
+        auto next = [&]() -> std::string { return argv[++i]; };
         if (a == "--library") A.libPath = next();
-        else if (a == "--screenshot") shot = next();
+        else if (a == "--screenshot") { screenshotRequested = true; shot = next(); }
         else if (a == "--screen") screenName = next();
         else if (a == "--select") selectId = next();
+        else if (a == "--play") {
+            if (!playId.empty() || argv[i + 1][0] == '-') {
+                fprintf(stderr, "--play: give one game ID\n");
+                return kBadOptions;
+            }
+            playId = next();
+        }
         else if (a == "--size") sscanf(next().c_str(), "%dx%d", &W, &H);
         else if (a == "--progress") progress = (float)atof(next().c_str());   // screenshots (--screen add): a build at this fraction
         else if (a == "--live") { A.liveShot = true; A.liveWait = atoi(next().c_str()); }
@@ -3409,15 +3504,21 @@ int main(int argc, char** argv) {
         else if (a == "--kit-url") kitUrl = next();           // tests: another address for the full build zip (needs --kit-allow-local unless GitHub)
         else if (a == "--release-api") relApi = next();      // tests: another release list address
         else if (a == "--symbols-url") symUrl = next();       // tests: another launcher symbols address
-        else if (a == "--kit-allow-local") A.kit.allowLocal = true;   // tests: file:// and 127.0.0.1 (kit.py --allow-local)
         else if (a == "--kit-state") kitState = next();       // screenshots: ready|missing|other|damaged (no kit.py status run)
         else if (a == "--linux-dialog") A.lx.dialog = next(); // screenshots (Linux): runtime|tools, the download dialog open
         else if (a == "--data") A.dataDir = next();   // the games' data folder for the engine's settings commands (default: the engine's rule)   // screenshots: press these keys first (comma list), then print where focus is
-        else if (a == "--theme") { themeArg = next(); if (themeArg != "system" && themeArg != "light" && themeArg != "dark") { fprintf(stderr, "--theme: system, light or dark\n"); return 2; } }
-        else { fprintf(stderr, "usage: launcher [--library FILE] [--engine \"CMD\"] [--data DIR] [--shared-dir DIR] [--kit-root DIR] [--kit-url URL] [--release-api URL] [--symbols-url URL] [--kit-allow-local] [--screenshot OUT.png --screen library|details|add|settings|locations|files|about|sidebar|kit [--kit-state S] [--select ID] [--size WxH] [--progress F] [--replay FILE] [--live SECONDS] [--scroll PX] [--keys up,down,left,right,enter,esc,tab,f10,...]] [--theme system|light|dark]\n"); return 2; }
+        else if (a == "--theme") { themeArg = next(); if (themeArg != "system" && themeArg != "light" && themeArg != "dark") { fprintf(stderr, "--theme: system, light or dark\n"); return kBadOptions; } }
+        else { fprintf(stderr, "usage: launcher [--play ID] [--library FILE] [--engine \"CMD\"] [--data DIR] [--shared-dir DIR] [--kit-root DIR] [--kit-url URL] [--release-api URL] [--symbols-url URL] [--kit-allow-local] [--screenshot OUT.png --screen library|details|add|settings|locations|files|about|sidebar|kit [--kit-state S] [--select ID] [--size WxH] [--progress F] [--replay FILE] [--live SECONDS] [--scroll PX] [--keys up,down,left,right,enter,esc,tab,f10,...]] [--theme system|light|dark]\n"); return kBadOptions; }
     }
     if (engine.empty()) { const char* e = SDL_getenv("RC_LAUNCHER_ENGINE"); if (e && *e) engine = e; }
     A.engineCmd = engine.empty() ? DefaultEngine(base ? base : "") : SplitCommand(engine);
+    if (!playId.empty()) {
+        if (screenshotRequested || A.engineCmd.empty()) {
+            fprintf(stderr, "--play needs an engine command and cannot be combined with --screenshot\n");
+            return kBadOptions;
+        }
+        return DirectPlay(playId);
+    }
     A.shotMode = !shot.empty();
     if (A.kit.root.empty()) A.kit.root = base ? base : ".";
     A.kit.url = !kitUrl.empty() ? kitUrl : LAUNCHER_KIT_URL;
@@ -3557,7 +3658,7 @@ int main(int argc, char** argv) {
             if (k.empty()) continue;
             ImGuiKey found = ImGuiKey_None;
             for (auto& kn : kNames) if (k == kn.n) found = kn.k;
-            if (found == ImGuiKey_None) { fprintf(stderr, "--keys: unknown key %s\n", k.c_str()); return 2; }
+            if (found == ImGuiKey_None) { fprintf(stderr, "--keys: unknown key %s\n", k.c_str()); return kBadOptions; }
             keys.push_back(found); k.clear();
         }
     }
@@ -3604,7 +3705,7 @@ int main(int argc, char** argv) {
                 for (size_t i = A.task.lines.size() > 8 ? A.task.lines.size() - 8 : 0; i < A.task.lines.size(); i++) printf("live: %s\n", A.task.lines[i].c_str());
             }
             SDL_Surface* s = SDL_RenderReadPixels(A.ren, nullptr);
-            if (!s || !SDL_SavePNG(s, shot.c_str())) { fprintf(stderr, "screenshot failed: %s\n", SDL_GetError()); rc = 1; }
+            if (!s || !SDL_SavePNG(s, shot.c_str())) { fprintf(stderr, "screenshot failed: %s\n", SDL_GetError()); rc = kStartupFailure; }
             else printf("wrote %s (%dx%d)\n", shot.c_str(), s->w, s->h);
             if (s) SDL_DestroySurface(s);
             break;

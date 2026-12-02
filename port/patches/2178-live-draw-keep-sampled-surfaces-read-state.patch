@@ -1,0 +1,554 @@
+R&C patch 2178 (written 2026-11-24 as 2174, rebased 2026-11-30 onto
+the v0.19 series after 2175-2177 as an opt-in switch): keep sampled render surfaces in PIXEL_SHADER_RESOURCE between
+draws.
+
+A4O Luminopolis's main pass (rt0 0x880000 1920x704) costs 6.8 us of GPU time per draw against ToD's 1.93; textured
+draws cost ~10.3 us, untextured 0.4 (gpuprof runs of 2026-11-24). Live draw
+records, for every colour surface a draw samples, RENDER_TARGET -> PIXEL_SHADER_RESOURCE before the draw and the
+reverse after it, one ResourceBarrier call each (~0.9 surfaces per draw, ~8-9k calls in a heavy frame); vkd3d-proton
+ends the Vulkan render pass on every ResourceBarrier and turns each into a real layout change.
+
+With LD_SURF_KEEP=1 a sampled surface is acquired once and stays "lent" in the read state across draws
+(rsx_surf_keep.h). It goes back to RENDER_TARGET only when needed: a draw binds it as rt0/MRT without sampling it,
+any barrier in rsx_live_draw.c names it with StateBefore = RENDER_TARGET, its RTV is cleared or bound, the present
+path starts (ld_present_body, and again before the upscaler call), or the command list is closed (ld_flush_body,
+ld_submit_nowait: every list still ends with every surface in RENDER_TARGET, so 2173's host splits, the queue and
+the next list see the old invariant). A retired surface resource leaves the set without a barrier. A draw whose list
+changed between its acquire and its Draw call acquires again (counted, reacq).
+Coverage: ResourceBarrier, ClearRenderTargetView and OMSetRenderTargets on g.list are hooked for the whole file by
+function-like macros defined after the device state (the call becomes method(hook(list, ...), ...); the hook records
+the restore first), so the helpers (surface_window, surface_feedback_srv, ld_downsample, ld_scaled_blit,
+ld_surface_rg16, ld_gv_upload_rows, resolve/NV3089 blits, write-back ld_rb_record, dumps, AA, gamma, present, 2177's
+clear of every MRT target) and the helpers of later patches (7005's ld_colour_window) need no call of their own. Code
+outside this file only sees surfaces through ld_dm_blit (upscaler); the presented surface is restored for it in
+ld_present_body just before the lines KZ3 2156's display host test extracts (ld_dm_blit itself is untouched).
+Pixels: the same resources are read and written in the same order; only redundant transitions go away. A surface
+sampled and bound by one draw stays in the read state for that draw, as before.
+
+Opt-in: LD_SURF_KEEP unset (or any value but 1) = the old per-draw pair, code path unchanged except that every
+ResourceBarrier/ClearRenderTargetView/OMSetRenderTargets on g.list first calls its hook, which finds the set empty
+(and verify off) and returns the list.
+LD_SURF_KEEP_VERIFY=1 (either mode, diagnostic): a shadow state per surface checked against every barrier's
+StateBefore, every clear and bind (RENDER_TARGET), every draw (sampled in the read state, targets RENDER_TARGET) and
+every Close (all RENDER_TARGET); a mismatch counts miss and logs [skeep-miss] (first 32).
+RSX_PERF window: [perf-skeep] t= mode verify | sbar (surface transitions recorded by the draw path, restores, Close)
+scall (draw-path ResourceBarrier calls) skeep (sampled surfaces already lent) srest (hook restores) crest (Close and
+present restores) reacq miss | zsnap (zdepth_snapshot dispatches) zwin (zdepth_window copies) | lent, period deltas.
+The glue (rsx_live_draw.c, "R&C patch 2178 glue begin" to "glue end": the hooks, the draw-path batch
+(ld_sk_pre_draw, ld_sk_before_draw, ld_sk_after_draw) and the Close/present restores) uses only g.list,
+g.surfaces[].tex/.offset, g.n_surfaces, g.rtv_heap and g.rtv_step, so the host test compiles it against a fake
+command list. Host test: port/rc/tests/run_surf_keep_test.sh.
+Rebase (2026-11-30): numbered 2178 so it applies after 2175-2177 (2174 would sit under 2175's [perf-cb] context in
+cellGcmSys.c); the [perf-skeep] block now follows 2175's [perf-cb] block; the upscaler restore moved out of ld_dm_blit
+(run_kz3_display_tests extracts that function); LD_SURF_KEEP default flipped to off; other hunks moved by offset only.
+
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2782,6 +2782,20 @@
+                         (unsigned long long)q[2], (double)q[3] * tk, (unsigned long long)q[4], (unsigned long long)q[5],
+                         (unsigned long long)q[6], (unsigned long long)q[7], (unsigned long long)q[8]);
+             }
++            if (d[RSX_PERF_W_ON]) {   /* R&C patch 2178: surface keep (LD_SURF_KEEP), period deltas; lent = entries now */
++                extern void rsx_live_draw_debug_surf_keep_stats(u64 out[12]);
++                static u64 ps[12];
++                u64 o[12], q[12];
++                rsx_live_draw_debug_surf_keep_stats(o);
++                for (int k = 0; k < 12; k++) { q[k] = o[k] - ps[k]; ps[k] = o[k]; }
++                fprintf(stderr,
++                    "[perf-skeep] t=%.0fs mode %llu verify %llu | sbar %llu scall %llu skeep %llu srest %llu crest %llu"
++                    " reacq %llu miss %llu | zsnap %llu zwin %llu | lent %llu\n",
++                    tnow, (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)q[2],
++                    (unsigned long long)q[3], (unsigned long long)q[4], (unsigned long long)q[5], (unsigned long long)q[6],
++                    (unsigned long long)q[7], (unsigned long long)q[8], (unsigned long long)q[9], (unsigned long long)q[10],
++                    (unsigned long long)o[11]);
++            }
+             if (d[RSX_PERF_W_ON])   /* patch 2033: the vertex-fetch split, ms in the last period */
+                 fprintf(stderr,
+                     "[perf-vtx] t=%.0fs refs %.1fms remap %.1f fetch %.1f copy %.1f | refs %lld verts %lld payload %.1fMB\n",
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -550,6 +550,250 @@
+ 
+ static ld_state g;
+ 
++/* R&C patch 2178: sampled render surfaces stay in PIXEL_SHADER_RESOURCE between draws (rsx_surf_keep.h has the
++ * rules). Opt-in (rebased from 2174 on 2026-11-30): LD_SURF_KEEP=1 = on; unset or any other value = the old
++ * per-draw RENDER_TARGET <-> PIXEL_SHADER_RESOURCE pair (the hooks then find the set empty and only call through).
++ * Every ResourceBarrier, ClearRenderTargetView and OMSetRenderTargets recorded on g.list in this file goes through a
++ * hook (the macros below): a lent surface that a barrier names with StateBefore = RENDER_TARGET, or whose RTV is
++ * cleared or bound, is restored first. So no helper (or later patch) needs its own call; code outside this file that
++ * gets a surface resource (the upscaler in ld_dm_blit) is restored for explicitly.
++ * LD_SURF_KEEP_VERIFY=1 (diagnostic, either mode): a shadow state per surface, checked against every barrier's
++ * StateBefore, every clear/bind (RENDER_TARGET), every draw (sampled = PIXEL_SHADER_RESOURCE, targets =
++ * RENDER_TARGET) and every Close (all RENDER_TARGET); a mismatch counts `miss` and logs [skeep-miss] (first 32).
++ * The lines from "glue begin" to "glue end" are compiled by the host test against a fake command list
++ * (port/rc/tests/test_surf_keep_glue.c); they use only g.list, g.surfaces[].tex/.offset, g.n_surfaces, g.rtv_heap and
++ * g.rtv_step from ld_state. */
++/* R&C patch 2178 glue begin */
++#include "rsx_surf_keep.h"
++static sk_set g_sk;
++static int g_sk_mode = -1, g_sk_verify;
++static u64 g_sk_list_gen, g_sk_draw_gen;
++/* 0 sbar (surface transitions recorded by the draw path, restores and Close) 1 skeep (sampled, already lent)
++ * 2 srest (hook restores) 3 miss 4 zsnap (zdepth_snapshot dispatches) 5 crest (restores at Close/present)
++ * 6 scall (draw-path ResourceBarrier calls) 7 reacq (re-acquired after a list change inside a draw) */
++static u64 g_sk_st[8];
++static D3D12_RESOURCE_STATES g_sk_vst[MAX_SURFACES];   /* verify: shadow state per surface slot */
++static const void* g_sk_cur[SRV_TABLE_SIZE];          /* the current draw's sampled surfaces (sampled+bound case) */
++static u32 g_sk_ncur;
++static int ld_sk_on(void)
++{
++    if (g_sk_mode < 0) {
++        const char* e = getenv("LD_SURF_KEEP");
++        const char* v = getenv("LD_SURF_KEEP_VERIFY");
++        g_sk_mode = (e && e[0] == '1') ? 1 : 0;   /* opt-in: default off */
++        g_sk_verify = (v && v[0] == '1') ? 1 : 0;
++        fprintf(stderr, "[skeep] %s (LD_SURF_KEEP), verify %s (LD_SURF_KEEP_VERIFY)\n",
++                g_sk_mode ? "on" : "off", g_sk_verify ? "on" : "off");
++    }
++    return g_sk_mode;
++}
++static int ld_sk_slot(const void* tex)
++{
++    for (u32 i = 0; i < g.n_surfaces; i++)
++        if ((const void*)g.surfaces[i].tex == tex) return (int)i;
++    return -1;
++}
++static void ld_sk_miss(const char* fn, const char* what, int slot, u32 have, u32 want)
++{
++    static u32 nlog;
++    g_sk_st[3]++;
++    if (nlog < 32) {
++        nlog++;
++        fprintf(stderr, "[skeep-miss] %s: %s surface %d 0x%X state 0x%X, expected 0x%X (miss %llu)\n", fn, what, slot,
++                slot >= 0 ? g.surfaces[slot].offset : 0u, have, want, (unsigned long long)g_sk_st[3]);
++    }
++}
++static void ld_sk_vbars(const D3D12_RESOURCE_BARRIER* b, UINT n, const char* fn)
++{
++    for (UINT i = 0; i < n; i++) {
++        if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
++        const int s = ld_sk_slot(b[i].Transition.pResource);
++        if (s < 0) continue;
++        if (g_sk_vst[s] != b[i].Transition.StateBefore)
++            ld_sk_miss(fn, "barrier", s, (u32)g_sk_vst[s], (u32)b[i].Transition.StateBefore);
++        g_sk_vst[s] = b[i].Transition.StateAfter;
++    }
++}
++/* Record one batch of whole-resource transitions (not through the hook) on l. */
++static void ld_sk_record(ID3D12GraphicsCommandList* l, const void* const* tex, u32 n, D3D12_RESOURCE_STATES before,
++                         D3D12_RESOURCE_STATES after, const char* fn)
++{
++    D3D12_RESOURCE_BARRIER b[SK_MAX + 4];
++    if (!n) return;
++    for (u32 i = 0; i < n; i++) {
++        memset(&b[i], 0, sizeof b[i]);
++        b[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b[i].Transition.pResource = (ID3D12Resource*)tex[i];
++        b[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        b[i].Transition.StateBefore = before;
++        b[i].Transition.StateAfter = after;
++    }
++    (l->lpVtbl->ResourceBarrier)(l, n, b);
++    g_sk_st[0] += n;
++    if (g_sk_verify) ld_sk_vbars(b, n, fn);
++}
++static void ld_sk_restore_tex(ID3D12GraphicsCommandList* l, const void* t, const char* fn)
++{
++    if (g_sk.n && sk_take(&g_sk, t)) {
++        ld_sk_record(l, &t, 1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET, fn);
++        g_sk_st[2]++;
++    }
++}
++/* Every lent surface back to RENDER_TARGET on g.list: before each Close (close = 1) and at present entry. */
++static void ld_sk_restore_all(int close, const char* fn)
++{
++    const void* t[SK_MAX];
++    const u32 n = sk_restore_all(&g_sk, t);
++    if (n && g.list) {
++        ld_sk_record(g.list, t, n, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET, fn);
++        g_sk_st[5] += n;
++    }
++    if (!close) return;
++    g_sk_list_gen++;
++    if (g_sk_verify)
++        for (u32 i = 0; i < g.n_surfaces; i++)
++            if (g.surfaces[i].tex && g_sk_vst[i] != D3D12_RESOURCE_STATE_RENDER_TARGET)
++                ld_sk_miss(fn, "close", (int)i, (u32)g_sk_vst[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
++}
++static ID3D12GraphicsCommandList* ld_sk_bar_hook(ID3D12GraphicsCommandList* l, UINT n, const D3D12_RESOURCE_BARRIER* b,
++                                                 const char* fn)
++{
++    if (l != g.list) return l;
++    if (g_sk_mode < 0) (void)ld_sk_on();
++    if (g_sk.n) {
++        const void* r[SK_MAX];
++        u32 nr = 0;
++        for (UINT i = 0; i < n && nr < SK_MAX; i++)
++            if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
++                b[i].Transition.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
++                sk_take(&g_sk, b[i].Transition.pResource))
++                r[nr++] = b[i].Transition.pResource;
++        if (nr) {
++            ld_sk_record(l, r, nr, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET, fn);
++            g_sk_st[2] += nr;
++        }
++    }
++    if (g_sk_verify) ld_sk_vbars(b, n, fn);
++    return l;
++}
++/* The surface slot an RTV handle belongs to, or -1 (back buffers, other heaps). */
++static int ld_sk_rtv_slot(D3D12_CPU_DESCRIPTOR_HANDLE h)
++{
++    if (!g.rtv_heap || !g.rtv_step) return -1;
++    D3D12_CPU_DESCRIPTOR_HANDLE s0;
++    g.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.rtv_heap, &s0);
++    if (h.ptr < s0.ptr) return -1;
++    const size_t k = (size_t)(h.ptr - s0.ptr) / g.rtv_step;
++    if (k < LD_SWAP_BUFFERS || k - LD_SWAP_BUFFERS >= g.n_surfaces) return -1;
++    return (int)(k - LD_SWAP_BUFFERS);
++}
++static void ld_sk_need_rt(ID3D12GraphicsCommandList* l, D3D12_CPU_DESCRIPTOR_HANDLE h, const char* fn, const char* what)
++{
++    const int s = ld_sk_rtv_slot(h);
++    if (s < 0 || !g.surfaces[s].tex) return;
++    const void* t = g.surfaces[s].tex;
++    for (u32 i = 0; i < g_sk_ncur; i++)
++        if (g_sk_cur[i] == t) return;   /* sampled and bound by the current draw: read state, as before */
++    ld_sk_restore_tex(l, t, fn);
++    if (g_sk_verify && g_sk_vst[s] != D3D12_RESOURCE_STATE_RENDER_TARGET)
++        ld_sk_miss(fn, what, s, (u32)g_sk_vst[s], D3D12_RESOURCE_STATE_RENDER_TARGET);
++}
++static ID3D12GraphicsCommandList* ld_sk_clear_hook(ID3D12GraphicsCommandList* l, D3D12_CPU_DESCRIPTOR_HANDLE h,
++                                                   const char* fn)
++{
++    if (l == g.list && (g_sk.n || g_sk_verify)) ld_sk_need_rt(l, h, fn, "clear");
++    return l;
++}
++static ID3D12GraphicsCommandList* ld_sk_om_hook(ID3D12GraphicsCommandList* l, UINT n,
++                                                const D3D12_CPU_DESCRIPTOR_HANDLE* h, BOOL single, const char* fn)
++{
++    if (l == g.list && h && (g_sk.n || g_sk_verify))
++        for (UINT i = 0; i < n; i++) {
++            D3D12_CPU_DESCRIPTOR_HANDLE x = h[single ? 0 : i];
++            if (single) x.ptr += (size_t)i * g.rtv_step;
++            ld_sk_need_rt(l, x, fn, "bind");
++        }
++    return l;
++}
++/* One draw's transitions (keep mode): restores of lent targets and acquires of sampled surfaces, one batch. */
++static void ld_sk_draw(const u32* used, u32 nu, const u32* mrt, u32 n_mrt)
++{
++    const void* smp[SRV_TABLE_SIZE];
++    const void* bnd[4];
++    const void* rs[SK_MAX + 4];
++    const void* aq[SRV_TABLE_SIZE];
++    unsigned nr, na, kept;
++    D3D12_RESOURCE_BARRIER b[SK_MAX + 4 + SRV_TABLE_SIZE];
++    if (nu > SRV_TABLE_SIZE) nu = SRV_TABLE_SIZE;
++    if (n_mrt > 4) n_mrt = 4;
++    for (u32 k = 0; k < nu; k++) smp[k] = g.surfaces[used[k]].tex;
++    for (u32 r = 0; r < n_mrt; r++) bnd[r] = mrt[r] < g.n_surfaces ? (const void*)g.surfaces[mrt[r]].tex : NULL;
++    sk_draw(&g_sk, smp, nu, bnd, n_mrt, rs, &nr, aq, &na, &kept);
++    u32 n = 0;
++    for (unsigned i = 0; i < nr + na; i++, n++) {
++        memset(&b[n], 0, sizeof b[n]);
++        b[n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b[n].Transition.pResource = (ID3D12Resource*)(i < nr ? rs[i] : aq[i - nr]);
++        b[n].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        b[n].Transition.StateBefore = i < nr ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
++                                             : D3D12_RESOURCE_STATE_RENDER_TARGET;
++        b[n].Transition.StateAfter = i < nr ? D3D12_RESOURCE_STATE_RENDER_TARGET
++                                            : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    }
++    if (n) {
++        (g.list->lpVtbl->ResourceBarrier)(g.list, n, b);
++        g_sk_st[0] += n; g_sk_st[6]++;
++        if (g_sk_verify) ld_sk_vbars(b, n, "sink_end_impl(keep)");
++    }
++    g_sk_st[1] += kept;
++    g_sk_draw_gen = g_sk_list_gen;
++}
++/* The current draw's sampled set (both modes), for the OM hook and the draw check. */
++static void ld_sk_set_cur(const u32* used, u32 nu)
++{
++    g_sk_ncur = nu < SRV_TABLE_SIZE ? nu : SRV_TABLE_SIZE;
++    for (u32 k = 0; k < g_sk_ncur; k++) g_sk_cur[k] = g.surfaces[used[k]].tex;
++}
++/* sink_end_impl before its barriers: the current draw's sampled set, then (keep) the restore/acquire batch or (mode
++ * 0) the counts of the old pair, which the caller records. Returns the mode for this draw. */
++static int ld_sk_pre_draw(const u32* used, u32 nu, const u32* mrt, u32 n_mrt)
++{
++    const int keep = ld_sk_on();
++    ld_sk_set_cur(used, nu);
++    if (keep) ld_sk_draw(used, nu, mrt, n_mrt);
++    else g_sk_st[0] += nu, g_sk_st[6] += nu;
++    return keep;
++}
++/* sink_end_impl after the Draw call: the draw's sampled set ends, so a later clear or bind of those surfaces restores
++ * them (mode 0: the counts of the caller's PSR -> RENDER_TARGET loop). */
++static void ld_sk_after_draw(int keep, u32 nu)
++{
++    if (!keep) g_sk_st[0] += nu, g_sk_st[6] += nu;
++    g_sk_ncur = 0;
++}
++/* Just before the Draw call: a list change since the acquire (a flush inside the draw) restored the lent set at
++ * Close; acquire again in the new list. Verify: sampled in the read state, targets in RENDER_TARGET. */
++static void ld_sk_before_draw(const u32* used, u32 nu, const u32* mrt, u32 n_mrt)
++{
++    if (g_sk_mode > 0 && nu && g_sk_draw_gen != g_sk_list_gen) { g_sk_st[7]++; ld_sk_draw(used, nu, mrt, n_mrt); }
++    if (!g_sk_verify) return;
++    for (u32 k = 0; k < nu; k++)
++        if (g_sk_vst[used[k]] != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
++            ld_sk_miss("sink_end_impl", "draw-sample", (int)used[k], (u32)g_sk_vst[used[k]],
++                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    for (u32 r = 0; r < n_mrt; r++) {
++        int also = 0;
++        for (u32 k = 0; k < nu; k++) if (used[k] == mrt[r]) also = 1;
++        if (!also && mrt[r] < g.n_surfaces && g_sk_vst[mrt[r]] != D3D12_RESOURCE_STATE_RENDER_TARGET)
++            ld_sk_miss("sink_end_impl", "draw-target", (int)mrt[r], (u32)g_sk_vst[mrt[r]],
++                       D3D12_RESOURCE_STATE_RENDER_TARGET);
++    }
++}
++#define ResourceBarrier(l, n, b) ResourceBarrier(ld_sk_bar_hook((l), (n), (b), __func__), (n), (b))
++#define ClearRenderTargetView(l, h, ...) ClearRenderTargetView(ld_sk_clear_hook((l), (h), __func__), (h), __VA_ARGS__)
++#define OMSetRenderTargets(l, n, h, s, d) OMSetRenderTargets(ld_sk_om_hook((l), (n), (h), (s), __func__), (n), (h), (s), (d))
++/* R&C patch 2178 glue end */
++
+ #define LD_VERTEX_HOIST_FETCH       (1u << 0)
+ #define LD_VERTEX_MASK_SIGNATURE    (1u << 1)
+ #define LD_VERTEX_COMPACT_PAYLOAD   (1u << 2)
+@@ -3065,6 +3309,7 @@
+ #endif
+     ld_oq_flush_close();   /* patch 2025: a query must end in the list it began in (R&C 2173: counted, mode 2) */
+     ld_gt_close();   /* patch 2052 */
++    ld_sk_restore_all(1, "ld_flush_body");   /* R&C patch 2178: lists end with every surface in RENDER_TARGET */
+     const HRESULT close_hr = g.list->lpVtbl->Close(g.list);
+     if (FAILED(close_hr)) {
+         fprintf(stderr,
+@@ -3212,6 +3457,7 @@
+ static void retire_texture(ID3D12Resource* tex)
+ {
+     if (!tex) return;
++    sk_drop(&g_sk, tex);   /* R&C patch 2178: a retired surface leaves the lent set without a barrier */
+     if (g.n_retired_textures >= MAX_RETIRED_TEXTURES)
+         ld_flush(LD_FLUSH_RETIRE_QUEUE);
+     g.retired_textures[g.n_retired_textures++] = tex;
+@@ -6232,6 +6478,7 @@
+     for (u32 j = 0; j < LD_SWIN_PER; j++)   /* windows are sized and typed for the old resource */
+         if (s->swin[j].tex) { retire_texture(s->swin[j].tex); s->swin[j].tex = NULL; }
+     s->tex = replacement;
++    g_sk_vst[slot] = D3D12_RESOURCE_STATE_RENDER_TARGET;   /* R&C patch 2178 (verify): created in RENDER_TARGET */
+     s->location = location; s->offset = offset; s->w = want_w; s->h = want_h;
+     g_ld_surf_gen++;   /* patch 2136: the binding memo's surface scan result may change */
+     s->fmt = want_fmt;
+@@ -7167,6 +7414,14 @@
+  * the equivalent GPU result because the guest never reads it back to CPU
+  * VRAM. */
+ static u64 g_ld_zwin_copies;   /* patch 2063 */
++/* R&C patch 2178: [perf-skeep] counters (cellGcmSys.c prints period deltas): 0 mode 1 verify 2 sbar 3 scall
++ * 4 skeep 5 srest 6 crest 7 reacq 8 miss 9 zsnap 10 zwin copies 11 lent now */
++void rsx_live_draw_debug_surf_keep_stats(u64 out[12])
++{
++    out[0] = g_sk_mode > 0; out[1] = (u64)g_sk_verify;
++    out[2] = g_sk_st[0]; out[3] = g_sk_st[6]; out[4] = g_sk_st[1]; out[5] = g_sk_st[2]; out[6] = g_sk_st[5];
++    out[7] = g_sk_st[7]; out[8] = g_sk_st[3]; out[9] = g_sk_st[4]; out[10] = g_ld_zwin_copies; out[11] = g_sk.n;
++}
+ static int ld_zwin_on(void);
+ static int zdepth_snapshot(u32 slot)
+ {
+@@ -7251,6 +7506,7 @@
+     z->snapshot_valid = 1;
+     z->had_write = 0;
+     z->snap_gen++;   /* patch 2063: windows copied from the old content are stale */
++    g_sk_st[4]++;    /* R&C patch 2178: zsnap */
+     return 1;
+ }
+ 
+@@ -14189,6 +14445,7 @@
+     LDW_T0(t0);
+     if (reopen) { int was; ld_oq_end_query(); LD_OQS(was, oqs_close(&s_)); (void)was; }   /* host split: the game segment goes on */
+     ld_gt_close();   /* patch 2052 */
++    ld_sk_restore_all(1, "ld_submit_nowait");   /* R&C patch 2178 */
+     const HRESULT close_hr = g.list->lpVtbl->Close(g.list);
+     if (FAILED(close_hr)) {
+         fprintf(stderr, "[d3d-fail] command-list Close (chunk) hr=0x%08lX frame=%u\n",
+@@ -15343,7 +15600,9 @@
+     bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+     bar.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+     LDW_T0(bar_t0);   /* patch 2045 */
+-    for (u32 k = 0; k < n_surf_used; k++) {
++    /* R&C patch 2178: lent surfaces stay in the read state across draws (keep: the batch is recorded here) */
++    const int sk_keep = ld_sk_pre_draw(surf_used, n_surf_used, mrt, n_mrt);
++    if (!sk_keep) for (u32 k = 0; k < n_surf_used; k++) {
+         bar.Transition.pResource = g.surfaces[surf_used[k]].tex;
+         bar.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+         bar.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+@@ -15680,6 +15939,7 @@
+         ld_gc_bind(g_zd_dir != NULL, indexed ? dc.n_verts : n_tri, n_tri,
+                    indexed ? (const u32*)((u8*)g.ib_mapped + g.ib_used) : NULL,
+                    target, current_zslot, &sf, prim, indexed);
++    ld_sk_before_draw(surf_used, n_surf_used, mrt, n_mrt);   /* R&C patch 2178 */
+     const int oq_pred = ld_oq_before_draw();   /* patch 2025 */
+     if (oq_pred < 0) {
+         /* conditional render: the report says 0 samples, the RSX skips the draw */
+@@ -15760,7 +16020,8 @@
+     g_ld_profile.total.vertex_upload_bytes += draw_vb_bytes;
+ #endif
+ 
+-    for (u32 k = 0; k < n_surf_used; k++) {
++    ld_sk_after_draw(sk_keep, n_surf_used);   /* R&C patch 2178: keep = no pair */
++    if (!sk_keep) for (u32 k = 0; k < n_surf_used; k++) {
+         bar.Transition.pResource = g.surfaces[surf_used[k]].tex;
+         bar.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+         bar.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+@@ -18839,6 +19100,7 @@
+ static void ld_present_body(u32 buffer_id)
+ {
+     if (!g.ready) return;
++    ld_sk_restore_all(0, "ld_present_body");   /* R&C patch 2178: present, gamma, AA, dumps see RENDER_TARGET */
+ 
+     /* LD_SURF_DUMP=<dir>: dump EVERY live surface once, with its non-black
+      * count, at LD_SURF_DUMP_FRAME (default 1200).
+@@ -19018,6 +19280,9 @@
+                       presented_surface->last_draw_generation,
+                       presented_surface->last_clear_generation);
+       } }
++    /* R&C patch 2178: the upscaler (ld_dm_blit) records its own barriers on this surface; restored here, before the
++     * lines KZ3's display host test extracts (the movie route's dm_tex is never a live surface) */
++    ld_sk_restore_tex(g.list, presented_surface->tex, "ld_present_body(ld_dm_blit)");
+ #if !defined(YZ_PERF_CLEAN)
+     presented_surface->last_present_copy_generation =
+         ++g_ld_present_copy_generation;
+@@ -20289,6 +20554,7 @@
+ #endif
+     if (g.dev) g.dev->lpVtbl->Release(g.dev);
+     memset(&g, 0, sizeof(g));
++    memset(&g_sk, 0, sizeof g_sk);   /* R&C patch 2178 */
+     g_ld_tex_memo_epoch++;   /* patch 2136 */
+     rsx_tex_lru_init(&g_ld_tex_lru);   /* patch 2075: the cache is empty again */
+     if (dc.verts) { free(dc.verts); dc.verts = NULL; dc.cap_verts = 0; }
+--- /dev/null
++++ b/libs/video/rsx_surf_keep.h
+@@ -0,0 +1,121 @@
++/* R&C patch 2178 (2026-11-24 as 2174; opt-in LD_SURF_KEEP=1 since 2026-11-30): keep sampled render surfaces in the read state between draws.
++ *
++ * Live draw used to record, for every colour surface a draw samples, RENDER_TARGET -> PIXEL_SHADER_RESOURCE before the
++ * draw and the reverse after it: two ResourceBarrier calls per sampled surface per draw, each of which ends the
++ * Vulkan render pass in vkd3d-proton. A4O Luminopolis samples ~0.9 surfaces per draw at ~10k draws per frame.
++ *
++ * The set below holds the surfaces "lent" to the read state (PIXEL_SHADER_RESOURCE). A draw acquires a sampled
++ * surface once; it stays lent across later draws until something needs it as a render target again:
++ *   - a draw that binds it (rt0 or an MRT slot) and does not also sample it: restored before the bind;
++ *   - any barrier recorded with StateBefore = RENDER_TARGET on it, any clear or OM bind of its RTV (live draw hooks
++ *     the three D3D12 calls for the whole file, so a helper or a later patch is covered without a list of sites);
++ *   - the end of every command list (all restored before Close, so lists end in the old invariant: every surface in
++ *     RENDER_TARGET), and the retirement of its resource (dropped: a retired resource's state does not matter).
++ * Lent surfaces that a draw neither samples nor binds stay lent: an untextured draw between two textured ones costs
++ * nothing (a third of A4O's main-pass draws are untextured).
++ *
++ * Pure bookkeeping, no D3D12: keys are resource pointers (never surface indices, which outlive a recreated
++ * resource). Host test: port/rc/tests/run_surf_keep_test.sh. SK_MUTANT_* exist only for that test. */
++#ifndef RSX_SURF_KEEP_H
++#define RSX_SURF_KEEP_H
++
++#ifndef SK_MAX
++#define SK_MAX 64u   /* >= live draw's MAX_SURFACES: lent entries are distinct live surface resources */
++#endif
++
++typedef struct {
++    const void* tex[SK_MAX];
++    unsigned n;
++} sk_set;
++
++static inline int sk_find(const sk_set* s, const void* t)
++{
++    for (unsigned i = 0; i < s->n; i++)
++        if (s->tex[i] == t) return (int)i;
++    return -1;
++}
++
++/* Remove t if lent; 1 = it was (the caller records PIXEL_SHADER_RESOURCE -> RENDER_TARGET). */
++static inline int sk_take(sk_set* s, const void* t)
++{
++#if defined(SK_MUTANT_NO_TAKE)
++    (void)s; (void)t; return 0;
++#else
++    const int i = sk_find(s, t);
++    if (i < 0) return 0;
++    s->tex[i] = s->tex[--s->n];
++    return 1;
++#endif
++}
++
++/* The resource is being retired: forget it without a barrier. */
++static inline void sk_drop(sk_set* s, const void* t)
++{
++#if defined(SK_MUTANT_NO_DROP)
++    (void)s; (void)t;
++#else
++    (void)sk_take(s, t);
++#endif
++}
++
++/* Every lent entry, for the restore before a command list's Close; the set is empty afterwards. Returns the count. */
++static inline unsigned sk_restore_all(sk_set* s, const void** out)
++{
++#if defined(SK_MUTANT_NO_CLOSE_RESTORE)
++    (void)s; (void)out; return 0;
++#else
++    const unsigned n = s->n;
++    for (unsigned i = 0; i < n; i++) out[i] = s->tex[i];
++    s->n = 0;
++    return n;
++#endif
++}
++
++static inline int sk_in(const void* const* a, unsigned n, const void* t)
++{
++    for (unsigned i = 0; i < n; i++)
++        if (a[i] == t) return 1;
++    return 0;
++}
++
++/* One draw: sampled[ns] = the colour surfaces it samples (distinct), bound[nb] = its colour targets.
++ * restore[] gets the lent surfaces to bring back to RENDER_TARGET first (bound and not sampled; or, only when the set
++ * would overflow, lent ones this draw does not sample), acquire[] the sampled surfaces that are not lent yet
++ * (RENDER_TARGET -> PIXEL_SHADER_RESOURCE). Afterwards every sampled surface is lent. A surface both sampled and bound
++ * stays in the read state, which is the state the per-draw pair also left it in for the draw. *kept = sampled
++ * surfaces already lent (transitions saved). restore[] needs SK_MAX + nb entries, acquire[] ns. */
++static inline void sk_draw(sk_set* s, const void* const* sampled, unsigned ns, const void* const* bound, unsigned nb,
++                           const void** restore, unsigned* nr, const void** acquire, unsigned* na, unsigned* kept)
++{
++    *nr = 0; *na = 0; *kept = 0;
++#if !defined(SK_MUTANT_NO_BOUND_RESTORE)
++    for (unsigned i = 0; i < nb; i++)
++        if (!sk_in(sampled, ns, bound[i]) && !sk_in(restore, *nr, bound[i]) && sk_take(s, bound[i]))
++            restore[(*nr)++] = bound[i];
++#else
++    (void)bound; (void)nb;
++#endif
++#if defined(SK_MUTANT_EAGER)
++    /* rejected rule (angle 3): every lent surface this draw does not sample goes back */
++    for (unsigned i = 0; i < s->n;) {
++        if (!sk_in(sampled, ns, s->tex[i])) { restore[(*nr)++] = s->tex[i]; s->tex[i] = s->tex[--s->n]; }
++        else i++;
++    }
++#endif
++    unsigned fresh = 0;
++    for (unsigned i = 0; i < ns; i++)
++        if (sk_find(s, sampled[i]) < 0) fresh++;
++    if (s->n + fresh > SK_MAX)   /* cannot happen while SK_MAX >= the surface count; correct anyway */
++        for (unsigned i = 0; i < s->n;) {
++            if (!sk_in(sampled, ns, s->tex[i])) { restore[(*nr)++] = s->tex[i]; s->tex[i] = s->tex[--s->n]; }
++            else i++;
++        }
++    for (unsigned i = 0; i < ns; i++) {
++        if (sk_find(s, sampled[i]) >= 0) { (*kept)++; continue; }
++        if (s->n >= SK_MAX) continue;   /* unreachable: the loop above made room for every fresh entry */
++        acquire[(*na)++] = sampled[i];
++        s->tex[s->n++] = sampled[i];
++    }
++}
++
++#endif /* RSX_SURF_KEEP_H */

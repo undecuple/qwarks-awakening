@@ -1,3 +1,6 @@
+v0.19.0 rebase: retain the free-space reporting rule from upstream #692
+alongside the corrected callback layout and new-data behavior.
+
 cellGame: cellGameDataCheckCreate2 reports isNewData from the host directory and uses CellGameDataStatGet's real layout.
 
 isNewData was always 0 ("the data exists"), so a title on a fresh hdd0 believed its game data was installed. Quest for
@@ -7,9 +10,19 @@ CBRESULT_OK with new data the directory and its USRDIR are created (PARAM.SFO fr
 CellGameDataStatGet is 0x1404 bytes: sizeKB @0x13FC and sysSizeKB @0x1400 (were written at 0xB9C/0xBA0, inside
 getParam), and StatSet moves past it (it sat at get+0xC00, inside getParam's titleLang). R&C port patch 7040.
 
+diff --git a/libs/system/cellGame.c b/libs/system/cellGame.c
+index 98387bb..4174023 100644
 --- a/libs/system/cellGame.c
 +++ b/libs/system/cellGame.c
-@@ -506,18 +506,23 @@
+@@ -5,6 +5,7 @@
+  */
+
+ #include "cellGame.h"
++#include "../../runtime/syscalls/hdd0_overlay.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32 (guest mem) */
+ #include "ps3emu/guest_call.h"              /* g_ps3_guest_caller (funcStat dispatch) */
+ #include <stdio.h>
+@@ -536,18 +537,23 @@ static s32 gamedata_stat_callback(const char* tag, u32 version, uint32_t dir_ea,
          return CELL_GAMEDATA_CBRESULT_OK;
  
      /* Guest scratch for the 3 callback structs: CBResult(0x18)/StatGet(0xBE8)/StatSet(0x0C). */
@@ -25,7 +38,7 @@ getParam), and StatSet moves past it (it sat at get+0xC00, inside getParam's tit
      memset(vm_base + cb, 0, (set + 0x20) - cb);
  
      /* CellGameDataStatGet (offsets per SDK, RPCS3-verified). */
-     vm_write32(get + 0x000, (u32)content_free_kb());
+     vm_write32(get + 0x000, (u32)content_free_kb_reported());
 -    vm_write32(get + 0x004, is_new_data);                            /* isNewData = 0 (data exists) */
 +    vm_write32(get + 0x004, is_new_data);                            /* isNewData: 0 = the directory exists */
      snprintf((char*)(vm_base + get + 0x008), 96, "/dev_hdd0/game/%s", dir);          /* contentInfoPath */
@@ -37,7 +50,7 @@ getParam), and StatSet moves past it (it sat at get+0xC00, inside getParam's tit
      /* getParam (CellGameDataSystemFileParam @0x860): title / titleId / dataVersion / attribute. */
      uint32_t gp = get + 0x860;
      snprintf((char*)(vm_base + gp + 0x000), 128, "%s", s_title);
-@@ -544,13 +549,28 @@
+@@ -574,13 +580,35 @@ s32 cellGameDataCheckCreate2(u32 version, const char* dirName, u32 errDialog,
      if (version != 0 || !dir_ea || !func_opd)
          return CELL_GAME_ERROR_PARAM;
  
@@ -53,7 +66,14 @@ getParam), and StatSet moves past it (it sat at get+0xC00, inside getParam's tit
 +    char host_dir[CELL_GAME_PATH_MAX];
 +    const char* dname = (const char*)(vm_base + dir_ea);
 +    snprintf(host_dir, sizeof host_dir, "%s/%s", content_root(), dname);
-+    uint32_t is_new = dir_exists(host_dir) ? 0u : 1u;
++    uint32_t is_new;
++    if (hdd0ov_roots(NULL, NULL)) {
++        char rel[CELL_GAME_PATH_MAX];
++        snprintf(rel, sizeof rel, "game/%s", dname);
++        is_new = hdd0ov_merged_kind(rel) != 2;
++    } else {
++        is_new = !dir_exists(host_dir);
++    }
 +    printf("[cellGame] DataCheckCreate2: %s -> isNewData=%u\n", host_dir, is_new);
      s32 result = gamedata_stat_callback("DataCheckCreate2", version, dir_ea,
 -                                        func_opd, 0);

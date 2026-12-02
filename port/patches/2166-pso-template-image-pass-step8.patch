@@ -1,5 +1,5 @@
-KZ3 patch 2166 (RSX pass 154): the pipeline template finder sees fragment programs at 8 mod 16.
-Finding and plan: Ratchet & Clank port coordinator (shared-docs 2026-11-12 note, rc-pso-template-finder-plan). rsx_pt_scan probed
+KZ3 patch 2166: the pipeline template finder sees fragment programs at 8 mod 16.
+Finding and plan: the Ratchet & Clank port (2026-11-12). rsx_pt_scan probed
 only addresses that are 0 mod 16, so a fragment program at 8 mod 16 (all 87 template FPs of that port's ToD template, in the EBOOT's
 writable data segment) was invisible until the game copied it 16-aligned elsewhere.
 - runtime/ppu/ppu_loader.cpp: ppu_image_ranges(out, max) exports the loaded PT_LOAD ranges (generic, no behaviour change).

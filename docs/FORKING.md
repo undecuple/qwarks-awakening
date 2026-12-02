@@ -18,7 +18,7 @@ affiliated with Sony Interactive Entertainment or Insomniac Games, as the README
 | What | Where |
 |---|---|
 | Title, tag line and prose | `README.md`, `docs/*.md`, `.github/CONTRIBUTING.md`, `.github/SECURITY.md` (written by hand, not generated) |
-| Banner and social preview | `assets/banner.png`, `assets/banner@2x.png`, `assets/social-preview.png` (images carrying the project name; the generator is not part of this tree, so replace them) |
+| Banner and social preview | `assets/banner.png`, `assets/banner@2x.png`, `assets/banner.webp`, `assets/banner@2x.webp` (animated), `assets/social-preview.png` (images carrying the project name; the generator is not part of this tree, so replace them) |
 | Directory entry for recomp.fyi | `.recomp.json` |
 | Citation | `CITATION.cff` |
 | Game window title | `port/rc/main.cpp` reads the `PS3_TITLE` environment variable and falls back to `ps3recomp` |

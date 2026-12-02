@@ -32,6 +32,7 @@ sys.path.insert(0, HERE)
 import names  # noqa: E402
 import pack_linux  # noqa: E402
 import pack_zip  # noqa: E402
+from test_pack_zip import pe  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
 FAILS = []
@@ -127,6 +128,7 @@ def make_root(tmp):
     wr(os.path.join(tk, "runtime", "x.c"), "int x;")
     b = os.path.join(tmp, "launcher-linux")
     wr(os.path.join(b, "qwarks-awakening"), elf(), 0o755)
+    wr(os.path.join(b, "game-wait.exe"), pe(), 0o755)
     wr(os.path.join(b, "licenses", "SDL3-LICENSE.txt"), "Copyright (C) 1997-2026 Sam Lantinga\nThis software is provided 'as-is'")
     wr(os.path.join(b, "licenses", "SDL3-hidapi-LICENSE.txt"),
        "Copyright (c) 2010, Alan Ott\n* Redistributions in binary form must reproduce the above")
@@ -199,7 +201,7 @@ def test_pack(tmp):
             "licenses/imgui-LICENSE.txt", "licenses/LICENSE.txt", "licenses/ps3recomp-LICENSE.txt",
             "port/rc/CMakeLists.txt", "port/rc/tests/run.sh", "data/titles/catalog.json", "tools/spu/spu_lift.py",
             "cmake/llvm-mingw.cmake", "ps3recomp/runtime/x.c", "docs/LINUX.md", "recomplauncher.json", pack_zip.IDENT}
-    want |= {f"tools/release/{n}" for n in pack_linux.ENGINE} | set(pack_zip.KIT_FILES)
+    want |= {f"tools/release/{n}" for n in (*pack_linux.ENGINE, "game-wait.exe")} | set(pack_zip.KIT_FILES)
     want |= {f"ps3recomp/{n}" for n in pack_zip.TOOLKIT_NEEDS}
     check(files == want, "the packaging list, exactly", sorted(files ^ want))
     check(all(n == top or n.startswith(top + "/") for n in ms), "every entry under the top folder")
@@ -235,6 +237,16 @@ def test_pack(tmp):
     check(rc3 == 1 and "exists" in t3, "an existing tarball needs --replace")
     # refusals write nothing
     out2 = os.path.join(tmp, "out2")
+    waiter = os.path.join(b, "game-wait.exe")
+    os.remove(waiter)
+    rc_missing, missing = pack(r, tk, b, out2)
+    check(rc_missing == 1 and not os.path.exists(out2) and "game-wait.exe: missing" in missing,
+          "pack refuses a missing process waiter", missing)
+    wr(waiter, pe(machine=0x14c))
+    rc_wrong, wrong = pack(r, tk, b, out2)
+    check(rc_wrong == 1 and not os.path.exists(out2) and "game-wait.exe:" in wrong,
+          "pack refuses a waiter of the wrong architecture", wrong)
+    wr(waiter, pe(), 0o755)
     wr(os.path.join(r, "port", "rc", "EBOOT.elf"), b"\x7fELF")
     rc4, t4 = pack(r, tk, b, out2)
     check(rc4 == 1 and not os.path.exists(out2) and "game file" in t4, "a game file in the build files refused", t4)

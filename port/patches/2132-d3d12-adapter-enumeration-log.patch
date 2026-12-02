@@ -1,28 +1,152 @@
-diff -ruN a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+Log adapter identities and LUIDs in the fallback D3D12 backend preference order.
+
+Rebased on v0.19.0. Upstream #669 (2e028084) moved enumeration to the shared
+rsx_d3d12_device.h. Keep the fallback-only preference list, with indices
+matching the HRESULT lines upstream emits. Both renderers use CELLMARK_IGPU
+to request minimum-power order. Log the selected device's LUID and software
+classification. Warn if the WARP route produces a hardware device.
+
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index ceb7d44..8b3731d 100644
 --- a/libs/video/rsx_d3d12_backend.c
 +++ b/libs/video/rsx_d3d12_backend.c
-@@ -789,12 +789,18 @@
-                      != DXGI_ERROR_NOT_FOUND; ai++) {
-                 DXGI_ADAPTER_DESC1 ad;
-                 adapter->lpVtbl->GetDesc1(adapter, &ad);
--                if (!(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
--                    SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
--                        D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
--                        (void**)&s_d3d.device))) {
--                    printf("[D3D12] adapter: %ls (VRAM %llu MB)\n", ad.Description,
--                           (unsigned long long)(ad.DedicatedVideoMemory >> 20));
-+                /* RSX pass 125: every adapter in the preference order, with the device creation result */
-+                HRESULT chr = (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? (HRESULT)1 :
-+                    D3D12CreateDevice((IUnknown*)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
-+                                      (void**)&s_d3d.device);
-+                printf("[D3D12] adapter #%u (%s order): %ls vendor=0x%04X device=0x%04X flags=0x%X LUID=%08lX:%08lX "
-+                       "VRAM %llu MB: %s\n", ai, pref == DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE ? "high-performance" : "minimum-power",
-+                       ad.Description, ad.VendorId, ad.DeviceId, ad.Flags, (unsigned long)ad.AdapterLuid.HighPart,
-+                       (unsigned long)ad.AdapterLuid.LowPart, (unsigned long long)(ad.DedicatedVideoMemory >> 20),
-+                       (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? "software, skipped" :
-+                       SUCCEEDED(chr) ? "CHOSEN (D3D12CreateDevice ok)" : "D3D12CreateDevice failed");
-+                if (FAILED(chr)) printf("[D3D12]   hr=0x%08lX\n", (unsigned long)chr);
-+                if (SUCCEEDED(chr) && s_d3d.device) {
-                     adapter->lpVtbl->Release(adapter);
-                     break;
-                 }
+@@ -765,10 +765,7 @@ static int init_d3d12(u32 width, u32 height)
+      * then the default adapter; then WARP (rsx_d3d12_device.h). Set
+      * CELLMARK_IGPU to order the low-power one first (for A/B testing a
+      * suspected iGPU-driver stall). */
+-    if (rsx_d3d12_create_device(factory, &s_d3d.device, "d3d12 backend",
+-                                getenv("CELLMARK_IGPU")
+-                                    ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
+-                                    : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) < 0) {
++    if (rsx_d3d12_create_device(factory, &s_d3d.device, "d3d12 backend", 1) < 0) {
+         factory->lpVtbl->Release(factory);
+         return -1;
+     }
+diff --git a/libs/video/rsx_d3d12_device.h b/libs/video/rsx_d3d12_device.h
+index daef41f..57f0ea3 100644
+--- a/libs/video/rsx_d3d12_device.h
++++ b/libs/video/rsx_d3d12_device.h
+@@ -5,6 +5,7 @@
+  * software adapters; then the default adapter (D3D12CreateDevice(NULL)); then
+  * WARP (IDXGIFactory4::EnumWarpAdapter, Microsoft's software rasteriser), so
+  * the program still starts on a machine with no D3D12 driver (a VM, a server).
++ * CELLMARK_IGPU switches both renderers to DXGI's minimum-power order.
+  *
+  * RSX_D3D12_WARP: unset = the order above, "1" = WARP only, "0" = never WARP
+  * (no device when the hardware and default adapters fail, as before).
+@@ -104,8 +105,8 @@ static inline int rsx_adapter_line(char* out, size_t n, const char* name, unsign
+
+ #define RSX_MAX_ADAPTERS 16
+
+-/* One "[D3D12] device" line for the device that was created. */
+-static inline void rsx_d3d12_log_device(ID3D12Device* dev, IDXGIFactory4* f,
++/* Log the device that was created and return its software classification. */
++static inline int rsx_d3d12_log_device(ID3D12Device* dev, IDXGIFactory4* f,
+                                         const char* who, const char* how)
+ {
+     char name[256] = "?";
+@@ -152,10 +153,13 @@ static inline void rsx_d3d12_log_device(ID3D12Device* dev, IDXGIFactory4* f,
+     if (FAILED(dev->lpVtbl->CheckFeatureSupport(dev, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm)))
+         sm.HighestShaderModel = (D3D_SHADER_MODEL)0x51;   /* runtimes that predate SM 6 know 5_1 */
+     printf("[D3D12] device (%s, %s): \"%s\" vendor=0x%04X device=0x%04X software=%d VRAM %llu MB "
+-           "max-fl=0x%X binding-tier=%d typed-uav-load-x=%d highest-sm=0x%X (needs: fl 11_0, sm 5.0)\n",
++           "max-fl=0x%X binding-tier=%d typed-uav-load-x=%d highest-sm=0x%X LUID=%08lX:%08lX "
++           "(needs: fl 11_0, sm 5.0)\n",
+            who, how, name, vendor, device, software, vram, have_fl ? (unsigned)fl.MaxSupportedFeatureLevel : 0u,
+            have_o ? (int)o.ResourceBindingTier : -1, have_o ? (int)o.TypedUAVLoadAdditionalFormats : -1,
+-           (unsigned)sm.HighestShaderModel);
++           (unsigned)sm.HighestShaderModel,
++           (unsigned long)luid.HighPart, (unsigned long)luid.LowPart);
++    return software;
+ }
+
+ typedef struct {
+@@ -197,12 +201,11 @@ static inline int rsx_try_create(void* vctx, int which)
+     return 0;
+ }
+
+-/* Create *out by the order at the top of this file. pref orders the adapter
+- * list (DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE normally); on a DXGI without
+- * IDXGIFactory6 the list is EnumAdapters1's order. -> 0 hardware or default
+- * adapter, 1 WARP, -1 no device. */
++/* Create *out by the order at the top of this file. On a DXGI without
++ * IDXGIFactory6 the list is EnumAdapters1's order. Returns 0 for an enumerated
++ * or default adapter, 1 for the EnumWarpAdapter route, -1 for no device. */
+ static inline int rsx_d3d12_create_device(IDXGIFactory4* f, ID3D12Device** out,
+-                                          const char* who, DXGI_GPU_PREFERENCE pref)
++                                          const char* who, int log_adapters)
+ {
+     *out = NULL;
+     int bad = 0;
+@@ -214,9 +217,13 @@ static inline int rsx_d3d12_create_device(IDXGIFactory4* f, ID3D12Device** out,
+     rsx_adapter_info infos[RSX_MAX_ADAPTERS];
+     IDXGIAdapter1* ads[RSX_MAX_ADAPTERS];
+     int n = 0;
++    const DXGI_GPU_PREFERENCE pref = getenv("CELLMARK_IGPU")
++        ? DXGI_GPU_PREFERENCE_MINIMUM_POWER : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
++    const char* enum_route = "DXGI adapter order";
+     if (mode != RSX_WARP_FORCE) {
+         IDXGIFactory6* f6 = NULL;
+         if (FAILED(f->lpVtbl->QueryInterface(f, &IID_IDXGIFactory6, (void**)&f6))) f6 = NULL;
++        if (f6) enum_route = pref == DXGI_GPU_PREFERENCE_MINIMUM_POWER ? "minimum-power adapter" : "high-performance adapter";
+         for (UINT i = 0; n < RSX_MAX_ADAPTERS; i++) {
+             IDXGIAdapter1* ad = NULL;
+             HRESULT hr = f6 ? f6->lpVtbl->EnumAdapterByGpuPreference(f6, i, pref, &IID_IDXGIAdapter1, (void**)&ad)
+@@ -227,6 +234,19 @@ static inline int rsx_d3d12_create_device(IDXGIFactory4* f, ID3D12Device** out,
+             infos[n].vendor = d.VendorId;
+             infos[n].device = d.DeviceId;
+             infos[n].flag_software = (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
++            if (log_adapters && f6) {
++                const int software = rsx_adapter_is_software(infos[n].flag_software,
++                                                            d.VendorId, d.DeviceId);
++                printf("[D3D12] adapter #%d (%s order): %ls vendor=0x%04X device=0x%04X "
++                       "flags=0x%X LUID=%08lX:%08lX VRAM %llu MB%s\n",
++                       n, pref == DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE ?
++                           "high-performance" : "minimum-power",
++                       d.Description, d.VendorId, d.DeviceId, d.Flags,
++                       (unsigned long)d.AdapterLuid.HighPart,
++                       (unsigned long)d.AdapterLuid.LowPart,
++                       (unsigned long long)(d.DedicatedVideoMemory >> 20),
++                       software ? ": software, skipped" : "");
++            }
+             ads[n++] = ad;
+         }
+         if (f6) f6->lpVtbl->Release(f6);
+@@ -240,11 +260,13 @@ static inline int rsx_d3d12_create_device(IDXGIFactory4* f, ID3D12Device** out,
+                mode == RSX_WARP_NEVER ? "; RSX_D3D12_WARP=0 rules out WARP" : "");
+         return -1;
+     }
+-    rsx_d3d12_log_device(*out, f, who,
+-                         which >= 0 ? "adapter by GPU preference"
+-                         : which == RSX_PICK_DEFAULT ? "default adapter"
+-                         : mode == RSX_WARP_FORCE ? "WARP, RSX_D3D12_WARP=1"
+-                         : "WARP, no hardware device");
++    const char* how = which >= 0 ? enum_route
++        : which == RSX_PICK_DEFAULT ? "default adapter"
++        : mode == RSX_WARP_FORCE ? "WARP, RSX_D3D12_WARP=1"
++        : "WARP fallback";
++    const int software = rsx_d3d12_log_device(*out, f, who, how);
++    if (which == RSX_PICK_WARP && software == 0)
++        fprintf(stderr, "[D3D12] WARNING: EnumWarpAdapter returned hardware (%s, %s)\n", who, how);
+     return which == RSX_PICK_WARP ? 1 : 0;
+ }
+ #endif /* _WIN32 */
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 1095ddc..b1e4847 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -15701,11 +15701,9 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     ld_enable_dred();
+     IDXGIFactory4* factory = NULL;
+     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory))) return -1;
+-    /* The high-performance adapter first, then the default one, then WARP
+-     * (rsx_d3d12_device.h); D3D12CreateDevice(NULL) alone is the integrated
+-     * GPU on a dual-GPU laptop. */
+-    if (rsx_d3d12_create_device(factory, &g.dev, "live renderer",
+-                                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) < 0) {
++    /* Use the shared preference and WARP policy (rsx_d3d12_device.h).
++     * CELLMARK_IGPU asks for minimum-power order for an adapter comparison. */
++    if (rsx_d3d12_create_device(factory, &g.dev, "live renderer", 0) < 0) {
+         factory->lpVtbl->Release(factory); return -1;
+     }
+ #if defined(YZ_PERF_PROFILE)

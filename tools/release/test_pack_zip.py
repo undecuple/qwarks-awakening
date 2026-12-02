@@ -100,7 +100,7 @@ def kit_tree(tmp, root):
                       ("port/common/log/kz3_log.c", "/* log */\n"), ("port/patches/0001-x.patch", "--- a\n"),
                       ("port/rc/__pycache__/x.cpython-313.pyc", b"\0junk"), ("data/titles/build_profiles.json", "{}\n"),
                       ("data/titles/tods_spu_config.json", "{}\n"), ("tools/spu/spu_lift.py", "pass\n"),
-                      ("tools/release/firstrun.py", "pass\n"), ("tools/release/firstrun_check.py", "pass\n"),
+                      ("tools/release/firstrun.py", "pass\n"), ("tools/release/firstrun_check.py", "pass\n"), ("tools/release/cpu_check.py", "pass\n"),
                       ("cmake/llvm-mingw.cmake", "# tc\n"), ("cmake/mingw-w64.cmake", "# tc\n")):
         write(os.path.join(root, *rel.split("/")), data)
     tk = os.path.join(tmp, "toolkit")

@@ -40,9 +40,9 @@ in its own PID namespace) and to the process group play started, SIGKILL to what
 Data folders: <data> = $XDG_DATA_HOME/qwarks-awakening (default ~/.local/share/qwarks-awakening); the choice is kept in
 proton.json beside library.json (catalog.py never writes it). Lines on stdout: STATUS {json}, PROGRESS ... pct=P (fetch),
 LOG path=F, STARTED game= pid=, STOPPED game=, EXITED game= code= seconds=, REASON <text>, RESULT ok=0|1 step=S.
-Exit 0 = ok (play: the game ran and exited, whatever its code), 1 = refused or failed, 2 = usage, 130 = fetch stopped.
+Exit 0 = ok, 90 = refused or failed, 91 = usage, 130 = fetch stopped. Direct play reports the observed
+Windows process result on stdout and sends the transcript to stderr. Interactive play reports compatibility output.
 """
-import argparse
 import hashlib
 import json
 import os
@@ -59,9 +59,16 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+GAME_WAITER = os.path.join(HERE, "game-wait.exe")
 sys.path.insert(0, HERE)
-import catalog            # noqa: E402  (play_command: the same launch plan as on Windows)
-import fetch_toolchain as ft  # noqa: E402  (the pinned manifest, safe tar unpacking)
+try:
+    import catalog  # play_command: the same launch plan as on Windows
+    import fetch_toolchain as ft  # the pinned manifest and safe tar unpacking
+except ImportError as ex:
+    if __name__ != "__main__":
+        raise
+    print(f"REASON The launcher could not load a required file ({ex}). Unpack the download again.", file=sys.stderr)
+    sys.exit(90)  # startup failure, including when catalog itself could not be imported
 
 APP = "qwarks-awakening"
 PINNED = "pinned"
@@ -362,7 +369,7 @@ def fetch(library, out=sys.stdout, stop_file=None, url=None, env=None, opener=op
     if not url_ok(src, bool(url)):
         print("REASON The download address is not the runtime's GitHub release.", file=out, flush=True)
         result(False, "download")
-        return 1
+        return catalog.STARTUP_FAILURE
     dest = pinned_dir(env, e)
     if pinned_ready(env, e):
         print(f"REASON {e['version']} is already downloaded.", file=out, flush=True)
@@ -404,14 +411,14 @@ def fetch(library, out=sys.stdout, stop_file=None, url=None, env=None, opener=op
         _rm(part)
         print(f"REASON The download failed ({ex}). Nothing was installed.", file=out, flush=True)
         result(False, "download")
-        return 1
+        return catalog.STARTUP_FAILURE
     got = h.hexdigest()
     if got != e["sha256"]:
         _rm(part)
         print(f"REASON The download is not the pinned {e['version']} (SHA-256 differs); it was deleted and nothing "
               "was installed.", file=out, flush=True)
         result(False, "verify")
-        return 1
+        return catalog.STARTUP_FAILURE
     print(f"PROGRESS step=2/2 name=unpack done=0 total=1 elapsed={int(time.monotonic() - t0)} pct=90.0",
           file=out, flush=True)
     try:
@@ -425,7 +432,7 @@ def fetch(library, out=sys.stdout, stop_file=None, url=None, env=None, opener=op
     except (OSError, ValueError) as ex:
         print(f"REASON Unpacking failed ({ex}).", file=out, flush=True)
         result(False, "unpack")
-        return 1
+        return catalog.STARTUP_FAILURE
     finally:
         _rm(part)
     p = read_prefs(library)
@@ -523,17 +530,19 @@ def launch(library, gid, data=None, env=None):
     e = {k: wine_path(v) for k, v in add_env.items() if k in PATH_ENV}
     if "PS3_HDD0_ROOT" not in e and not unofficial:   # saves outside the prefix, so a prefix can be deleted without losing them
         e["PS3_HDD0_ROOT"] = wine_path(os.path.join(root, "saves", gid, "dev_hdd0"))
+    game_args = [exe] + [wine_path(x) for x in rest]
     if mode == "umu":
         e.update(WINEPREFIX=prefix, PROTONPATH=proton, GAMEID="0", PROTONFIXES_DISABLE="1",
                  PROTON_VERB="waitforexitandrun", STORE="none")
-        argv = [umu, exe] + [wine_path(x) for x in rest]
+        runner = [umu]
     else:
         # app id 0 as umu sets it: GE-Proton's protonfixes otherwise reads a Steam app id from the prefix path and
         # stops when there is none (first walk, 2026-11-16); its game fixes are for Steam titles, so they stay off
         e.update(STEAM_COMPAT_DATA_PATH=prefix, STEAM_COMPAT_CLIENT_INSTALL_PATH=os.path.join(root, "steam"),
                  STEAM_COMPAT_APP_ID="0", SteamAppId="0", SteamGameId="0", PROTONFIXES_DISABLE="1")
-        argv = wrapper + [os.path.join(proton, "proton"), "waitforexitandrun", exe] + [wine_path(x) for x in rest]
-    return {"argv": argv, "env": e, "cwd": cwd, "prefix": prefix, "proton": proton, "mode": mode,
+        runner = wrapper + [os.path.join(proton, "proton"), "waitforexitandrun"]
+    return {"argv": runner + game_args, "runner": runner, "game_args": game_args,
+            "env": e, "cwd": cwd, "prefix": prefix, "proton": proton, "mode": mode,
             "wrapper": wrapper, "warnings": warnings, "settings": data or config_root(env), "exe_dir": cwd,
             "unofficial": unofficial}
 
@@ -642,12 +651,33 @@ def game_log_header(gid, game_logs, unofficial=False):
             "fontconfig warnings or ProtonFixes lines are normal there.\n")
 
 
-def play(library, gid, data=None, stop_file=None, out=sys.stdout, env=None, popen=subprocess.Popen):
+def play(library, gid, data=None, stop_file=None, out=sys.stdout, env=None, popen=subprocess.Popen,
+         exit_with_game=False, result_out=None):
     try:
         L = launch(library, gid, data, env)
+        if exit_with_game:
+            if not os.path.isfile(GAME_WAITER):
+                raise Error("The launcher is missing the game start helper. Unpack the download again.")
+            # The compatibility container already sees the prefix. Stage the helper there so it
+            # can also be started from an AppImage whose launcher files live on a separate mount.
+            with tempfile.TemporaryDirectory(prefix=".launcher-play-", dir=L["prefix"]) as private:
+                waiter = shutil.copy2(GAME_WAITER, os.path.join(private, "game-wait.exe"))
+                result_file = os.path.join(private, "status")
+                exe = wine_path(L["game_args"][0])
+                command = subprocess.list2cmdline([exe, *L["game_args"][1:]])
+                L["argv"] = L["runner"] + [waiter, wine_path(result_file), exe, wine_path(L["cwd"]), command]
+                # umu normally uses the first executable's folder to locate the game drive.
+                if L["mode"] == "umu":
+                    full = os.environ if env is None else env
+                    L["env"]["STEAM_COMPAT_INSTALL_PATH"] = full.get("STEAM_COMPAT_INSTALL_PATH") or L["cwd"]
+                return run_game(L, gid, stop_file, out, env, popen, result_file, result_out)
     except Error as ex:
         print(f"REASON {ex}", file=out, flush=True)
-        return 1
+        return catalog.STARTUP_FAILURE
+    return run_game(L, gid, stop_file, out, env, popen)
+
+
+def run_game(L, gid, stop_file, out, env, popen, result_file=None, result_out=None):
     for w in L["warnings"]:
         print(w, file=out, flush=True)
     try:
@@ -655,7 +685,7 @@ def play(library, gid, data=None, stop_file=None, out=sys.stdout, env=None, pope
             bridge_settings(L["exe_dir"], gid, L["settings"])
     except (Error, OSError) as ex:
         print(f"REASON {ex}", file=out, flush=True)
-        return 1
+        return catalog.STARTUP_FAILURE
     root = data_root(env)
     logfile = os.path.join(real_dir(os.path.join(root, "logs")), "proton-" + gid + ".log")
     full = dict(os.environ if env is None else env)
@@ -675,7 +705,7 @@ def play(library, gid, data=None, stop_file=None, out=sys.stdout, env=None, pope
                   start_new_session=True)
     except OSError as ex:
         print(f"REASON Proton could not be started ({ex}).", file=out, flush=True)
-        return 1
+        return catalog.STARTUP_FAILURE
     state = {"pid": p.pid, "ticks": _start_ticks(p.pid), "proton": L["proton"], "prefix": L["prefix"],
              "wrapper": L["wrapper"], "game": gid}
     rf = run_file(gid, env)
@@ -683,7 +713,8 @@ def play(library, gid, data=None, stop_file=None, out=sys.stdout, env=None, pope
     with open(rf, "w", encoding="utf-8") as f:
         json.dump(state, f)
     t0 = time.monotonic()
-    print(f"STARTED game={gid} pid={p.pid}", file=out, flush=True)
+    if result_file is None:
+        print(f"STARTED game={gid} pid={p.pid}", file=out, flush=True)
     stopped = threading.Event()
     done = threading.Event()
 
@@ -717,8 +748,22 @@ def play(library, gid, data=None, stop_file=None, out=sys.stdout, env=None, pope
             _rm(stop_file)
     if stopped.is_set():
         print(f"STOPPED game={gid}", file=out, flush=True)
+    if result_file is not None:
+        # The Linux command's wait result belongs to the compatibility layer. Only the Windows
+        # process owner can distinguish a failed start and recover the full game exit code.
+        try:
+            with open(result_file, "rb") as f:
+                result = f.read(10)
+        except FileNotFoundError:
+            result = b""
+        if not re.fullmatch(rb"[0-9a-f]{8}\n", result):
+            status = f"signal {-rc}" if rc < 0 else f"exit code {rc}"
+            print(f"REASON No game exit was observed. The compatibility program ended with {status}.",
+                  file=out, flush=True)
+            return catalog.STARTUP_FAILURE
+        rc = int(result, 16)
     print(f"EXITED game={gid} code={rc} seconds={int(time.monotonic() - t0)}", file=out, flush=True)
-    return 0
+    return catalog.game_status(gid, rc, result_out) if result_file is not None else 0
 
 
 def stop(gid, env=None, out=sys.stdout):
@@ -728,7 +773,7 @@ def stop(gid, env=None, out=sys.stdout):
             state = json.load(f)
     except (OSError, ValueError):
         print("REASON That game is not running from this launcher.", file=out, flush=True)
-        return 1
+        return catalog.STARTUP_FAILURE
     kill_game(state, env)
     _rm(run_file(gid, env))
     print(f"STOPPED game={gid}", file=out, flush=True)
@@ -737,7 +782,7 @@ def stop(gid, env=None, out=sys.stdout):
 
 # ------------------------------------------------------------------------------------------------------- CLI
 def main(argv=None, out=sys.stdout):
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = catalog.LauncherArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("get", "select", "add", "umu", "fetch", "plan", "play", "stop"):
         s = sub.add_parser(name)
@@ -754,18 +799,21 @@ def main(argv=None, out=sys.stdout):
             s.add_argument("--data")
         if name in ("play", "fetch"):
             s.add_argument("--stop-file")
+        if name == "play":
+            s.add_argument("--exit-with-game", action="store_true", help="return the game's exit status after reporting it")
         if name == "fetch":
             s.add_argument("--allow-local", metavar="URL", help="tests: a file:// URL instead of the release")
     a = ap.parse_args(argv)
     if not sys.platform.startswith("linux") and os.environ.get("RC_PROTON_ANY_OS") != "1":
         print("REASON Proton is for Linux; on Windows the launcher starts the game directly.", file=out, flush=True)
-        return 2
+        return catalog.BAD_OPTIONS
     lib = os.path.abspath(os.path.expanduser(a.library))
     try:
         if a.cmd == "fetch":
             return fetch(lib, out, a.stop_file, a.allow_local)
         if a.cmd == "play":
-            return play(lib, a.game, a.data, a.stop_file, out)
+            return play(lib, a.game, a.data, a.stop_file, sys.stderr if a.exit_with_game else out,
+                        exit_with_game=a.exit_with_game, result_out=out if a.exit_with_game else None)
         if a.cmd == "stop":
             return stop(a.game, out=out)
         if a.cmd == "plan":
@@ -781,9 +829,9 @@ def main(argv=None, out=sys.stdout):
             print("STATUS " + json.dumps({"selected": PINNED, "ready": False, "versions": [], "error": str(ex)}),
                   file=out, flush=True)
             return 0
-        print(f"REASON {ex}", file=out, flush=True)
-        return 1
+        print(f"REASON {ex}", file=sys.stderr if a.cmd == "play" and a.exit_with_game else out, flush=True)
+        return catalog.STARTUP_FAILURE
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(catalog.launcher_cli(main))

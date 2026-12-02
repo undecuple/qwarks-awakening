@@ -1,0 +1,302 @@
+R&C patch 7131 (2026-11-30): the SPURS stuck watcher reports a run by lack of progress, and does not sleep to sample.
+
+Problem: KZ3's watcher (patches 1013/1042/1047, libs/spurs/cellSpurs.c spurs_watch_thread) printed [spurs-stuck] for
+every policy-module run that had not returned for SPURS_STUCK_MS (3 s), again every 5 s. Insomniac's ig job kernel
+(igPm, wid 2 of the "ig" instance in A4O, Nexus, FFA, ACiT) never returns by design: it owns its SPU and, with no job,
+parks in `rdch SPU_RdEventStat` waiting for a write to its own lock line (pc 0x3F750, evmask 0x400; SPU
+notes, 2026-11-18). So the five ig kernel threads were reported for the whole run: 4265 lines, 2.33 MB of
+the 5.3 MB log of a scripted Luminopolis run from a save (2026-11-26; 44 %), and the sweep had to whitelist the line. Each report
+also sampled every lane of the workload 100 x 1 ms (Sleep(1)), so the watcher's pass (the stall scan hook and the
+curcont checks of every instance) waited ~0.5 s behind each report, about half of every 5 s. A status-only skip would
+be wrong: 19 % of the sampled lanes were running jobs.
+
+Fix:
+- runtime/spu/spu_wait_state.h (new): whether a lane owes work, from its context only (pure reads, no event raise, no
+  wake): DONE = back at exitToKernel; IDLE = parked in a blocking channel read (status WAITING_CHANNEL) with no input
+  for that read (the spu_ch_ready predicate without side effects: mailbox / SNR count, event & mask, or a reserved
+  line that changed since GETLLAR) and no framed job call open (call_frame, patch 7099); ACTIVE = anything else
+  (running, stopped, waiting inside a job, parked with its input already there).
+- spu_context.h / spu_channels.c spu_ch_wait: ch_wait_ch = the channel a parked read waits on; ch_wake_n counts parked
+  reads that then completed (input from another processor arrived and was taken). Own thread writes, watcher reads.
+- cellSpurs.c spurs_stuck_scan (one call per instance per watcher pass, replaces the inline loop): per lane of each
+  run in progress (lane kt for the per-SPU kernel of patch 1074, lanes 0..contention-1 for KZ3_SPURS_KERNEL=0), a
+  lane that is not ACTIVE or whose ch_wake_n changed has progressed; otherwise it gets one pc sample. A run is
+  reported once a lane has gone SPURS_STUCK_MS without progress (re-report every 5 s as before). The line keeps its
+  prefix ("... PM run not returned for N ms", tools/level_sweep.py matches it) and adds ", no progress for N ms (lane
+  L: why)"; each lane line adds wakes=, active/idle/done and the reason. From the watcher the pc histogram is the
+  per-pass samples since the lane's last progress; kz3_spurs_dump_runs (the fiber stall report, its own thread) still
+  samples live.
+A lane that spins without ever blocking has no progress signal and is reported as before (unchanged for KZ3, where
+channel reads do not block). Kernels lifted without --framed-bisl (no call_frame) show a wait inside a job as idle.
+
+Test: port/rc/tests/run_spurs_stuck_progress_test.sh (the real watcher thread on synthetic state): idle ig lanes and a
+busy lane not reported; a missed wake, a changed reserved line, the MachStat stop-0 trap (0x1714) and the ig lock-bit
+wait inside a job reported; largest pass gap < 250 ms. Without this patch: 6 of 8 checks fail (1 pass in 1.5 s).
+
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2412,16 +2412,23 @@
+ /* The jm wait-loop classifier lives in the port (port/spu/kz3_fiber_stall.c); weak so the runtime links without it. */
+ extern int kz3_jm_pc_class(uint32_t pc) __attribute__((weak));
+ extern const char* kz3_jm_pc_class_name(int cls) __attribute__((weak));
+-static void kz3_spurs_report_stuck_run(int j, int kt, u32 rw, u64 d, const char* tag)
++/* R&C patch 7131: the watcher's view of one lane of a run in progress (spurs_stuck_scan): the run it belongs to, when
++ * the lane last owed no work or made progress (ok_ms), its parked-read completions at that moment (wake_n), and one
++ * pc sample per watcher pass since then (the report's histogram; the watcher no longer sleeps to sample). */
++#include "../../runtime/spu/spu_wait_state.h"
++typedef struct { u64 t0, ok_ms; u32 wid, wake_n, pcs[8], cnt[8]; } rc_lane_watch;
++static rc_lane_watch s_rc_lw[MAX_SPURS_INST][KZ3_KT_MAX][6];
++/* why: NULL = sample the lanes live (100 x 1 ms each; not on the watcher thread), else the watcher's reason text. */
++static void kz3_spurs_report_stuck_run(int j, int kt, u32 rw, u64 d, const char* tag, const char* why)
+ {
+     extern void* spu_pm_ctx_peek(uint32_t wid, uint32_t spu_num);
+     extern void spu_pm_ctx_describe(void* ctx, char* out, int n);
+     char busy[80] = ""; int bo = 0;
+     for (u32 w = 0; w < CELL_SPURS_MAX_WORKLOAD; w++)
+         if (s_wkl_busy[w]) bo += snprintf(busy + bo, sizeof busy - bo, " %u", w);
+-    fprintf(stderr, "%s \"%s\" kernel thread %d wid=%u PM run not returned for %llu ms%s; busy claims:%s\n", tag,
++    fprintf(stderr, "%s \"%s\" kernel thread %d wid=%u PM run not returned for %llu ms%s%s; busy claims:%s\n", tag,
+             s_inst[j].prefix, kt, rw, (unsigned long long)d, s_run_join[j][kt] ? " (lane 0 returned, joining the lanes)" : "",
+-            bo ? busy : " none");
++            why ? why : "", bo ? busy : " none");
+     for (u32 sn = 0; sn < 6; sn++) {
+         void* cx = spu_pm_ctx_peek(rw, sn);
+         if (!cx) continue;
+@@ -2429,6 +2436,16 @@
+         spu_pm_ctx_describe(cx, b, sizeof b);
+         spu_pm_ctx_describe_resv(cx, r, sizeof r);
+         u32 pcs[8] = {0}, cnt[8] = {0};
++        /* R&C patch 7131: from the watcher (why != NULL) the pcs are its per-pass samples of this lane since the lane's
++         * last progress, else the pc now. The 100 x 1 ms sampling held the watcher 100 ms per lane per report, so the
++         * stall scan and the curcont checks of every instance waited behind it. Other callers (the fiber stall
++         * report, on its own thread) still sample live. */
++        const rc_lane_watch* lw = why ? &s_rc_lw[j][kt & 7][sn] : NULL;
++        if (lw && lw->t0 == s_run_t0[j][kt] && lw->wid == rw && lw->cnt[0]) {
++            memcpy(pcs, lw->pcs, sizeof pcs); memcpy(cnt, lw->cnt, sizeof cnt);
++        } else if (why) {
++            pcs[0] = spu_pm_ctx_pc(cx); cnt[0] = 1;
++        } else
+         for (int k = 0; k < 100; k++) {
+             u32 pc = spu_pm_ctx_pc(cx); int m;
+             for (m = 0; m < 8 && cnt[m] && pcs[m] != pc; m++) ;
+@@ -2440,7 +2457,10 @@
+             const char* cl = (kz3_jm_pc_class && kz3_jm_pc_class_name && !((spu_context*)cx)->resident_ovl) ? kz3_jm_pc_class_name(kz3_jm_pc_class(pcs[m])) : "";
+             ho += snprintf(h + ho, sizeof h - ho, " 0x%05X:%u%s%s%s", pcs[m], cnt[m], *cl ? " (" : "", cl, *cl ? ")" : "");
+         }
+-        fprintf(stderr, "%s   lane %u: %s %s pcs:%s\n", tag, sn, b, r, h);
++        const char* lwhy; const int ls = spu_lane_state((const spu_context*)cx, &lwhy);   /* R&C patch 7131 */
++        fprintf(stderr, "%s   lane %u: %s %s wakes=%u %s (%s) pcs:%s\n", tag, sn, b, r,
++                __atomic_load_n(&((const spu_context*)cx)->ch_wake_n, __ATOMIC_RELAXED),
++                ls == SPU_LANE_ACTIVE ? "active" : ls == SPU_LANE_IDLE ? "idle" : "done", lwhy, h);
+     }
+     fflush(stderr);
+ }
+@@ -2456,7 +2476,7 @@
+             u64 t0 = s_run_t0[j][kt];
+             if (!t0) continue;
+             n++;
+-            kz3_spurs_report_stuck_run(j, kt, s_run_wid[j][kt], kz3_spurs_elapsed_ms(now, t0), tag);
++            kz3_spurs_report_stuck_run(j, kt, s_run_wid[j][kt], kz3_spurs_elapsed_ms(now, t0), tag, NULL);
+         }
+     }
+     if (!n) {
+@@ -2487,6 +2507,62 @@
+     return o;
+ }
+ 
++/* R&C patch 7131: [spurs-stuck] by lack of progress, not by run length. One watcher pass over instance j at time
++ * now: every lane of every run in progress is classified (spu_wait_state.h). A lane that owes no work (back at the
++ * kernel, or parked in a channel read with no input and no job open), or whose parked reads completed since the last
++ * pass (ch_wake_n), has made progress; otherwise it gets one pc sample. A run is reported, at most every 5 s as
++ * before, once one of its lanes has gone sm ms without progress (from the run's start when the pass after the first
++ * one that saw the run finds none). The lanes of a run: the per-SPU kernel (patch 1074, the default) runs lane kt
++ * on kernel thread kt; the old poll kernel (KZ3_SPURS_KERNEL=0) runs lanes 0..contention-1 from one thread. Nothing
++ * here sleeps or waits. */
++static void spurs_stuck_scan(int j, u64 now, int sm)
++{
++    extern void* spu_pm_ctx_peek(uint32_t wid, uint32_t spu_num);
++    const u32 ea = s_inst[j].ea;
++    for (int kt = 0; kt < KZ3_KT_MAX; kt++) {
++        const u64 t0 = s_run_t0[j][kt];
++        const u32 rw = s_run_wid[j][kt];
++        if (!t0) continue;
++        u32 l0 = (u32)kt, l1 = (u32)kt + 1;
++        if (kz3_kern_old()) {
++            const u8 c = rw < 16 ? *(vm_base + ea + SPURS_WKL_CURCONT + rw) : 1;
++            l0 = 0; l1 = c < 1 ? 1 : c > 6 ? 6 : c;
++        }
++        u64 worst = 0; int worst_sn = -1; const char* worst_why = "";
++        for (u32 sn = l0; sn < l1 && sn < 6; sn++) {
++            rc_lane_watch* w = &s_rc_lw[j][kt][sn];
++            const spu_context* cx = (const spu_context*)spu_pm_ctx_peek(rw, sn);
++            const u32 wn = cx ? __atomic_load_n(&cx->ch_wake_n, __ATOMIC_RELAXED) : 0;
++            if (w->t0 != t0 || w->wid != rw) {   /* a run not seen before: its first sample; judged from the next pass */
++                memset(w, 0, sizeof *w);
++                w->t0 = t0; w->wid = rw; w->ok_ms = t0; w->wake_n = wn;
++                continue;
++            }
++            if (!cx) { w->ok_ms = now; continue; }   /* the run has not made this lane's context yet */
++            const char* why;
++            const int st = spu_lane_state(cx, &why);
++            if (st != SPU_LANE_ACTIVE || wn != w->wake_n) {
++                w->ok_ms = now; w->wake_n = wn;
++                memset(w->pcs, 0, sizeof w->pcs); memset(w->cnt, 0, sizeof w->cnt);
++                continue;
++            }
++            const u32 pc = spu_pm_ctx_pc((void*)cx);
++            int m;
++            for (m = 0; m < 8 && w->cnt[m] && w->pcs[m] != pc; m++) ;
++            if (m < 8) { w->pcs[m] = pc; w->cnt[m]++; }
++            const u64 np = kz3_spurs_elapsed_ms(now, w->ok_ms);
++            if (worst_sn < 0 || np > worst) { worst = np; worst_sn = (int)sn; worst_why = why; }
++        }
++        if (worst_sn >= 0 && worst >= (u64)sm && now - s_run_rep[j][kt] >= 5000) {
++            char why[160];
++            snprintf(why, sizeof why, ", no progress for %llu ms (lane %d: %s)", (unsigned long long)worst, worst_sn,
++                     worst_why);
++            s_run_rep[j][kt] = now;
++            kz3_spurs_report_stuck_run(j, kt, rw, kz3_spurs_elapsed_ms(now, t0), "[spurs-stuck]", why);
++        }
++    }
++}
++
+ /* KZ3 patch 1081: the stall diagnostic's scan (port/spu/kz3_stall_diag.c, KZ3_STALL_DIAG=1), once per watcher pass. */
+ void (*g_kz3_stall_scan)(unsigned long long now_ms) = 0;
+ static DWORD WINAPI spurs_watch_thread(LPVOID p)
+@@ -2505,17 +2581,9 @@
+             u32 ea = s_inst[j].ea;
+             if (!ea) continue;
+             u64 now = GetTickCount64();   /* patch 1042: per instance, after t0 (was once per pass, before the loop) */
+-            /* KZ3 patch 1047: every kernel thread of the instance, every lane of the stuck workload. */
+-            for (int kt = 0; kt < KZ3_KT_MAX; kt++) {
+-                u64 t0 = s_run_t0[j][kt];
+-                u32 rw = s_run_wid[j][kt];
+-                if (!t0) continue;
+-                u64 d = kz3_spurs_elapsed_ms(now, t0);
+-                if (d >= (u64)sm && now - s_run_rep[j][kt] >= 5000) {
+-                    s_run_rep[j][kt] = now;
+-                    kz3_spurs_report_stuck_run(j, kt, rw, d, "[spurs-stuck]");
+-                }
+-            }
++            /* KZ3 patch 1047: every kernel thread of the instance, every lane of the stuck workload.
++             * R&C patch 7131: stuck = no progress (spurs_stuck_scan), not "PM run not returned for SPURS_STUCK_MS". */
++            spurs_stuck_scan(j, now, sm);
+             /* KZ3 patch 1049: ReadyCount import calls and instance-byte changes, every 10 s. */
+             if (j == 0 && now - s_kz3_ready_rep >= 10000) {
+                 char line[400]; int o = 0; long tot[3] = {0, 0, 0}, chg[3] = {0, 0, 0};
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1542,6 +1542,7 @@
+                 ctx->spu_id, ctx->pc & SPU_LS_MASK, op, channel,
+                 ctx->event_status, ctx->event_mask); }
+ 
++    __atomic_store_n(&ctx->ch_wait_ch, channel, __ATOMIC_RELAXED);   /* R&C patch 7131: what it parks on (spu_wait_state.h) */
+     ctx->status = SPU_STATUS_WAITING_CHANNEL;
+     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
+     {
+@@ -1575,6 +1576,8 @@
+     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
+     if (ft_t0) spu_ft_wait_span(ctx, channel, ft_t0);
+     ctx->status = SPU_STATUS_RUNNING;
++    /* R&C patch 7131: the parked read got its input: progress for the SPURS stuck watcher (cellSpurs.c). */
++    __atomic_store_n(&ctx->ch_wake_n, ctx->ch_wake_n + 1u, __ATOMIC_RELAXED);
+ }
+ 
+ /* ===========================================================================
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -498,6 +498,13 @@
+      * top level. A direct indirect hop to this address is left to the drain, which returns there. */
+     uint32_t hop_ret_pc;
+ 
++    /* R&C patch 7131: what a blocking channel read waits on, for the SPURS stuck watcher (spu_wait_state.h).
++     * ch_wait_ch = the channel of the read now parked (valid while status == SPU_STATUS_WAITING_CHANNEL);
++     * ch_wake_n = blocking reads that parked and then completed (another processor gave this SPU input).
++     * Written by the context's own thread only, read racy by the watcher. */
++    uint32_t ch_wait_ch;
++    uint32_t ch_wake_n;
++
+     /* KZ3 patch 1124 (upstream #481, adapted): the dispatch cache of spu_lifted_lookup (spu_channels.c). Upstream
+      * keeps it in a per-host-thread array keyed by a context id; here it lives in the context (patch 1017's rule:
+      * MinGW's emulated TLS makes every thread-local read a call), so no context id is needed: spu_context_init
+diff --git a/runtime/spu/spu_wait_state.h b/runtime/spu/spu_wait_state.h
+new file mode 100644
+--- /dev/null
++++ b/runtime/spu/spu_wait_state.h
+@@ -0,0 +1,73 @@
++/* spu_wait_state.h -- R&C patch 7131: does an SPU lane owe work right now? (the SPURS stuck watcher, cellSpurs.c)
++ *
++ * The watcher used to call a policy-module run stuck when it had not returned for SPURS_STUCK_MS. A resident kernel
++ * never returns by design: Insomniac's ig job kernel (igPm, wid 2 of the "ig" instance in A4O, Nexus, FFA, ACiT) owns
++ * its SPU and, with no job, parks in `rdch SPU_RdEventStat` waiting for a write to its own lock line (pc 0x3F750,
++ * evmask 0x400, a reservation on 0x40020880 + 0x80 * lane; docs/in-progress/reports/SPU notes.md, pass 2026-11-18 c,
++ * point 1). The same wait exists on hardware: the SPU sleeps until the PPU posts work. So the watcher printed the
++ * five idle ig lanes every 5 s for the whole run (44 % of a 5.3 MB A4O log) and each report sampled every lane for
++ * 100 ms, holding up its own pass.
++ *
++ * A lane owes no work when it is
++ *   - back at the kernel (pc == exitToKernel): its part of the run is over, or
++ *   - parked in a blocking channel read with no input for that read and no job open on it: an SPU waiting for
++ *     another processor to give it something. "No job open" = no framed job call (call_frame, patch 7099: the ig
++ *     kernel's bisl into a job); a job that waits forever inside itself (the A4O ig lock-line wait of 2026-11-18,
++ *     two job lanes in GETLLAR loops at 0x00890 / 0x0F8A0) still owes its job.
++ * Anything else is active: running, stopped (the WWS MachStat `stop 0` trap at 0x1714, status 0x2), waiting inside
++ * a job, or parked with its input already there (a wake that did not arrive). An active lane progresses when one of
++ * its parked reads completes (ch_wake_n, spu_channels.c spu_ch_wait): input from another processor arrived and was
++ * taken. A lane that spins without ever blocking shows no progress and is reported as before.
++ *
++ * Every function here only reads: no event raise, no wake, no lock. The watcher thread calls them on other threads'
++ * contexts, so the reads are racy by design (a torn value at most misclassifies one 50 ms pass). */
++#ifndef SPU_WAIT_STATE_H
++#define SPU_WAIT_STATE_H
++#include "spu_context.h"
++#include <string.h>
++
++#define SPU_WAIT_STATE_7131 1
++
++enum { SPU_LANE_IDLE = 0, SPU_LANE_DONE = 1, SPU_LANE_ACTIVE = 2 };
++
++static inline uint32_t spu_ws_load32(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
++
++/* The read parked on would complete now (the predicate of spu_channels.c spu_ch_ready, without its side effects:
++ * the lost-reservation test compares the line with the GETLLAR snapshot instead of raising the event). */
++static inline int spu_wait_input_pending(const spu_context* c)
++{
++    extern uint8_t* vm_base;
++    switch (spu_ws_load32(&c->ch_wait_ch)) {
++    case SPU_RdInMbox:     return __atomic_load_n(&c->rcv_evt_n, __ATOMIC_RELAXED) != 0 ||
++                                  spu_ws_load32(&c->ch_in_mbox.count) != 0;
++    case SPU_RdSigNotify1: return spu_ws_load32(&c->ch_sig_notify[0].count) != 0;
++    case SPU_RdSigNotify2: return spu_ws_load32(&c->ch_sig_notify[1].count) != 0;
++    case SPU_RdEventStat: {
++        const uint32_t mask = spu_ws_load32(&c->event_mask);
++        if (spu_event_load(c) & mask) return 1;
++        const uint32_t ea = spu_ws_load32(&c->resv_ea);
++        return (mask & 0x400u) && __atomic_load_n(&c->resv_valid, __ATOMIC_RELAXED) && ea && vm_base &&
++               memcmp(vm_base + ea, c->resv_line, 128) != 0;
++    }
++    default:               return 1;   /* not a blocking read: treat as not idle */
++    }
++}
++
++/* SPU_LANE_DONE / SPU_LANE_IDLE / SPU_LANE_ACTIVE (see the top of the file); *why = a short reason for the report. */
++static inline int spu_lane_state(const spu_context* c, const char** why)
++{
++    const char* w;
++    int s;
++    const uint32_t st = spu_ws_load32(&c->status), pc = spu_ws_load32(&c->pc) & SPU_LS_MASK;
++    if (pc == SPURS_PM_EXIT_TO_KERNEL_LS)               { s = SPU_LANE_DONE;   w = "returned to the kernel"; }
++    else if (st != SPU_STATUS_WAITING_CHANNEL)          { s = SPU_LANE_ACTIVE; w = st == SPU_STATUS_RUNNING ? "running" :
++                                                                                  (st & SPU_STATUS_STOPPED_BY_STOP) ? "stopped (stop)" :
++                                                                                  (st & SPU_STATUS_STOPPED_BY_HALT) ? "stopped (halt)" : "not running"; }
++    else if (__atomic_load_n(&c->call_frame, __ATOMIC_RELAXED)) { s = SPU_LANE_ACTIVE; w = "channel wait inside a job"; }
++    else if (spu_wait_input_pending(c))                 { s = SPU_LANE_ACTIVE; w = "channel wait with its input pending"; }
++    else                                                { s = SPU_LANE_IDLE;   w = "parked, no input, no job"; }
++    if (why) *why = w;
++    return s;
++}
++
++#endif /* SPU_WAIT_STATE_H */

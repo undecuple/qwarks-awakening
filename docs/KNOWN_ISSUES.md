@@ -30,6 +30,17 @@ Some antivirus programs flag new programs that have no signature. Compare the fi
 The installer and the programs are built for Windows 10 and 11. Every run so far was
 under Proton on Linux, the launcher's included.
 
+### Exit code 3 on Linux with a headless X server
+
+On a bare X server without GLX, such as headless Xvfb, the NVIDIA Vulkan driver can crash while creating the
+swap chain (the images used to display the game). Wine then ends the game with exit code 3. This was measured
+on a second test PC on 2026-11-26: GeForce RTX 2060, NVIDIA driver 620.70, CachyOS, GE-Proton11-7.
+
+A normal desktop using Xorg, XWayland or gamescope with GLX available is not affected by this missing-GLX problem.
+For headless use, give the X server a GL driver; for example, set `LIBGL_DRIVERS_PATH` to Mesa's `dri` folder
+when starting the X server. Exit code 3 has other causes too; see the README's
+[troubleshooting table](../README.md#if-something-goes-wrong) and check the last game log lines.
+
 ## All games
 
 ### Sound barely checked
@@ -99,6 +110,12 @@ below the menu's box, and QUIT TO MAIN MENU loads the last save again.
 
 None of the other games is playable yet. Each one's furthest point and where it stops are in the README's status
 table and in [CHANGELOG.md](../CHANGELOG.md).
+
+### *All 4 One*: a dark smear and violet glass in location 1
+
+In location 1, Aldaros Plains (crumbler), a dark smear shows near the hero and the glass in the light shaft is dark
+violet. The PS3 and the RPCS3 emulator show neither. Seen in scripted runs from a save (2026-11-25 to 2026-12-01), on
+the main test PC and on a laptop with a GeForce GTX 1050; the cause is not found yet.
 
 ### *All 4 One*: the characters fall through the floor
 

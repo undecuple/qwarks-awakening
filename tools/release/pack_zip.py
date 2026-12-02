@@ -38,7 +38,7 @@ The bare launcher zip (names.launcher_zip_name(version), every entry under names
 
 The full build zip (names.build_zip_name(version), under names.build_zip_top(version)/) = the same files (its own
 README.txt) + the build kit + kit.json:
-  port/, data/titles/ (the rest), tools/spu/, tools/release/firstrun.py, firstrun_check.py, cmake/*.cmake
+  port/, data/titles/ (the rest), tools/spu/, tools/release/firstrun.py, firstrun_check.py, cpu_check.py, cmake/*.cmake
                                           this release's source subset that firstrun.py builds from
   cmake/release-ident.txt                 the version and the public commit (--commit, else $GITHUB_SHA) the game's
                                           log header names (cmake/rc_build_ident.cmake)
@@ -87,7 +87,7 @@ PYTHON_NEEDS = ("python.exe", "pythonw.exe", "LICENSE.txt")
 PYTHON_STDLIB = re.compile(r"python3\d*\.zip", re.I)        # the embeddable package's zipped standard library
 # the build kit's part of the source tree: folders (every file below, minus SKIP) and single files
 KIT_TREE = ("port", "data/titles", "tools/spu", "cmake")
-KIT_FILES = ("tools/release/firstrun.py", "tools/release/firstrun_check.py")
+KIT_FILES = ("tools/release/firstrun.py", "tools/release/firstrun_check.py", "tools/release/cpu_check.py")
 SKIP_DIRS = {".git", "__pycache__", ".firstrun"}
 SKIP_FILES = re.compile(r".*\.(pyc|pyo)$|\.DS_Store$", re.I)
 TOOLKIT_NEEDS = ("CMakeLists.txt", "tools/ppu_lifter.py", "tools/ppu_loader.py", ".rc-patchset", "LICENSE")

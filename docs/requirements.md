@@ -23,7 +23,7 @@ a promise of a playable game.
 | **Controller** | A gamepad | Tested with a DualShock 4, read through SDL3. Keyboard: default keys for every pad button, played by hand on *Tools of Destruction* (2026-11-03). Mouse look: opt-in, checked only in scripted runs |
 | **RAM** | 16 GB or more to build | Each lifted source chunk can take 1 to 2 GB to compile; the build script picks the number of parallel jobs from free memory. Memory needed to play: not measured |
 | **Disk** | The game dump plus several GB for the lifted sources and build | Exact figures: not measured |
-| **CPU** | x86-64 | Figures for playing: not measured |
+| **CPU** | x86-64 with SSE4.1 for every game | If SSE4.1 is missing, the Windows program shows a processor warning and exits with code 3 before opening the game log. Gameplay performance has yet to be measured. |
 
 **Frame rate.** One hand-play session on the setup in the GPU row averaged about 37 frames per second over 147 seconds
 on the planet Fastoon, fights included. Scripted runs: not measured on that build. Minimum and recommended hardware for

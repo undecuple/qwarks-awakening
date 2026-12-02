@@ -49,6 +49,9 @@ FAKE_PROTON = """#!/bin/sh
 echo "proton: starting $3"
 # like Wine: a process in its own session (out of the process group's reach) that keeps the output pipe open
 if [ "$FAKE_PROTON_MODE" = sleep ]; then setsid sleep 61 & sleep 60 & wait; fi
+if [ "$FAKE_NO_START" = signal ]; then kill -TERM "$$"; fi
+if [ -n "$FAKE_NO_START" ]; then echo "GAME_RESULT game=tods kind=exit code=0"; exit "$FAKE_NO_START"; fi
+if [ -n "$FAKE_GAME_STATUS" ]; then shift; exec "$@"; fi
 exit 3
 """
 FAKE_WINESERVER = """#!/bin/sh
@@ -56,6 +59,7 @@ echo "$WINEPREFIX $*" >> "$FAKE_WS_RECORD"
 """
 FAKE_UMU = """#!/bin/sh
 { printf '%s\\n' "$@"; echo "--env"; env | grep -E '^(STEAM_COMPAT_|PS3_|WINEPREFIX|PROTONPATH|GAMEID|PROTON_VERB)' | sort; } > "$FAKE_RECORD"
+if [ -n "$FAKE_GAME_STATUS" ]; then exec "$@"; fi
 exit 0
 """
 
@@ -162,12 +166,12 @@ def run(tmp):
     file_open = lambda u: open(tb, "rb")
     with patch.object(pr, "pinned_entry", lambda manifest=None: entry):
         out = io.StringIO()
-        check(pr.fetch(lib, out, url="https://example.org/x.tar.gz") == 1 and "not the runtime's GitHub release"
+        check(pr.fetch(lib, out, url="https://example.org/x.tar.gz") == 90 and "not the runtime's GitHub release"
               in out.getvalue(), "fetch: a download address off the GitHub release is refused")
         bad = dict(entry, sha256="0" * 64)
         out = io.StringIO()
         rc = pr.fetch(lib, out, url=url, opener=file_open, entry=bad)
-        check(rc == 1 and "SHA-256 differs" in out.getvalue() and not os.path.exists(pr.pinned_dir(entry=entry))
+        check(rc == 90 and "SHA-256 differs" in out.getvalue() and not os.path.exists(pr.pinned_dir(entry=entry))
               and not os.listdir(os.path.join(data, "downloads")), "fetch: a wrong SHA-256 deletes the download, installs nothing",
               out.getvalue())
         # a flipped byte in the served file is refused the same way
@@ -176,7 +180,7 @@ def run(tmp):
         b[len(b) // 2] ^= 1
         open(flipped, "wb").write(bytes(b))
         out = io.StringIO()
-        check(pr.fetch(lib, out, url=url, opener=lambda u: open(flipped, "rb")) == 1 and "SHA-256 differs" in out.getvalue(),
+        check(pr.fetch(lib, out, url=url, opener=lambda u: open(flipped, "rb")) == 90 and "SHA-256 differs" in out.getvalue(),
               "fetch: a flipped byte is refused")
         stopf = os.path.join(tmp, "stop")
         wr(stopf)
@@ -339,7 +343,7 @@ def run(tmp):
         check(rc == 0 and "STOPPED game=tods" in o2.getvalue() and not th.is_alive() and "EXITED" in out.getvalue()
               and "-k" in open(env["FAKE_WS_RECORD"]).read(), "stop --game: ends a running game from outside")
         o2 = io.StringIO()
-        check(pr.stop("tods", out=o2) == 1 and "not running" in o2.getvalue(), "stop --game: nothing running is said plainly")
+        check(pr.stop("tods", out=o2) == 90 and "not running" in o2.getvalue(), "stop --game: nothing running is said plainly")
         del os.environ["FAKE_PROTON_MODE"]
 
     # the bridge never replaces existing settings
@@ -364,14 +368,101 @@ def run(tmp):
                        capture_output=True, text=True, env=dict(os.environ))
     check(r.returncode == 0 and r.stdout.startswith("STATUS {"), "catalog.py proton get -> proton.py", r.stdout + r.stderr)
     pr.add(lib, own)
+    # Only the fake compatibility launcher and fake game can run on either NixOS or another Linux host.
+    wr(os.path.join(tmp, "bin", "steam-run"), '#!/bin/sh\nexec "$@"\n', 0o755)
+    wr(exe, '#!/bin/sh\necho fake game ran\nexit "$FAKE_GAME_STATUS"\n', 0o755)
+    engine_dir = os.path.join(tmp, "engine")
+    os.makedirs(engine_dir)
+    for script in ("proton.py", "catalog.py", "fetch_toolchain.py"):
+        shutil.copyfile(os.path.join(HERE, script), os.path.join(engine_dir, script))
+    waiter = os.path.join(engine_dir, "game-wait.exe")
+    wr(waiter, f"#!{sys.executable}\n" + r"""import os, pathlib, subprocess, sys
+def host(path):
+    assert path.startswith("Z:")
+    return path[2:].replace("\\", "/")
+result, exe, cwd, command = sys.argv[1:]
+game = [exe, os.environ["FAKE_EBOOT"]]
+assert command == subprocess.list2cmdline(game)
+raw = int(os.environ["FAKE_GAME_STATUS"])
+child = subprocess.run([host(arg) for arg in game], cwd=host(cwd),
+                       env=dict(os.environ, FAKE_GAME_STATUS=str(raw & 255)))
+assert child.returncode == raw & 255
+print("observer ran and waited", flush=True)
+record = b"00000000\nextra" if os.environ.get("FAKE_MALFORMED_RESULT") else f"{raw:08x}\n".encode("ascii")
+pathlib.Path(host(result)).write_bytes(record)
+sys.exit(76)  # the compatibility wrapper's own status is independent of the game result
+""", 0o755)
+    cases = ((0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (70, 70), (90, 92), (91, 92), (241, 241),
+             (256, 92), (346, 92), (347, 92), (0xc0000005, 92), (0xffffffff, 92))
+    for script in ("proton.py", "catalog.py"):
+        command = [sys.executable, os.path.join(engine_dir, script), "play", "--library", lib]
+        direct = command + ["--game", "tods", "--exit-with-game"]
+        for code, expected in cases:
+            r = subprocess.run(direct, env=dict(os.environ, FAKE_GAME_STATUS=str(code), FAKE_EBOOT=pr.wine_path(eboot)),
+                               capture_output=True, text=True, timeout=10)
+            check(r.returncode == expected and "fake game ran" in r.stderr and "observer ran and waited" in r.stderr
+                  and f"EXITED game=tods code={code} " in r.stderr and not os.path.exists(pr.run_file("tods"))
+                  and r.stdout == f"GAME_RESULT game=tods kind=exit code={code}\n",
+                  f"{script}: verified Windows game code {code} becomes {expected}", r.stdout + r.stderr)
+        for wrapper_rc in ("0", "4", "70", "90", "91", "241", "signal"):
+            r = subprocess.run(direct, env=dict(os.environ, FAKE_NO_START=wrapper_rc),
+                               capture_output=True, text=True, timeout=10)
+            what = "signal 15" if wrapper_rc == "signal" else f"exit code {wrapper_rc}"
+            check(r.returncode == 90 and not r.stdout and what in r.stderr and "EXITED" not in r.stderr
+                  and "No game exit was observed" in r.stderr and not os.path.exists(pr.run_file("tods")),
+                  f"{script}: compatibility non-start ({what}) is a launcher failure", r.stdout + r.stderr)
+        for code in (3, 4, 70):
+            r = subprocess.run(command + ["--game", "tods"], env=dict(os.environ, FAKE_GAME_STATUS=str(code)),
+                               capture_output=True, text=True, timeout=10)
+            check(r.returncode == 0 and f"EXITED game=tods code={code} " in r.stdout,
+                  f"{script}: interactive Linux play reports {code} and returns 0", r.stdout + r.stderr)
+        r = subprocess.run(command + ["--exit-with-game"], capture_output=True, text=True, timeout=10)
+        check(r.returncode == 91 and "--game" in r.stderr, f"{script}: bad options return 91", r.stdout + r.stderr)
+        r = subprocess.run(command + ["--game", "unknown", "--exit-with-game"], capture_output=True, text=True, timeout=10)
+        check(r.returncode == 90 and "REASON Unknown game id" in r.stderr and "STARTED" not in r.stderr and not r.stdout,
+              f"{script}: unknown title returns 90 without starting a child", r.stdout + r.stderr)
+    umu = wr(os.path.join(tmp, "bin", "umu-run"), FAKE_UMU, 0o755)
+    pr.set_umu(lib, "auto")
+    direct = [sys.executable, os.path.join(engine_dir, "catalog.py"), "play", "--library", lib, "--game", "tods",
+              "--exit-with-game"]
+    r = subprocess.run(direct, env=dict(os.environ, FAKE_GAME_STATUS="4", FAKE_EBOOT=pr.wine_path(eboot)),
+                       capture_output=True, text=True, timeout=10)
+    check(r.returncode == 4 and "observer ran and waited" in r.stderr and
+          r.stdout == "GAME_RESULT game=tods kind=exit code=4\n" and
+          f"STEAM_COMPAT_INSTALL_PATH={games}" in pathlib.Path(env["FAKE_RECORD"]).read_text(),
+          "umu dispatch waits on the observer and retains the game's install path", r.stdout + r.stderr)
+    os.remove(umu)
+    fake_env = dict(os.environ, FAKE_GAME_STATUS="0", FAKE_EBOOT=pr.wine_path(eboot))
+    r = subprocess.run(direct, env=dict(fake_env, FAKE_MALFORMED_RESULT="1"), capture_output=True, text=True, timeout=10)
+    check(r.returncode == 90 and not r.stdout and "No game exit was observed" in r.stderr,
+          "malformed observer result is a launcher failure", r.stdout + r.stderr)
+    os.chmod(exe, 0o644)
+    r = subprocess.run(direct, env=fake_env, capture_output=True, text=True, timeout=10)
+    check(r.returncode == 90 and not r.stdout and "No game exit was observed" in r.stderr and "fake game ran" not in r.stderr,
+          "observer started but its game could not be created", r.stdout + r.stderr)
+    os.chmod(exe, 0o755)
+    os.remove(waiter)
+    r = subprocess.run(direct, capture_output=True, text=True, timeout=10)
+    check(r.returncode == 90 and not r.stdout and "missing the game start helper" in r.stderr,
+          "missing observer is a launcher failure", r.stdout + r.stderr)
+    check(not list(pathlib.Path(data, "prefixes", "tods").glob(".launcher-play-*")), "private result directories are removed")
     shutil.rmtree(os.path.dirname(own))
     r = subprocess.run([sys.executable, os.path.join(HERE, "catalog.py"), "play", "--library", lib, "--game", "tods"],
                        capture_output=True, text=True, env=dict(os.environ))
-    check(r.returncode == 1 and "REASON The chosen Proton folder is gone" in r.stdout,
+    check(r.returncode == 90 and "REASON The chosen Proton folder is gone" in r.stdout,
           "catalog.py play on Linux goes through proton.py (a missing Proton is a REASON)", r.stdout + r.stderr)
     r = subprocess.run([sys.executable, os.path.join(HERE, "catalog.py"), "play", "--library", lib, "--game", "tods",
                         "--dry-run"], capture_output=True, text=True, env=dict(os.environ))
     check(r.returncode == 0 and json.loads(r.stdout)["argv"] == [exe, eboot], "catalog.py play --dry-run stays the host plan")
+    with patch.object(catalog, "HERE", tmp):
+        rc = catalog.main(["play", "--library", lib, "--game", "tods", "--exit-with-game"])
+    check(rc == 90, "catalog.py direct play: a missing Linux helper returns 90")
+    for script in ("catalog.py", "proton.py"):
+        shutil.copyfile(os.path.join(HERE, script), os.path.join(tmp, script))
+    r = subprocess.run([sys.executable, os.path.join(tmp, "catalog.py"), "play", "--library", lib, "--game", "tods",
+                        "--exit-with-game"], capture_output=True, text=True, timeout=10)
+    check(r.returncode == 90 and "could not load a required file" in r.stderr and "STARTED" not in r.stdout,
+          "catalog.py direct play: a helper with a missing dependency returns 90", r.stdout + r.stderr)
     # catalog.run_play (the Windows path) honours the stop file too: here a sleeping script stands in for the game
     wr(exe, "#!/bin/sh\necho running\nsleep 60 & wait\n", 0o755)
     stopf = os.path.join(tmp, "run_play.stop")

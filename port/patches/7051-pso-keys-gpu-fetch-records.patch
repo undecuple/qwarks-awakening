@@ -15,18 +15,18 @@ built, 179 stored in the pipeline library, 20 keys in pso_keys.bin; stall-warm p
   kept open) loses them on the same kill.
 
 diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
-index d502173..7c73445 100644
+index 70295be..48578ef 100644
 --- a/libs/video/rsx_live_draw.c
 +++ b/libs/video/rsx_live_draw.c
-@@ -232,6 +232,7 @@ static uint8_t* ld_prompt_remap_cells(const uint8_t* cur, uint32_t w, uint32_t h
+@@ -236,6 +236,7 @@ static uint8_t* ld_prompt_remap_cells(const uint8_t* cur, uint32_t w, uint32_t h
  #include "rsx_pso_template.h"   /* patch 2071 */
  #include "rsx_pace.h"           /* patch 2072 */
  #include "rsx_pso_keys_hdr.h"   /* patch 2141: key file header with the translator id */
 +#include "rsx_pso_keys_rec.h"   /* R&C patch 7051: record flags (GPU-fetch records) and the per-key append */
  #include "rsx_tex_lru.h"        /* patch 2075 */
  #include "rsx_gpupass.h"        /* patch 2086 */
- #include "rsx_d3d12_device.h"   /* patch 2099: WARP fallback */
-@@ -8436,9 +8437,7 @@ static ID3DBlob* ld_pstat_disk_load(u32 stage, const char* source, u32 source_le
+ #include "rsx_upscale.h"        /* patch 2145: RSX_UPSCALE=fsr1 */
+@@ -8475,9 +8476,7 @@ static ID3DBlob* ld_pstat_disk_load(u32 stage, const char* source, u32 source_le
   * turns the preload and the library off (recording stays on, so an A/B run still produces the key file).
   * Recording is first-build-wins like the in-memory cache: the DSV format of a PSO follows the depth surface bound
   * at its first build (apply_render_state's g.depth test), which the key does not include, so the record keeps it. */
@@ -37,7 +37,7 @@ index d502173..7c73445 100644
  typedef struct {
      u64 key, vs_hash, ps_hash;
      u32 vs_len, ps_len, flags, layout_mask, layout_stride, layout_count;
-@@ -8539,27 +8538,22 @@ static void ld_pl_open(void)
+@@ -8578,27 +8577,22 @@ static void ld_pl_open(void)
  /* Walker thread, after a successful build: append the record when the key is new. */
  static void ld_pl_record(u64 key, const render_state_t* rs, const rsx_vertex_layout_plan* layout, int packed, int depth)
  {
@@ -72,7 +72,7 @@ index d502173..7c73445 100644
  }
  
  /* Worker threads: a disk cache file by name, verified by its header and the hash of the stored source. */
-@@ -8712,6 +8706,8 @@ static DWORD WINAPI ld_pl_worker(LPVOID arg)
+@@ -8751,6 +8745,8 @@ static DWORD WINAPI ld_pl_worker(LPVOID arg)
          const LONG i = InterlockedIncrement(&g_ld_pl.next) - 1;
          if (i < 0 || (u32)i >= g_ld_pl.n_recs) break;
          const ld_pl_rec* r = &g_ld_pl.recs[i];
@@ -81,7 +81,7 @@ index d502173..7c73445 100644
          const LONGLONG tb = ld_pl_qpc();
          ID3DBlob* vs = ld_pl_load_blob('V', r->vs_hash, r->vs_len);
          ID3DBlob* ps = vs ? ld_pl_load_blob('P', r->ps_hash, r->ps_len) : NULL;
-@@ -8725,7 +8721,7 @@ static DWORD WINAPI ld_pl_worker(LPVOID arg)
+@@ -8764,7 +8760,7 @@ static DWORD WINAPI ld_pl_worker(LPVOID arg)
          D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
          const int masked = (r->flags & LD_PL_FLAG_LAYOUT) != 0;
          ld_pso_desc_fill(&pd, il, vs, ps, &r->rs, masked ? r->layout_count : RSX_DSP_NUM_VERTEX_ATTR, r->attrs,
@@ -90,7 +90,7 @@ index d502173..7c73445 100644
          ID3D12PipelineState* pso = NULL;
          int lib_hit = 0;
          const LONGLONG tc = ld_pl_qpc();
-@@ -8791,6 +8787,7 @@ static void ld_pl_start(void)
+@@ -8830,6 +8826,7 @@ static void ld_pl_start(void)
      fprintf(stderr, "[pso-preload] start: %u keys on file, library %s (%u bytes on disk), %d threads\n",
              g_ld_pl.n_recs, g_ld_pl.lib ? "yes" : "no", (unsigned)g_ld_pl.lib_blob_size, nt);
      if (!g_ld_pl.n_recs) { g_ld_pl.workers_left = 0; return; }
@@ -112,7 +112,7 @@ index 1e8b24c..bd8aa74 100644
  
  typedef struct { uint32_t magic, version, rec_size, rs_size, cache_version, reserved, id_lo, id_hi; } ld_pl_hdr;
  
-diff --git a/pb/libs/video/rsx_pso_keys_rec.h b/libs/video/rsx_pso_keys_rec.h
+diff --git a/libs/video/rsx_pso_keys_rec.h b/libs/video/rsx_pso_keys_rec.h
 new file mode 100644
 index 0000000..84de293
 --- /dev/null

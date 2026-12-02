@@ -1,0 +1,24 @@
+From Killzone 3 vulkan-linux at db3f5dfeaf5016a558d41aadbdc3813223737754.
+Vulkan draw engine: clip a guest-written empty scissor. The Windows engine keeps its prior condition.
+
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 99f20c7..5788c40 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2972,7 +2972,16 @@ static void eng_scissor_rect(const rsx_dsp_surface* sf, u32 w, u32 h, u32 out[4]
+     /* The scissor is in pixels: scale it to the sample grid. */
+     const u32 gx = (hr & 0xFFFFu) * sf->aa_sx, gw = (hr >> 16) * sf->aa_sx;
+     const u32 gy = (vr & 0xFFFFu) * sf->aa_sy, gh = (vr >> 16) * sf->aa_sy;
++#ifdef __linux__
++    const int written = g.rsx.seen[M_SCISSOR_HORIZONTAL >> 2] != 0 ||
++                        g.rsx.seen[M_SCISSOR_VERTICAL >> 2] != 0;
++    /* A written zero width or height is a real, empty scissor and clips everything (the live-draw
++     * rule, rsx_live_draw.c "A WRITTEN zero width"): KZ3's language list clips its overflow rows
++     * with one. Only a register the guest never wrote means no scissor. */
++    if (written) {
++#else
+     if (gw > 0 && gh > 0) {
++#endif
+         u32 right = sx + sw, bottom = sy + sh;
+         if (gx > sx) sx = gx;
+         if (gy > sy) sy = gy;

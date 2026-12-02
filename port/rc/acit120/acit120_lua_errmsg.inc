@@ -2,7 +2,7 @@
  * Included by port/rc/acit120/hle_acit120.cpp; port/rc/tests/test_acit_lua_errmsg.cpp includes it too.
  * The ACiT twin of port/rc/ffa/ffa_lua_errmsg.inc (same output line, same switch); only the frame reads differ.
  *
- * Why: run ls-acit-newgame-1119-093907 has 60 `[ljmp] caught status=3` (LUA_ERRSYNTAX) landings, all at the setjmp call
+ * Why: a new-game run (2026-11-19) has 60 `[ljmp] caught status=3` (LUA_ERRSYNTAX) landings, all at the setjmp call
  * 0x0050AF94, from 471 s in great_clock_a in pairs every ~10 s (the period of the fade + autosave loop), with no text.
  * RC_LUA_ERRMSG=N prints the first N of them (then every 1000th) as
  *   [lua-err] #n status=S (NAME) L=0x... lua_load|call f=0x... msg='<message>' chunk='<chunk name>' [src='...'] ra=...

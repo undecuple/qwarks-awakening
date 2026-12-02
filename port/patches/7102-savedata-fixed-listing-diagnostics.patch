@@ -2,7 +2,7 @@ cellSaveData: savedata_fixed logs what it hands the title's funcFixed and what c
 
 Full Frontal Assault 1.05's AutoLoad funcFixed (lifted func_0068239C, OPD 0xE5D2B8) reads ONLY get->dirListNum ([get+4]);
 it never reads dirList names, newData or PARAM.SFO fields. dirListNum 0 -> it returns OK_NEXT without a dirName, which
-savedata_fixed then reports as rc 0x8002B404 (ls-ffa-save-campaign-1118-082308). The success path printed neither the
+savedata_fixed then reports as rc 0x8002B404 (a scripted FFA campaign run from a save, 2026-11-18). The success path printed neither the
 prefix, dirListMax, count nor listed, so the next run cannot say which of those was 0. Adds one line before the
 callback ("savedata_fixed(load|save): root prefix dirListMax count listed first") and one after (cbresult, set dirName /
 newIcon / option words). Held until the RPCS3 reference of the same point; not a fix.

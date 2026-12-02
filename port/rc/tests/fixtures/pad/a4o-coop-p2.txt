@@ -1,0 +1,14 @@
+# Fixture: player 2 of a two-pad pair (patches 7132 + 7133): the same anchor chain, no CONTINUE, join presses.
+@fs:bank/ff/ffffc54a/resident_sound.dat
+@fs:built/movies/lob_start_fmv/
+@fs:built/movies/lob_mmenu_fmv/
+@fs:built/movies/lob_optio_fmv/
+@fs:bank/d7/d7bec9c0/resident_sound.dat
+@fs:bank/cf/cfff19b1/resident_sound.dat
+@fs:bank/d7/d7bec9c0/resident_sound.dat
+3:0x0008 6:0x4000 9:0x0040/0.15 12:0x4000
+@fs:/level_uncached.psarc
+@fs:ui/screens/hud_global.gfx
+20:0x0008 23:0x4000
+125:1,0,0,0/4 130:0,0,0,0/0.5 136.6:0,0,0,0/4 146:0x8000 150:0x8000
+185:0,-1,0,0/4 190:0,0,0,0/0.5

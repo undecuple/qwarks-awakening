@@ -42,6 +42,7 @@ int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
 void spu_coh_notify_write(uint32_t a) { (void)a; }
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
+int spu_taskset_round_busy(uint32_t* taskset, uint32_t* task) { (void)taskset; (void)task; return 0; }
 ps3_guest_caller_fn g_ps3_guest_caller;
 PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 u32 g_rsx_last_reference;
@@ -65,15 +66,22 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
 void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
 void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
 void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+#ifdef __linux__
+/* Patch 8006's Vulkan engine is off in this FIFO-only test. */
+u32 rsx_draw_engine_before_guest_sync(void) { return 0; }
+u32 rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
+void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
+#endif
 /* The walker calls rsx_live_draw_enabled() right before its ring-recycle block (KZ3 patch 2029's submit). The recycle
  * case arms s_midpass_put so that the guest's put store lands there, after the pass read put, as a guest thread's store
  * racing the walker would. */
 static u32 s_midpass_put;
+static int test_live_draw;
 static void guest_put(u32 v);
 int  rsx_live_draw_enabled(void)
 {
     if (s_midpass_put) { const u32 v = s_midpass_put; s_midpass_put = 0; guest_put(v); }
-    return 0;
+    return test_live_draw;
 }
 void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
 int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
@@ -95,8 +103,30 @@ u32  rsx_live_draw_before_guest_sync(void) { return 0; }
 void rsx_live_draw_debug_cond_render_stats(u64 out[6]) { memset(out, 0, 6 * sizeof(u64)); }
 void rsx_live_draw_debug_report_readback_stats(u64 out[6]) { memset(out, 0, 6 * sizeof(u64)); }
 u32  rsx_live_draw_note_guest_write(u32 l, u32 o, u32 s) { (void)l; (void)o; (void)s; return 0; }
-void rsx_live_draw_note_guest_write_pages(u32 l, u32 o, u32 s) { (void)l; (void)o; (void)s; }
-void rsx_live_draw_note_spu_read(u32 l, u32 o, u32 s) { (void)l; (void)o; (void)s; }
+static struct { u32 location, offset, size, count; } note;
+static void record_note(u32 location, u32 offset, u32 size)
+{
+    note.location = location;
+    note.offset = offset;
+    note.size = size;
+    note.count++;
+}
+void rsx_live_draw_note_guest_write_pages(u32 l, u32 o, u32 s) { record_note(l, o, s); }
+void rsx_live_draw_note_guest_write_async(u32 l, u32 o, u32 s) { record_note(l, o, s); }
+void rsx_live_draw_note_spu_read(u32 l, u32 o, u32 s) { record_note(l, o, s); }
+
+typedef void (*note_hook)(uint32_t, uint32_t);
+static note_hook ppu_note, fs_note, spu_write_note, spu_read_note;
+static u32 ppu_note_base, ppu_note_size;
+void ppu_set_store_note_hook(note_hook hook) { ppu_note = hook; }
+int ppu_store_note_pages(uint32_t ea, uint32_t size, int on)
+{
+    if (on) { ppu_note_base = ea; ppu_note_size = size; }
+    return 0;
+}
+void fs_set_guest_write_hook(note_hook hook) { fs_note = hook; }
+void spu_set_guest_write_hook(note_hook hook) { spu_write_note = hook; }
+void spu_set_guest_read_hook(note_hook hook) { spu_read_note = hook; }
 u32  rsx_live_draw_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
 void rsx_live_draw_set_write_source(u32 src) { (void)src; }
 void rsx_live_draw_submit_pending(void) {}
@@ -181,6 +211,74 @@ static void* recycle_walker(void* arg)
 }
 static long C(volatile long* c) { return __atomic_load_n(c, __ATOMIC_RELAXED); }
 
+/* Enabled writer/reader hooks exercise the real EA classification without a renderer or title. */
+static void check_local_aperture(u32 out)
+{
+    const u32 base = 0xC0000000u, heap = 0x0F900000u, aperture = 0x10000000u;
+    test_live_draw = 1;
+    setenv("LD_POST_WB_DIAG", "1", 1);
+    setenv("LD_PPU_STORE_NOTE", "1", 1);
+    cellGcm_spu_guest_write_hook_install();
+    cellGcm_ppu_store_note_install();
+    check(ppu_note_base == base && ppu_note_size == aperture, "PPU notes arm the full local aperture");
+    check(s_config.localSize == heap, "guest heap still reports 249 MiB");
+
+    const u32 offsets[] = { heap - 1, heap, aperture - 1, aperture };
+    const note_hook hooks[] = { ppu_note, fs_note, spu_write_note, spu_read_note, cellGcm_note_guest_write_ea };
+    const char* names[] = { "PPU store", "FS write", "SPU write", "SPU read", "explicit write" };
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; i++) {
+        const u32 off = offsets[i];
+        const int local = off < aperture;
+        const s32 rc = cellGcmAddressToOffset(base + off, (u32*)(uintptr_t)out);
+        check(local ? rc == CELL_OK && gr32(out) == off : rc == CELL_GCM_ERROR_FAILURE,
+              "AddressToOffset uses the mapped window");
+        check(cellGcmResolveLocated(1, off) == (local ? base + off : 0),
+              "located resolve uses the mapped window");
+        check(cellGcmResolveOffset(off) == (local ? base + off : 0),
+              "legacy resolve falls back to local only within the mapped window");
+        for (size_t h = 0; h < sizeof hooks / sizeof hooks[0]; h++) {
+            note.count = 0;
+            if (hooks[h]) hooks[h](base + off, 1);
+            char what[100];
+            snprintf(what, sizeof what, "%s at local offset 0x%08X", names[h], off);
+            check(hooks[h] && (local ? note.count == 1 && note.location == 0 &&
+                  note.offset == off && note.size == 1 : note.count == 0), what);
+        }
+    }
+}
+
+static void check_io_remap(u32 table_ea)
+{
+    const u32 page = 0x100000u, a = 0x01000000u, b = 0x02000000u, io = 0x03000000u;
+    check(cellGcmGetOffsetTable((CellGcmOffsetTable*)(uintptr_t)table_ea) == CELL_OK,
+          "hand out the guest offset tables before mapping");
+    const u32 ea_to_io = gr32(table_ea), io_to_ea = gr32(table_ea + 4);
+    check(cellGcmMapEaIoAddress(a, io, 2 * page) == CELL_OK, "map two pages for A");
+    check(cellGcmMapEaIoAddress(b, io, page) == CELL_OK, "B displaces the first IO page");
+    check(vm_read16(ea_to_io + 2 * (a >> 20)) == 0xFFFF, "guest sees A's displaced page");
+    check(cellGcmUnmapEaIoAddress(a) == CELL_OK, "unmap A's older range");
+    check(vm_read16(ea_to_io + 2 * (b >> 20)) == (io >> 20) &&
+          vm_read16(io_to_ea + 2 * (io >> 20)) == (b >> 20) &&
+          cellGcmResolveIO(io + 4) == b + 4, "both guest tables and resolver still map B");
+    check(vm_read16(io_to_ea + 2 * ((io + page) >> 20)) == 0xFFFF &&
+          cellGcmResolveIO(io + page) == 0, "A's still-owned tail is unmapped");
+    check(cellGcmUnmapIoAddress(io) == CELL_OK && cellGcmResolveIO(io) == 0, "unmap B by IO");
+
+    check(cellGcmMapEaIoAddress(a, io, 2 * page) == CELL_OK &&
+          cellGcmMapEaIoAddress(a, io, page) == CELL_OK, "shrink A at the same IO base");
+    check(vm_read16(ea_to_io + 2 * ((a + page) >> 20)) == 0xFFFF &&
+          vm_read16(io_to_ea + 2 * ((io + page) >> 20)) == 0xFFFF &&
+          cellGcmResolveIO(io + page) == 0, "shrink removes A's old tail");
+    check(cellGcmMapEaIoAddress(a, io + page, page) == CELL_OK &&
+          cellGcmResolveIO(io) == 0 && cellGcmResolveIO(io + page + 4) == a + 4,
+          "same-EA move retires the former IO page");
+
+    check(cellGcmMapEaIoAddress(b, io + page, page) == CELL_OK &&
+          cellGcmUnmapIoAddress(io + page) == CELL_OK &&
+          vm_read16(ea_to_io + 2 * (b >> 20)) == 0xFFFF &&
+          cellGcmResolveIO(io + page) == 0, "unmap by IO selects the replacement owner");
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -193,6 +291,16 @@ int main(int argc, char** argv)
 
     u32 ctx_out = host_alloc(4, 4);
     (void)cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
+    if (!strcmp(mode, "aperture")) {
+        check_local_aperture(host_alloc(4, 4));
+        free(vm_base);
+        return fails != 0;
+    }
+    if (!strcmp(mode, "remap")) {
+        check_io_remap(host_alloc(8, 4));
+        free(vm_base);
+        return fails != 0;
+    }
     ctrl = (uint32_t)(uintptr_t)cellGcmGetControlRegister();
     printf("[gcm_put_snap] mode %s\n", mode);
     check(off ? (g_gcm_put_hook == NULL && g_gcm_put_ea == 0)
@@ -303,20 +411,20 @@ int main(int argc, char** argv)
         check(s_fifo_getoff == p5 && seen_n == 5 && C(&s_put_snap_used) == 4 && s_put_snap == 0,
               "...and the walker takes it");
 
-        /* Ring recycle 1: the walker's own recycle of the title's ring (the title overran: current >= end). The guest
+        /* Ring recycle 1: the walker's own recycle of the title's ring (the title wrote past end). The guest
          * moves put after the pass read it (s_midpass_put), so a keep is pending when the recycle moves put to begin
          * without the hook. It must be dropped there, not left for a later pass. */
         const u32 cx = gr32(ctx_out), c_begin = gr32(cx + 0x0), c_end = gr32(cx + 0x4);
         const u32 io_begin = c_begin - IO_ADDR;
-        gw32(cx + 0x8, c_end);
+        gw32(cx + 0x8, c_end + 4);
         const u32 p6 = put_probe(p5, 8);
         const long kept0 = C(&s_put_snap_taken), drop0 = C(&s_put_snap_drop), used0 = C(&s_put_snap_used);
         s_midpass_put = p6;
         cellGcm_rsx_process_fifo();
         check(s_midpass_put == 0 && C(&s_put_snap_taken) == kept0 + 1, "recycle 1: the mid-pass put store kept a word");
         check(gr32(ctrl + 0) == io_begin && s_fifo_getoff == io_begin && gr32(cx + 0x8) == c_begin &&
-              gr32(c_end - 4) == (0x20000000u | io_begin),
-              "recycle 1: the walker recycled the title's ring (JUMP begin at end-4, put = get = begin)");
+              gr32(c_begin + CMD_SIZE - 4) == (0x20000000u | io_begin),
+              "recycle 1: the walker recycled the title's ring (JUMP in the last word, put = get = begin)");
         check(s_put_snap == 0 && C(&s_put_snap_drop) == drop0 + 1 && C(&s_put_snap_used) == used0,
               "recycle 1: the pending keep is dropped at the recycle, unused");
 
@@ -357,6 +465,25 @@ int main(int argc, char** argv)
           gcm_put_snap_fetch(X, &w);
           check(w == 0xDEADBEEFu && s_put_snap == 0 && C(&s_put_snap_used) == used0 + 1 &&
                 C(&s_put_snap_diff) == diff0 + 1, "fetch at the kept offset: kept word used, slot empty"); }
+
+#ifdef RC_TEST_FIFO_SEGMENTS
+        s_gcm_context_ea = cx;
+        s_seg_size = CMD_SIZE / 2;
+        s_ring_begin = c_begin;
+        s_ring_end = c_begin + CMD_SIZE;
+        const u32 seg_jump = c_begin + 0x200u;
+        const u32 seg_next = c_begin + s_seg_size;
+        gw32(cx + 0x4, seg_next - 4);
+        gw32(cx + 0x8, seg_jump);
+        const long segment_drops = C(&s_put_snap_drop);
+        __atomic_store_n(&s_put_snap, ((uint64_t)(io_begin | 1u) << 32) | PROBE_METHOD, __ATOMIC_SEQ_CST);
+        cellGcm_fifo_recycle(cx);
+        check(gr32(ctrl) == seg_jump - IO_ADDR && gr32(cx) == seg_next &&
+              gr32(seg_jump) == (0x20000000u | (seg_next - IO_ADDR)),
+              "segment advance: publishes the JUMP and opens the next segment");
+        check(s_put_snap == 0 && C(&s_put_snap_drop) == segment_drops + 1,
+              "segment advance: drops a pending put snapshot");
+#endif
     }
     gcm_put_snap_summary("test");
     printf("[gcm_put_snap] %s %s (%d failed)\n", mode, fails ? "FAIL" : "PASS", fails);

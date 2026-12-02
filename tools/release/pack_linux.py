@@ -15,6 +15,7 @@ The tarball (names.linux_tar_name(version), every entry under names.linux_tar_to
                                       installer/art/rc-launcher.ico)
   fonts/*.ttf                         launcher/fonts
   tools/release/catalog.py, kit.py, proton.py, linux_kit.py, fetch_toolchain.py, toolchain.json
+  tools/release/game-wait.exe         observes a Windows game process during direct play
                                       the engine: library and settings, the opt-in release check, Play through Proton,
                                       the Linux build tools; run with the system's python3
   port/, data/titles/, tools/spu/, cmake/, tools/release/firstrun.py, firstrun_check.py, ps3recomp/
@@ -297,6 +298,12 @@ def gather(program, sdl3_licenses, toolkit, root, version, commit=""):
         files.append((rel, src, exe))
 
     need(names.LINUX_PROGRAM, program, True)
+    waiter = os.path.join(os.path.dirname(program), "game-wait.exe")
+    need("tools/release/game-wait.exe", waiter, True)
+    if os.path.isfile(waiter):
+        problem = pack_zip.exe_problem(waiter)
+        if problem:
+            problems.append(f"game-wait.exe: {problem}")
     need("install.sh", os.path.join(root, "launcher", "linux", "install.sh"), True)
     need(f"{names.LINUX_STEM}.desktop", os.path.join(root, "launcher", "qwarks-awakening.desktop"))
     try:

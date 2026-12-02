@@ -9,6 +9,13 @@
 #include <stdio.h>
 #include <string.h>
 
+/* sceNp.c's DRM availability check (patch 7046) maps the guest path through the file system; sys_fs.c is not linked
+ * here, so this test double hands the path back unchanged (no DRM check is under test in this file). */
+void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
+{
+    snprintf(host_path, (size_t)host_path_size, "%s", ps3_path);
+}
+
 typedef int32_t s32t;
 #define EQ(call, want) do { s32t got_ = (s32t)(call); if (got_ != (s32t)(want)) { \
     fprintf(stderr, "%s:%d: %s = 0x%08x, want 0x%08x\n", __FILE__, __LINE__, #call, (uint32_t)got_, (uint32_t)(want)); \

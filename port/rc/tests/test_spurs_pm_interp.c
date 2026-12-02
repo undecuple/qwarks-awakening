@@ -4,7 +4,8 @@
  * (3) spurs_resolve_pm gives an unlifted policy module the interpreter entry (image id -1), which interprets from LS 0xA00;
  * with RC_SPURS_PM_INTERP=0 (argv[1] = "off") it refuses as before; (4, patch 7037) the interpreted entry turns on blocking
  * channel reads (g_spu_force_ch_block) before the first instruction, unless RC_SPURS_PM_NOBLOCK is set (argv[1] = "noblock"). Unity build of the patched cellSpurs.c and spurs_policy.c
- * over a calloc'd guest window. Run with run_spurs_pm_interp_test.sh. */
+ * over a calloc'd guest window. Also checks that SPURS2 allocation stops at the active scheduler's last runnable ID.
+ * Run with run_spurs_pm_interp_test.sh. */
 #include "libs/spurs/cellSpurs.c"
 #include "runtime/spu/spurs_policy.c"
 #include "rc_vm_stubs.h"
@@ -22,6 +23,38 @@ static int g_wakes; void spu_ch_wake(spu_context* c) { (void)c; g_wakes++; }
 #define EA_IG  0x00FC6380u
 #define INFO   0x00010000u
 #define PM_EA  0x00020000u
+
+static void test_spurs2_workload_limit(void)
+{
+    const u32 instance_ea = 0x00030000u;
+    const u32 wid_ea = 0x00032000u;
+    CellSpurs* instance = (CellSpurs*)(uintptr_t)instance_ea;
+    CellSpursWorkloadId* wid = (CellSpursWorkloadId*)(uintptr_t)wid_ea;
+    const void* pm = (const void*)(uintptr_t)PM_EA;
+
+    memset(s_workloads, 0, sizeof s_workloads);
+    s_inst[2].ea = instance_ea;
+    s_inst[2].is2 = 1;
+    for (u32 i = 0; i < 16; ++i) {
+        assert(cellSpursAddWorkload(instance, wid, pm, 16, 0, NULL, 1, 1) == CELL_OK);
+        assert(vm_read32(wid_ea) == i);
+    }
+    assert(kz3_kern_mine(instance_ea) == 0xffffu);
+
+    uint8_t before[SPURS_INST2_SIZE];
+    memcpy(before, vm_base + instance_ea, sizeof before);
+    vm_write32(wid_ea, 0xdeadbeefu);
+    const s32 rc = cellSpursAddWorkload(instance, wid, pm, 16, 0, NULL, 1, 1);
+    if (rc != CELL_SPURS_CORE_ERROR_NOMEM) {
+        fprintf(stderr, "FAIL: unsupported SPURS2 workload ID 16 returned 0x%08X (wid=%u)\n",
+                (u32)rc, vm_read32(wid_ea));
+        exit(1);
+    }
+    assert(vm_read32(wid_ea) == 0xdeadbeefu);
+    assert(!memcmp(before, vm_base + instance_ea, sizeof before));
+    assert(kz3_kern_mine(instance_ea) == 0xffffu);
+    puts("PASS SPURS2 ID 15 is in the runnable mask and ID 16 is refused without publishing");
+}
 
 int main(int argc, char** argv)
 {
@@ -107,5 +140,6 @@ int main(int argc, char** argv)
         assert(g_interp_calls == 2 && c->tramp_fn == spu_indirect_branch);
         printf("PASS 7039: running interpreter schedules dispatcher handoff\n");
     }
+    if (!off && !noblock) test_spurs2_workload_limit();
     return 0;
 }

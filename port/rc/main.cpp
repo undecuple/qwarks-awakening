@@ -13,6 +13,7 @@
 #include "pad_mouse.h"                   /* Project Helghast's mouse (libs/input): the stage 3 cursor rule */
 #include "rc_mouse.h"
 #include "rc_cpu_check.h"
+#include "rc_abort_trap.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +25,12 @@
 #include <direct.h>
 #else
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+#if defined(__linux__) && defined(PS3RECOMP_RSX_VULKAN)
+#include "rsx_vulkan_backend.h"
 #endif
 #include <sys/stat.h>
 #include "rc_log.h"   /* the logger (port/common/log, KZ3's logger): file log, crash files, header/end block */
@@ -96,10 +103,9 @@ unsigned cellGcm_flip_request_count(void);
 /* ---------------------------------------------------------------------------
  * RSX present backend
  * -----------------------------------------------------------------------*/
-/* D3D12 on Windows, Metal on Apple, and the null backend's headless software
- * path anywhere else -- the same selection runtime/host/host_posix.c and the
- * toolkit's boot harness make. All three expose the same three entry points,
- * so the frame clock below is backend-agnostic. */
+/* D3D12 on Windows, Metal on Apple, Vulkan on Linux when configured, and
+ * the null backend for the remaining builds. The frame clock uses the same
+ * three entry points for each backend. */
 #if defined(_WIN32)
 extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_d3d12_backend_present(void);
@@ -116,6 +122,12 @@ extern "C" int  rsx_metal_backend_pump_messages(void);
 #  define rsx_backend_present rsx_metal_backend_present
 #  define rsx_backend_pump    rsx_metal_backend_pump_messages
 #  define RSX_BACKEND_NAME    "Metal"
+#elif defined(__linux__) && defined(PS3RECOMP_RSX_VULKAN)
+/* Backend selection from Killzone 3 vulkan-linux, db3f5dfe (port/kz3/main.cpp). */
+#  define rsx_backend_init    rsx_vulkan_backend_init
+#  define rsx_backend_present rsx_vulkan_backend_present
+#  define rsx_backend_pump    rsx_vulkan_backend_pump_messages
+#  define RSX_BACKEND_NAME    "Vulkan"
 #else
 extern "C" int  rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_null_backend_present(void);
@@ -176,6 +188,7 @@ extern "C" void     rsx_null_backend_suppress_present(int on);
 extern "C" uint32_t cellGcmResolveLocated(int local, uint32_t offset);
 extern "C" uint32_t cellGcmResolveIO(uint32_t offset);
 extern "C" unsigned cellGcmGetCurrentDisplayBufferId(void);
+extern "C" void*    cellGcm_fifo_kick_event(void);   /* libs/video/cellGcmSys.c; RC_FIFO_WAKE (patch 7126) */
 static int s_rsx_live = 0;
 
 /* (location, offset) -> host memory: location 0 = RSX local memory, 1 = main memory through the IO table. */
@@ -377,6 +390,7 @@ static int rc_rsx_pump(void) { return s_rsx_live ? rsx_null_backend_pump_message
  * hold CRT or loader locks, which exit()'s handlers and DLL detach would wait on. A watchdog ends the process with
  * code 3 if the shutdown itself hangs (RC_CLOSE_WATCHDOG=<s>, default 15). Before this the frame loop only
  * stopped presenting and <game>.exe kept running without a window. */
+#ifdef _WIN32
 static DWORD WINAPI rc_close_watchdog(LPVOID)
 {
     const char* e = getenv("RC_CLOSE_WATCHDOG");
@@ -388,10 +402,13 @@ static DWORD WINAPI rc_close_watchdog(LPVOID)
     TerminateProcess(GetCurrentProcess(), 3);
     return 0;
 }
+#endif
+
 /* Quit request from the game's own UI (port/rc/tods/tods_pause_quit.inc, ENHANCEMENT, RC_PAUSE_QUIT=1): 1 = quit to desktop,
  * 2 = restart (the title entry with RC_PAUSE_QUIT_TITLE=restart). The frame loop takes it like a window close. */
 extern "C" { volatile int g_rc_quit_request = 0; }
 
+#ifdef _WIN32
 static void rc_exit_on_window_close(void)
 {
     LARGE_INTEGER f, t0, t1;
@@ -454,14 +471,42 @@ static int rc_error_box_wanted(void)
     e = getenv("RC_LOG_STDOUT");
     return !(e && *e == '1');
 }
+#else
+#ifdef __linux__
+static char** s_restart_argv;
+#endif
+
+/* SDL close dispatch and _exit follow Killzone 3 vulkan-linux, db3f5dfe (port/kz3/main.cpp).
+ * Guest threads can still enter the renderer here, so leave its resource teardown to process exit. */
+static void rc_exit_on_window_close(void)
+{
+    const int req = g_rc_quit_request;
+    rc_log_exit(0, req == 1 ? "quit to desktop from the game's menu, clean shutdown" : req == 2 ?
+                "restart from the game's menu" : "window closed by the player, clean shutdown");
+    fflush(NULL);
+#ifdef __linux__
+    if (req == 2) {
+        execv("/proc/self/exe", s_restart_argv);
+        perror("restart: execv");
+        _exit(1);
+    }
+#endif
+    _exit(0);
+}
+#endif
 
 static void rc_show_error(const char* what, const char* crash_file)
 {
+#ifdef _WIN32
     if (!rc_error_box_wanted()) return;
     char msg[1600];
     snprintf(msg, sizeof msg, "Qwark's Awakening stopped: %s\n\nLog: %s\nCrash report: %s", what, kz3_log_file_path(),
              crash_file && *crash_file ? crash_file : "(none)");
     MessageBoxA(NULL, msg, "Qwark's Awakening", MB_OK | MB_ICONERROR | MB_TOPMOST);
+#else
+    fprintf(stderr, "[error] %s\nLog: %s\nCrash report: %s\n", what, kz3_log_file_path(),
+            crash_file && *crash_file ? crash_file : "(none)");
+#endif
 }
 
 static int rc_fatal_box(const char* message, const char* crash_file, void*)
@@ -578,6 +623,7 @@ static void rc_frame_present_on_flip(void)
 /* Window stage 1c (rc_modal_tick.h has the cause and the rules): while DefWindowProc's modal move/size or menu loop
  * holds the frame thread inside the pump, the loop's own dispatch runs the frame clock. Not an ENHANCEMENT: on the PS3
  * nothing stops the vblank interrupt, so this keeps the console's behaviour on a host whose window can be dragged. */
+#ifdef _WIN32
 #include "rc_modal_tick.h"
 #define RC_WM_MODAL_TICK (WM_APP + 0x1C0)
 static rc_modal  s_modal;
@@ -682,6 +728,7 @@ static void rc_modal_install(HWND hwnd)
     }
     printf("[window] modal-loop clock on: dragging or resizing the window keeps the game running\n");
 }
+#endif
 
 static DWORD WINAPI frame_clock(LPVOID)
 {
@@ -690,9 +737,14 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (!title || !*title) title = "ps3recomp";
 
     s_fc_rsx_ok = (rc_rsx_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
+#if defined(__linux__) && defined(PS3RECOMP_RSX_VULKAN)
+    fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME, s_fc_rsx_ok ? "OK" : "FAILED");
+#else
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             s_fc_rsx_ok ? "OK -- window open" : "FAILED");
+#endif
     if (!s_fc_rsx_ok) {
+#ifdef _WIN32
         /* No window or no D3D12 device (the backend's own WARP fallback, if any, has already been tried inside
          * rc_rsx_init): the game cannot be shown, so tell the player and end the process. Before this the frame loop just
          * kept ticking and <game>.exe stayed running with nothing on screen. The guest PPU/SPU threads are running:
@@ -702,13 +754,32 @@ static DWORD WINAPI frame_clock(LPVOID)
         rc_log_exit(4, "window or Direct3D 12 initialisation failed");
         fflush(NULL);
         TerminateProcess(GetCurrentProcess(), 4);
+#else
+        RC_LOGE("rsx", "the window or the %s renderer could not be started: exiting (exit code 4)", RSX_BACKEND_NAME);
+        rc_log_exit(4, "window or renderer initialisation failed");
+        fflush(NULL);
+        _exit(4);
+#endif
     }
+#ifdef _WIN32
     if (s_rsx_live) rc_modal_install((HWND)rsx_null_backend_get_hwnd());
+#endif
 
     s_fc_next_tick = GetTickCount64();
 
+    /* RC_FIFO_WAKE=1 (fps plan S2, with runtime patch 7126): wait on the gcm kick event, which a dry ref poll
+     * (cellGcm_ref_on_poll) and, under the same switch, every guest put move (gcm_note_ppu_put) signal; the old
+     * Sleep(4) stays as the timeout, so the 16 ms tick, flips and presents keep their cadence. Off: Sleep(4), as before
+     * (measured: the walker idles 8-16 ms per heavy A4O frame between kicks, in a 2026-11-24 run). */
+    const char* fw = getenv("RC_FIFO_WAKE");
+    HANDLE kick = (fw && *fw && *fw != '0') ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
+    if (fw && *fw && *fw != '0')
+        fprintf(stderr, "[frame] RC_FIFO_WAKE: the frame loop waits on the gcm kick event (4 ms timeout)%s\n",
+                kick ? "" : " -- no event, Sleep(4)");
+
     for (;;) {
-        Sleep(4);
+        if (kick) WaitForSingleObject(kick, 4);
+        else Sleep(4);
         ULONGLONG now = GetTickCount64();
         rc_mouse_cursor_tick();
         rc_frame_ticks(now);
@@ -843,6 +914,26 @@ static bool alloc_guest_vm(void)
     AddVectoredExceptionHandler(1, vm_commit_veh);
     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
     ppu_vm_size = 0;              /* the whole space is backed; no OOB guard needed */
+#elif defined(__linux__)
+    /* Killzone 3 vulkan-linux db3f5dfe (port/kz3/main.cpp): the VM must be 4 GiB aligned
+     * for guest address recovery, and page aligned for vm_commit's mprotect. */
+    constexpr uintptr_t size = uintptr_t{1} << 32;
+    constexpr size_t mapping_size = VM_SIZE + size;
+    void* mapping = mmap(nullptr, mapping_size, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (mapping == MAP_FAILED) return false;
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(mapping);
+    const uintptr_t aligned = (raw + size - 1) & ~(size - 1);
+    const size_t tail = raw + mapping_size - aligned - VM_SIZE;
+    if (aligned != raw) munmap(mapping, aligned - raw);
+    if (tail) munmap(reinterpret_cast<void*>(aligned + VM_SIZE), tail);
+    auto* base = reinterpret_cast<uint8_t*>(aligned);
+    if (mprotect(base, size, PROT_READ | PROT_WRITE) != 0) {
+        munmap(base, VM_SIZE);
+        return false;
+    }
+    vm_base = base;
+    ppu_vm_size = 0;
 #else
     /* No vectored exception handlers off Windows, so the arena is committed up
      * front and lazily backed by the OS: only pages the title touches cost
@@ -944,8 +1035,11 @@ static void start_diagnostics(void)
 {
     const char* wd = getenv("RC_WATCHDOG");
     if (wd && *wd) CreateThread(NULL, 0, rc_watchdog, (LPVOID)wd, 0, NULL);
+#ifdef _WIN32
+    /* ASSUMPTION: the scripted WM_CLOSE diagnostic is tied to the Win32 window. */
     const char* tc = getenv("RC_TEST_CLOSE");   /* scripted window close for test runs */
     if (tc && *tc) CreateThread(NULL, 0, rc_test_close, NULL, 0, NULL);
+#endif
     const char* tf = getenv("RC_TEST_FATAL");   /* forced fatal error / crash, for the log and crash-file tests */
     if (tf && *tf) CreateThread(NULL, 0, rc_test_fault, (LPVOID)0, 0, NULL);
     const char* tx = getenv("RC_TEST_CRASH");
@@ -972,10 +1066,14 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
 int main(int argc, char** argv)
 {
     rc_cpu_check();   /* first: a CPU lacking a feature this build requires gets a message and exit code 3 */
+    rc_abort_trap_install();   /* abort()/std::terminate/... print "[abort-trap]" + a backtrace (RC_ABORT_TRAP=0: off) */
     if (argc < 2) {
         printf("usage: %s <PPU ELF>\n", argv[0]);
         return 2;
     }
+#ifdef __linux__
+    s_restart_argv = argv;
+#endif
 
     {   /* the log: <exe folder>/logs/<game id>/ (RC_LOG_DIR overrides); the header block is written here */
         rc_run_info ri = {};
@@ -1020,7 +1118,13 @@ int main(int argc, char** argv)
      *                   and indexed triangle draws use the guest index buffer directly (R&C 7013). ToD Metropolis:
      *                   LD_VTX_GPU_VERIFY found 0 differing draws in 3.27M (tods-ng-r1); flips 8.6 -> 10.7 (p1/p2),
      *                   12.3 -> 13.7 (s0/s1) with the same picture. Set either to 0 for the CPU path. */
-    static const char* const rc_env[][2] = { {"PS3_CAMERA", "0"}, {"RSX_LIVE_DRAW", "1"},
+    static const char* const rc_env[][2] = { {"PS3_CAMERA", "0"},
+#if defined(__linux__) && defined(PS3RECOMP_RSX_VULKAN)
+                                              {"PS3RECOMP_VK_GUEST_PROGRAMS", "1"},
+                                              {"PS3RECOMP_VK_WINDOW", "1"},
+#else
+                                              {"RSX_LIVE_DRAW", "1"},
+#endif
                                               {"GCM_PARK_WAIT_MS", "86400000"},
                                               {"LD_VTX_GPU", "1"}, {"LD_VTX_GPU_INDEX", "1"} };
     for (const auto& e : rc_env) {

@@ -3,7 +3,7 @@
 # Windows (MinGW cross):   nix develop .#win --command bash -c 'cmake -S launcher -B build/launcher-win -G Ninja \
 #                              -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake && cmake --build build/launcher-win'
 cmake_minimum_required(VERSION 3.20)
-project(qwark_launcher VERSION 0.4.1 LANGUAGES CXX)
+project(qwark_launcher VERSION 0.4.2 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -62,7 +62,7 @@ if(LAUNCHER_KIT_MANIFEST)
     message(FATAL_ERROR "LAUNCHER_KIT_MANIFEST: download_url is not a GitHub release download: ${LAUNCHER_KIT_URL}")
   endif()
   set(LAUNCHER_REPO_API "https://api.github.com/repos/${CMAKE_MATCH_1}/${CMAKE_MATCH_2}")
-  string(REPLACE "-build-windows-x64.zip" "-launcher-symbols.zip" LAUNCHER_SYMBOLS_URL "${LAUNCHER_KIT_URL}")
+  string(REPLACE "-Windows-x64.zip" "-launcher-symbols.zip" LAUNCHER_SYMBOLS_URL "${LAUNCHER_KIT_URL}")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${LAUNCHER_KIT_MANIFEST}")
   message(STATUS "launcher: build kit ${LAUNCHER_KIT_RELEASE} sha256 ${LAUNCHER_KIT_SHA256}")
 elseif(LAUNCHER_RELEASE_API)

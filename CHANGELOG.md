@@ -3,14 +3,56 @@
 All notable user-facing changes, newest first, in the style of [Keep a Changelog](https://keepachangelog.com/). The
 project is a pre-release (early work, not playable yet): see [RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-02 (pre-release)
+
+Summary: *All 4 One* runs faster and draws its fourth location without ghost frames, scripted runs from saves reach its first eight locations, and the games move to ps3recomp 0.19.0; the launcher handles the Collection's discs and follows your desktop's scale.
+
+The launcher keeps the art of 0.4.1. The games' code is new since 0.4.1 and is now built on ps3recomp 0.19.0. No game
+was played through by hand. Patch numbers name this repository's own fixes on top of ps3recomp, the files in
+[`port/patches/`](port/patches/). Known issue new in this release: in *All 4 One*'s location 1 (Aldaros Plains) a dark
+smear shows near the hero and the glass in the light shaft is dark violet; the PS3 and the RPCS3 emulator do not show
+them. All known issues: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
 
 ### [All games]
+- Start a built game directly by adding `--play ID` to RecompLauncher's launch options. The launcher reports the first game process's exit code and shows a general game error when that code cannot be used.
+- Build stops before recompiling if the processor lacks SSE4.1 and shows which game needs it.
+- Redact recognised home folders and account names in `firstrun.log`.
+- Document the SSE4.1 requirement of every game, game exit codes, the Linux headless GLX startup issue, and which logs redact paths.
+- The release's Windows downloads have new names: the full download (launcher and build kit) is now
+  `Qwarks-Awakening-<version>-Windows-x64.zip` (was `...-build-windows-x64.zip`) and the launcher-only zip is
+  `Qwarks-Awakening-<version>-launcher-only.zip` (was `...-launcher-windows-x64.zip`), so that RecompLauncher installs
+  the full download. The setup `.exe` and the Linux downloads keep their names.
 - The SPURS threads that run recompiled SPU code (kernel, policy-module worker and job-chain threads) reserve the same
   host stack as ordinary SPU threads, 16 MiB instead of 1 MiB (patch 6510, contributed by Tzeentchnet in
   [PR #28](https://github.com/undecuple/qwarks-awakening/pull/28)). The contributor reports that this stops a stack
   overflow in *Tools of Destruction*'s Metropolis physics jobs on native Windows. Checked here with a host test only;
   not yet confirmed in a game run.
+- The games are built on ps3recomp 0.19.0 (0.4.1 used 0.18.0), with this repository's patches carried over. Scripted
+  new games of nine games (all but *Deadlocked HD*) each reached their first level on a laptop with a GeForce GTX 1050
+  (2026-11-27).
+- Two graphics fixes found by comparing the port's graphics commands with the PS3's: the second blend colour, used with
+  half-float render targets, was read from the wrong command (patch 2006), and a clear now clears every colour target
+  bound at the time, not only the first (patch 2177). Neither changed the picture in the *All 4 One* runs that
+  included them (2026-11-25 and 2026-11-26).
+- When a game unlocks two trophies at the same moment, both are saved. The two unlocks wrote the same file at once, so
+  one could be lost and the platinum check could miscount; the trophy calls now take turns (patch 7130). Checked with a
+  host test (eight threads at once; it fails without the fix); not yet checked across two game runs.
+
+### [A4O] *All 4 One*: boots
+- Faster: the game's own jobs on the SPU co-processors (its 27 job programs and their kernel) are built with SSE4.1,
+  with the multiply-add results bit for bit those of the plain build (patch 7127; checked with a host test over every
+  SPU helper and its edge cases). In three pairs of scripted runs from the same Luminopolis save with the same input
+  (720 seconds each, 2026-11-25), the average frame rate went from 17.3 to 22.5 frames per second (+30 %), higher in
+  every pair; frames with 6,000 draws or more went from 8.8 to 10.4 frames per second.
+- Location 4, Octonok Cay (seaside), no longer shows several frames drawn over each other. A texture that starts where a
+  large shadow surface starts was taken from that surface although their rows have different lengths; a surface now
+  serves a texture only when the row lengths match (patch 7129). In a scripted run from a save (2026-11-26) every
+  screenshot was clean and matched the RPCS3 emulator's picture of the same point.
+- Scripted runs that load saves reached each of the campaign's locations 1 to 8 (crumbler, rootworm, nest, seaside,
+  terawatt, phonica_moon, polar_sea, creature_collector) and moved the character there (2026-11-25 to 2026-11-30); in
+  one of them the pause menu and its Options page opened and closed (2026-11-30). Scripted runs, not play.
+- Known issue: in location 1, Aldaros Plains (crumbler), a dark smear shows near the hero and the glass in the light
+  shaft is dark violet; the PS3 and the RPCS3 emulator do not show them (scripted runs, 2026-11-25 to 2026-12-01).
 
 ### [Launcher]
 - *Ratchet & Clank Collection*: a disc folder or ISO chosen on the Collection's card (Add game or the Files page) is
@@ -25,8 +67,16 @@ project is a pre-release (early work, not playable yet): see [RELEASE-CRITERIA.m
   window on a large screen no longer draws everything oversized: it shows more game cards per row instead. Settings >
   Appearance > Interface size (Small, Normal, Large) makes them smaller or larger; on Windows the launcher is
   per-monitor DPI aware and follows the scale of the monitor it is on.
+- `recomplauncher.json` lists each game as its own entry, with the game files and saves of that game, so RecompLauncher
+  asks for each game's own copy. Checked against RecompLauncher's published format with a test; not yet tried in
+  RecompLauncher by hand.
 
-## [0.4.1] - 2026-11-23 (pre-release)
+### Test setup
+- The game runs named above (2026-11-25 to 2026-12-01) used the Windows programs under Proton on Linux, built from
+  development versions of this release's source with the patches each line names: on the main test PC and, where a
+  line says so, on a laptop with a GeForce GTX 1050. None of them was made on Windows itself.
+
+## [0.4.1] - 2026-11-25 (pre-release)
 
 Summary: The builds that stopped with a missing file in 0.4.0 have their files again, and the games' code moves on: *All 4 One* runs on in its first level past the point where it froze and draws its busiest scenes faster, *Into the Nexus* reaches its first level and Ratchet stands in it, *Full Frontal Assault* reaches its first level and keeps drawing there, and two levels of *Tools of Destruction* that stopped drawing now run on.
 

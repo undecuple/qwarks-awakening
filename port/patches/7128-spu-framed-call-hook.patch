@@ -1,0 +1,81 @@
+R&C patch 7128 (fps plan S7 fix #3, 2026-11-25, diagnostic, default off): a timing hook around the framed job calls,
+for RC_IGJOB_PROF (port/rc/a4o).
+
+Why: A4O's main thread waits ~39 ms per heavy frame on SPU 2, and neither the job-wait trace nor [spurs-stuck] names
+the job or its SPU time. The ig kernel calls each job with
+`bisl $r0,$r13` @0x3F8F0 (return 0x3F8F4, kernel image 51), lifted as a framed bisl (patch 7099, spu_bisl_framed).
+What:
+- runtime/spu/spu_drain.c: g_rc_spu_bisl_hook(ctx, return_pc, phase), null by default. spu_bisl_framed calls it with
+  phase 0 before it dispatches, and with phase 1 when the call came back at its return pc with nothing pending;
+  otherwise spu_drain_call_full (the drain that finishes the call) calls phase 1 when it returns. The hook matches its
+  own open call by (return_pc, host_depth). rc_spu_bisl_hook_ctx() hands C++ glue the image id, host depth and LS.
+- runtime/spu/spu_coherency.c: spu_gcmwin_spurs_spu() returns patch 7125's thread-local SPURS SPU number (-1 outside a
+  SPURS policy run).
+Off: one load of the null pointer per framed call and per full drain; no other change of control flow (the hook only
+reads). Every title links it; only port/rc/a4o sets it, with RC_IGJOB_PROF=1.
+Test: port/rc/tests/run_a4o_jobdiag_test.sh (the glue's open/close by return pc and depth, the per-job table and its
+line). Host only: no game run, so the "[igjob] first job call" line of a run is what proves the hook matched.
+
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index f39b4f4..2cdcb3f 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -707,6 +707,8 @@ static __declspec(thread) int s_gcmwin_spurs_spu = -1;
+ static __thread int s_gcmwin_spurs_spu = -1;
+ #endif
+ void spu_gcmwin_set_spurs_spu(int spu_num) { s_gcmwin_spurs_spu = spu_num; }   /* -1 = not in a SPURS run */
++/* R&C patch 7128: the SPURS SPU number this host thread runs (-1 = not in a SPURS policy run), for RC_IGJOB_PROF. */
++int spu_gcmwin_spurs_spu(void) { return s_gcmwin_spurs_spu; }
+ void spu_gcmwin_note(uint32_t spu_id, uint32_t ea, uint32_t size)
+ {
+     const uint32_t b = g_spu_gcmwin_base;
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index e1fe1d7..f7ce7b4 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -744,6 +744,19 @@ int g_spu_jhook_on = 0;
+ void (*g_spu_jcap_xfer)(spu_context*, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd) = 0;
+ void (*g_spu_jcap_irq)(spu_context*, int enter, uint32_t pc) = 0;
+ /* KZ3 patch 1085: a WWS job call that ran on as trampolines ends when the PM's drain returns at its link */
++/* R&C patch 7128 (diagnostic, default off): a timing hook around the framed job calls (spu_bisl_framed). phase 0 = the
++ * call is about to dispatch (registers and LS as the caller left them); phase 1 = control may be back at return_pc
++ * (from spu_bisl_framed when the call came back with nothing pending, else from the drain that finished it, below);
++ * the hook matches its own open call by (return_pc, host_depth) and ignores the rest. Null = off: one load per framed
++ * call and per full drain. Set by title glue (port/rc/a4o: RC_IGJOB_PROF). */
++void (*g_rc_spu_bisl_hook)(spu_context* ctx, uint32_t return_pc, int phase) = 0;
++/* For C++ glue that does not include spu_context.h: the fields the hook reads. */
++void rc_spu_bisl_hook_ctx(const spu_context* ctx, int32_t* image_id, uint32_t* host_depth, const uint8_t** ls)
++{
++    *image_id = (int32_t)ctx->image_id;
++    *host_depth = (uint32_t)ctx->host_depth;
++    *ls = ctx->ls;
++}
+ void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
+ {
+     /* KZ3 patch 1096: this drain returns at return_pc, so a direct indirect hop to it must not happen inside */
+@@ -751,6 +764,7 @@ void spu_drain_call_full(spu_context* ctx, uint32_t return_pc)
+     ctx->hop_ret_pc = return_pc & SPU_LS_MASK;
+     spu_drain_call_body(ctx, return_pc);
+     ctx->hop_ret_pc = hop_ret_saved;
++    if (__builtin_expect(g_rc_spu_bisl_hook != 0, 0)) g_rc_spu_bisl_hook(ctx, return_pc & SPU_LS_MASK, 1);   /* R&C 7128 */
+     extern void (*g_kz3_wtrace)(const char*, int, uint32_t, uint64_t, uint64_t);
+     extern int g_kz3_jobcost;   /* KZ3 patch 1114 */
+     if (__builtin_expect(g_kz3_wtrace != 0 || g_kz3_jobcost || g_spu_jhook_on, 0)) {
+@@ -770,6 +784,7 @@ void spu_bisl_framed(spu_context* ctx, uint32_t return_pc)
+     f.irq_frame = ctx->irq_frame;
+     f.drain_ret_pc = ctx->drain_ret_pc;
+     ctx->call_frame = &f;
++    if (__builtin_expect(g_rc_spu_bisl_hook != 0, 0)) g_rc_spu_bisl_hook(ctx, f.return_pc, 0);   /* R&C patch 7128 */
+     if (SPU_SETJMP(f.env) == 0) {
+         extern void spu_jmp_no_unwind(void*);   /* spu_channels.c */
+         spu_jmp_no_unwind(f.env);
+@@ -785,6 +800,9 @@ void spu_bisl_framed(spu_context* ctx, uint32_t return_pc)
+         g_spu_trampoline_fn = 0;
+     }
+     ctx->call_frame = f.prev;
++    /* R&C patch 7128: the call came back at its return pc with nothing pending (else the drain after it closes it) */
++    if (__builtin_expect(g_rc_spu_bisl_hook != 0, 0) && !g_spu_trampoline_fn && (ctx->pc & SPU_LS_MASK) == f.return_pc)
++        g_rc_spu_bisl_hook(ctx, f.return_pc, 1);
+ }
+ 
+ /* site: 1 drain trampoline, 2 drain after the callee, 3 drain after the 7039 interpreter, 4/5 resolver before/after it */

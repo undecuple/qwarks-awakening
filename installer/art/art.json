@@ -1,6 +1,6 @@
 {
  "format": 1,
- "generator_sha256": "81f245aacf0fb2f87cf31a5e7d0a72eb409fb73bf2c59ea5423b44c28a004f1f",
+ "generator_sha256": "035c816dbde0ba615bc365d403e0db178d939694df4f92d853bc3958f36a22df",
  "fonts_sha256": {
   "Rajdhani-Bold.ttf": "691470dd3286a14e9677940d0bf75796179841ba5215cbda1a2c8910a3226afd",
   "Rajdhani-Medium.ttf": "12ff7dcfe4c206e3875ac53b1762eab57de6a2fa7f5a86c26b97b88d6591eac2",
@@ -10,6 +10,7 @@
  "pillow": "12.3.0",
  "freetype": "2.14.3",
  "numpy": "2.5.2",
+ "webp": "1.6.0",
  "files": {
   "header-100.bmp": {
    "size": [
@@ -109,6 +110,14 @@
    "bytes": 89857,
    "sha256": "748eda11ad430b40528cfc511ed5566f0ae975a72d36f473b200dd1045dbf5f4"
   },
+  "banner.webp": {
+   "size": [
+    1280,
+    320
+   ],
+   "bytes": 989694,
+   "sha256": "d4da04b7d48c1a60d7899d16b8976f02769ad4224bc2c498670f31bb0a5e3aa6"
+  },
   "banner@2x.png": {
    "size": [
     2560,
@@ -116,6 +125,14 @@
    ],
    "bytes": 284084,
    "sha256": "06d186b6a9c66cfb002eb6f3e58c1507e5f6cc04cb110629bbd4d736d48d4f5d"
+  },
+  "banner@2x.webp": {
+   "size": [
+    2560,
+    640
+   ],
+   "bytes": 2237070,
+   "sha256": "1c956adec7c1d520bbf16de2b8d98fa1104acf29c885cd46e5e3d3fced3c01fe"
   },
   "social-preview.png": {
    "size": [

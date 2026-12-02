@@ -1,4 +1,4 @@
-R&C patch 6505 (2026-11-02, coordinator; follow-up to 6500): on MinGW the WWS code-buffer slot table has one definition.
+R&C patch 6505 (2026-11-02; follow-up to 6500): on MinGW the WWS code-buffer slot table has one definition.
 6500 defines g_spu_wws_code_buf_slot[] in spu_context.h with SPU_GATE, which is `__attribute__((weak))` off MSVC.
 MinGW's GNU ld does not merge weak data (KZ3 patch 1130's finding for g_spu_coh_bits): x86_64-w64-mingw32-nm on the
 v0.18.0 tods.exe lists 40 `.weak.g_spu_wws_code_buf_slot.<symbol>` tables, one per object. The port's SPU registration

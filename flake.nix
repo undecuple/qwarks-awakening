@@ -120,11 +120,17 @@
         };
         # `nix develop .#re` : lightweight shell for extraction / analysis
         re = pkgs.mkShell { packages = reTools; shellHook = fixLdflags; };
-        # `nix develop .#peach` : the nightly level sweep's runtime on the second test host peach (CachyOS; tools/peach/,
-        # docs/guides/peach.md): Xvfb, xdotool and ImageMagick for the hidden display and shots, bubblewrap for the run's
-        # sandbox, plain Python for the run provenance. Proton runs directly on the host's libraries (no steam-run).
-        peach = pkgs.mkShell {
-          packages = with pkgs; [ python3 bubblewrap xvfb xdotool imagemagick coreutils procps ];
+        # `nix develop .#linux` : native Linux x86-64 build of each game with the Vulkan draw engine, and its software
+        # Vulkan smoke runs (lavapipe, RC_LVP_ICD). Copied from Killzone 3's vulkan-linux flake (credited in NOTICE.md).
+        linux = pkgs.mkShell {
+          packages = reTools ++ [ pkgs.cmake pkgs.ninja pkgs.pkg-config pkgs.clang_19 pkgs.lld_19 pkgs.gcc pkgs.ccache
+            pkgs.SDL2 pkgs.sdl3 pkgs.vulkan-headers pkgs.vulkan-loader pkgs.vulkan-tools pkgs.vulkan-validation-layers
+            pkgs.glslang pkgs.spirv-tools pkgs.shaderc pkgs.mesa pkgs.xvfb pkgs.xvfb-run pkgs.zlib pkgs.util-linux ];
+          shellHook = fixLdflags + ''
+            export RC_ROOT="$PWD"
+            export LD_LIBRARY_PATH="${pkgs.vulkan-loader}/lib:${pkgs.SDL2}/lib:$LD_LIBRARY_PATH"
+            export RC_LVP_ICD="$(ls ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)"
+          '';
         };
         # `nix develop .#win` : cross-compile the port to Windows x64 (MinGW-w64).
         # Vulkan is loaded at runtime (volk) from vulkan-1.dll, which Proton/the NVIDIA

@@ -17,8 +17,16 @@ trap 'rm -rf -- "$tmp"' EXIT
 cc=${CC:-cc}
 # The real hook lines of vm_write32 / vm_write64 (runtime/ppu/ppu_loader.cpp), verbatim; fails on a tree without 7116.
 python3 -I "$here/put_hook_lines.py" "$PT/runtime/ppu/ppu_loader.cpp" "$tmp/put_hook_lines.h"
+tiling=()
+if [[ -f "$PT/libs/video/rsx_tiling.c" ]]; then
+  tiling+=("$PT/libs/video/rsx_tiling.c")
+fi
+segments=()
+if grep -q '^static void gcm_fifo_next_segment(' "$PT/libs/video/cellGcmSys.c"; then
+  segments+=(-DRC_TEST_FIFO_SEGMENTS)
+fi
 "$cc" -std=gnu17 -O1 -w -I"$PT/include" -I"$PT/libs/video" -DRC_PUT_HOOK_LINES="\"$tmp/put_hook_lines.h\"" \
-  "$here/test_gcm_put_snap.c" "$PT/runtime/platform/win32_compat.c" \
+  "${segments[@]}" "$here/test_gcm_put_snap.c" "$PT/runtime/platform/win32_compat.c" "${tiling[@]}" \
   -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread -o "$tmp/test_gcm_put_snap"
 "$tmp/test_gcm_put_snap" on  > "$tmp/on.txt"  2>&1 || { cat "$tmp/on.txt";  echo "FAIL: mode on";  exit 1; }
 GCM_PUT_SNAP=log "$tmp/test_gcm_put_snap" log > "$tmp/log.txt" 2>&1 || { cat "$tmp/log.txt"; echo "FAIL: mode log"; exit 1; }
@@ -30,6 +38,8 @@ t1=$(grep -c '^\[put-trace\] #1 put 0x00000008 -> 0x00008008 get=0x00000008 .*w@
 t2=$(grep -c '^\[put-trace\] #2 put 0x00008008 -> 0x00000008 get=0x00008008 w@old=0x20000008 ' "$tmp/trace.txt" || true)
 tn=$(grep -c '^\[put-trace\]' "$tmp/trace.txt" || true)
 [[ "$t1" == 1 && "$t2" == 1 && "$tn" == 2 ]] || { cat "$tmp/trace.txt"; echo "FAIL: trace lines ($t1 $t2 $tn)"; exit 1; }
+"$tmp/test_gcm_put_snap" aperture || { echo "FAIL: local aperture"; exit 1; }
+"$tmp/test_gcm_put_snap" remap || { echo "FAIL: IO remap"; exit 1; }
 grep -h '^\[gcm_put_snap\] .* PASS\|^\[gcm-putsnap\] test:\|^\[put-trace\]' "$tmp/on.txt" "$tmp/log.txt" "$tmp/off.txt" "$tmp/trace.txt"
 python3 -I "$here/test_put_store_route.py" "$PT"
 echo "[run_gcm_put_snap_test] PASS"

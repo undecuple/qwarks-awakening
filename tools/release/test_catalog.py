@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
@@ -491,7 +492,7 @@ def run(tmp):
             rc = catalog.main(["scan"])
     except SystemExit as e:
         rc = e.code
-    check(rc == 2, "CLI: scan with nothing to look at is still a usage error")
+    check(rc == 91, "CLI: scan with nothing to look at is still a usage error")
     run_rpcs3(tmp)
     run_locations(tmp)
     run_eboot(tmp)
@@ -500,7 +501,67 @@ def run(tmp):
     run_online(tmp)
     run_phase4_scan(tmp)
     run_unofficial(tmp)
+    run_play_status(tmp)
     run_collection_choice(tmp)
+
+
+def run_play_status(tmp):
+    if os.name != "posix":
+        return  # POSIX fixture executable for the host simulation of the Windows engine branch
+    root = os.path.join(tmp, "play-status")
+    exe, program, library = (os.path.join(root, name) for name in ("fake-game", "program", "fixtures.json"))
+    wr(exe, (f"#!{sys.executable}\nimport os, signal, sys\nprint('fake game ran', flush=True)\n"
+             "print('GAME_RESULT game=tods kind=exit code=0', flush=True)\n"
+             "code = int(os.environ['FAKE_GAME_STATUS'])\n"
+             "if code < 0: os.kill(os.getpid(), -code)\n"
+             "sys.exit(code)\n").encode())
+    os.chmod(exe, 0o755)
+    wr(program)
+    wr(library, json.dumps({"schema": 1, "games": [{"id": "tods", "build": {"exe": exe},
+                                                    "files": {"eboot": program}}]}).encode())
+    # Use the actual catalog CLI's Windows dispatch while the fake game is a native host process.
+    driver = "import catalog, sys; sys.platform = 'win32'; sys.exit(catalog.launcher_cli(catalog.main))"
+    base = [sys.executable, "-c", driver, "play", "--library", library]
+
+    def play(*args, code=0):
+        return subprocess.run(base + list(args), cwd=HERE, env=dict(os.environ, FAKE_GAME_STATUS=str(code)),
+                              capture_output=True, text=True, timeout=10)
+
+    for code, expected in ((0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (70, 70), (90, 92), (91, 92), (241, 241), (-15, 92)):
+        r = play("--game", "tods", "--exit-with-game", code=code)
+        kind = "signal" if code < 0 else "exit"
+        check(r.returncode == expected and "fake game ran" in r.stderr and f"EXITED game=tods code={code} " in r.stderr
+              and r.stdout == f"GAME_RESULT game=tods kind={kind} code={abs(code)}\n",
+              f"Windows play: verified game result {kind} {code} reaches the caller as {expected}")
+    for raw, expected in ((0xc0000005, -1073741819), (0xffffffff, -1)):
+        result = io.StringIO()
+        with patch.object(catalog.sys, "platform", "win32"):
+            rc = catalog.launcher_cli(lambda: catalog.game_status("tods", raw, result))
+        check(rc == expected and result.getvalue() == f"GAME_RESULT game=tods kind=exit code={raw}\n",
+              f"Windows wait conversion preserves all bits of {raw:#x}")
+    for code in (3, 4, 70):
+        r = play("--game", "tods", code=code)
+        check(r.returncode == 0 and f"EXITED game=tods code={code} " in r.stdout,
+              f"Windows play: interactive reports game code {code} and returns 0")
+    r = play("--game", "tods", "--exit-with-game", "--dry-run", code=70)
+    check(r.returncode == 0 and json.loads(r.stdout)["argv"] == [exe, program], "Windows play: direct dry run only plans")
+    r = play("--exit-with-game")
+    check(r.returncode == 91 and "--game" in r.stderr, "Windows play: missing game option returns 91")
+    r = play("--game", "unknown", "--exit-with-game")
+    check(r.returncode == 90 and "REASON Unknown game id" in r.stderr and "STARTED" not in r.stderr and not r.stdout,
+          "Windows play: unknown game returns 90 before starting a child")
+    os.chmod(exe, 0o644)
+    r = play("--game", "tods", "--exit-with-game")
+    check(r.returncode == 90 and "REASON" in r.stderr and "STARTED" not in r.stderr and not r.stdout,
+          "Windows play: could not spawn the game returns 90")
+    for helper_rc, expected in ((1, 90), (2, 91), (130, 130)):
+        with patch.object(catalog, "run_build", return_value=helper_rc):
+            rc = catalog.main(["build", "--library", library, "--game", "tods", "--toolchain", "unused"])
+        check(rc == expected, f"Build engine: helper code {helper_rc} becomes launcher status {expected}")
+    wr(library, b"[]")
+    r = play("--game", "tods", "--exit-with-game")
+    check(r.returncode == 90 and "Traceback" in r.stderr and "STARTED" not in r.stdout,
+          "Windows play: engine exception returns 90")
 
 
 # ------------------------------------------------------------------------------------------------- RPCS3 source
@@ -902,8 +963,8 @@ def run_locations(tmp):
     rc3, _, e3 = cli("set-location", "--library", lf, "nokey", "x")
     rc4, _, e4 = cli("set-location", "--library", lf, "library_folders", found)
     rc5, _, e5 = cli("set-location", "--library", lf, "build", os.path.join(root, "exdata", "b"))
-    check(rc1 == 2 and "nosuch" in e1 and rc2 == 2 and rc3 == 2 and rc4 == 2 and "--add" in e4 and rc5 == 2,
-          "CLI: unknown game / slot / key, list key without --add, forbidden path -> exit 2 with a message")
+    check(rc1 == 91 and "nosuch" in e1 and rc2 == 91 and rc3 == 91 and rc4 == 91 and "--add" in e4 and rc5 == 91,
+          "CLI: unknown game / slot / key, list key without --add, forbidden path -> exit 91 with a message")
     check(open(lf, "rb").read() == before, "CLI: a refused command leaves library.json untouched")
 
     # --- launcher preferences: prefs block, no rescan, kept by rescans and other edits
@@ -917,8 +978,8 @@ def run_locations(tmp):
     before = open(lf, "rb").read()
     rc1, _, e1 = cli("set-pref", "--library", lf, "theme", "purple")
     rc2, _, e2 = cli("set-pref", "--library", lf, "theme")
-    check(rc1 == 2 and "system, light, dark" in e1 and rc2 == 2 and open(lf, "rb").read() == before,
-          "CLI: set-pref with a bad or no value -> exit 2, file untouched")
+    check(rc1 == 91 and "system, light, dark" in e1 and rc2 == 91 and open(lf, "rb").read() == before,
+          "CLI: set-pref with a bad or no value -> exit 91, file untouched")
     rc, o, _ = cli("set-pref", "--library", lf, "theme", "--reset")
     check(rc == 0 and "prefs" not in catalog.read_library(lf), "CLI: set-pref --reset drops the key (and the empty block)")
 
@@ -1121,9 +1182,9 @@ def run_eboot(tmp):
     rc, o, _ = cli("check-eboot", "--game", "tods", unk)
     check(rc == 0 and o.startswith("WARN [Unknown build] Unknown build, may still work."), "CLI: check-eboot unknown build -> exit 0, WARN")
     rc, o, _ = cli("check-eboot", "--game", "rc2", "--json", a_self)
-    check(rc == 1 and json.loads(o)["tag"] == "Encrypted", "CLI: check-eboot on an encrypted file (Collection child) -> exit 1, JSON")
+    check(rc == 90 and json.loads(o)["tag"] == "Encrypted", "CLI: check-eboot on an encrypted file (Collection child) -> exit 90, JSON")
     rc, _, e = cli("check-eboot", "--game", "nosuch", unk)
-    check(rc == 2 and "nosuch" in e, "CLI: check-eboot with an unknown game -> exit 2")
+    check(rc == 91 and "nosuch" in e, "CLI: check-eboot with an unknown game -> exit 91")
 
 
 def run_digital(tmp):
@@ -1334,18 +1395,18 @@ def run_settings(tmp):
                        ("display.upscale_sharpness", "0.50", "0.5")):
         rc, o, e = cli("set-setting", "--data", data, "--shared", k, v)
         if want is None:
-            check(rc == 2 and "unknown key" in e, f"set-setting {k} {v!r} refused: {e.strip()}")
+            check(rc == 91 and "unknown key" in e, f"set-setting {k} {v!r} refused: {e.strip()}")
         else:
             check(rc == 0 and json.loads(o)["shared"][k] == want, f"set-setting {k} {v!r} -> {want!r}")
     for k, v in (("display.mode", "huge"), ("display.size", "10x10"), ("mouse.sensitivity", "-1"),
                  ("keyboard.cross", "A, B, C"), ("display.window_x", "5"), ("keyboard.square", "G"),
                  ("display.upscale", "dlss"), ("display.upscale_sharpness", "2.5"), ("display.upscale_sharpness", "soft")):
         rc, _, e = cli("set-setting", "--data", data, "--shared", k, v)
-        check(rc == 2 and e.strip(), f"bad value refused: {k} {v!r} ({e.strip()[:60]})")
+        check(rc == 91 and e.strip(), f"bad value refused: {k} {v!r} ({e.strip()[:60]})")
     rc, _, e = cli("set-setting", "--data", data, "--shared", "display.mode")
-    check(rc == 2 and "VALUE" in e, "set-setting without a value -> exit 2")
+    check(rc == 91 and "VALUE" in e, "set-setting without a value -> exit 91")
     rc, _, e = cli("set-setting", "--data", data, "--game", "nosuch", "display.mode", "fullscreen")
-    check(rc == 2 and "nosuch" in e, "set-setting for an unknown game -> exit 2")
+    check(rc == 91 and "nosuch" in e, "set-setting for an unknown game -> exit 91")
     t = rd(sh_keys)
     check(t.startswith("# Key bindings and mouse of every game") and "[keyboard]\ncross = Space, F\nstart = Escape, P\nls_up = none, I\n" in t and
           "[mouse]\nsensitivity = 4\nlook = on\n" in t, "shared keybinds.ini: [keyboard] and [mouse] (%r)" % t[-120:])
@@ -1494,7 +1555,7 @@ def run_online(tmp):
     rc, out, _ = cli("get-online", "--shared-dir", d)
     check(rc == 0 and json.loads(out)["folder"] == os.path.abspath(d), "online CLI: get-online prints JSON")
     rc, _, err = cli("set-online", "--shared-dir", d, "--preset", "x")
-    check(rc == 2 and "--address" in err, "online CLI: --preset needs --address")
+    check(rc == 91 and "--address" in err, "online CLI: --preset needs --address")
     rc, out, _ = cli("set-online", "--shared-dir", d, "--method", "off")
     check(rc == 0 and json.loads(out)["method"] == "off", "online CLI: set-online --method off")
     leftovers = [f for d_, _, fs in os.walk(d) for f in fs if f.endswith(".tmp")]
@@ -1555,7 +1616,7 @@ def run_unofficial(tmp):
     check(catalog.read_library(lf).get("games") == lib["games"] and "unofficial" not in catalog.read_library(lf),
           "unofficial: other prefs do not add entries")
     rc, _, e = cli("set-pref", "--library", lf, "unofficial", "maybe")
-    check(rc == 2 and "off, on" in e, "unofficial: set-pref accepts only on / off")
+    check(rc == 91 and "off, on" in e, "unofficial: set-pref accepts only on / off")
     rc, o, _ = cli("set-pref", "--library", lf, "unofficial", "on")
     lib = catalog.read_library(lf)
     u = {x["id"]: x for x in lib.get("unofficial", [])}
@@ -1575,7 +1636,7 @@ def run_unofficial(tmp):
     r2 = cli("unofficial-set", "--library", lf, "--game", "unofficial-tods", os.path.join(root, "nope.exe"))
     r3 = cli("unofficial-set", "--library", lf, "--game", "unofficial-tods", txt)
     r4 = cli("unofficial-set", "--library", lf, "--game", "unofficial-tods", os.path.join(root, "theirs"))
-    check(r1[0] == 2 and r2[0] == 2 and r3[0] == 2 and r4[0] == 2 and ".exe" in r3[2] and open(lf, "rb").read() == before,
+    check(r1[0] == 91 and r2[0] == 91 and r3[0] == 91 and r4[0] == 91 and ".exe" in r3[2] and open(lf, "rb").read() == before,
           "unofficial: unknown id, missing file, non-.exe and a folder are refused, library.json untouched")
     rc, o, _ = cli("unofficial-set", "--library", lf, "--game", "unofficial-tods", tod)
     lib = catalog.read_library(lf)
@@ -1615,7 +1676,7 @@ def run_unofficial(tmp):
     check(rc == 0 and t["state"] == "not_set_up" and t["exe"] is None and "unofficial-tods" not in lib["unofficial_exes"],
           "unofficial: clearing forgets the path (the file itself is never touched)")
     check(os.path.isfile(tod), "unofficial: clearing leaves their file alone")
-    check(cli("unofficial-clear", "--library", lf, "--game", "nosuch")[0] == 2, "unofficial: clear of an unknown id -> exit 2")
+    check(cli("unofficial-clear", "--library", lf, "--game", "nosuch")[0] == 91, "unofficial: clear of an unknown id -> exit 91")
     # off again: entries gone, own games as before, chosen paths remembered
     rc, _, _ = cli("set-pref", "--library", lf, "unofficial", "off")
     lib = catalog.read_library(lf)

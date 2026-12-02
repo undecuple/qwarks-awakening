@@ -14,7 +14,7 @@ img=2 pc=0x01714 status=0x2 (STOPPED_BY_STOP) lr=0x09248, at t~187 s, the same a
 first usleep at lr 0x75A160 (func_0075A0B8, allocation loop on that ring) is l.60951, the freeze second, and it is the
 only usleep site from there to the end (a4o-7099: lr 0x759428 from t=468). nexus-wwatch2 l.21954/21958: the same trap
 (pc 0x01714 status 0x2 lr 0x0BE68) from t~139 s. Earlier: a4o-scr-y2 (2026-11-10) the same trap at 186 s, and runs
-a4o-ie-1 (KZ3_SPU_MACHSTAT_IE=1) and a4o-6508-1 had no wid 4 stuck report (porting-status 2026-11-10 04:58-06:17).
+a4o-ie-1 (KZ3_SPU_MACHSTAT_IE=1) and a4o-6508-1 had no wid 4 stuck report (2026-11-10).
 The unmerged R&C 6508 (same semantics) was held back by tods-6508-1 "6 restarts, 7 Lua pairs"; since 2026-11-11 the ToD
 gate counts those as respawns (pairs = restarts + 1, fps dependent: base runs pass with 7 and 9), so that run is not
 evidence against it.

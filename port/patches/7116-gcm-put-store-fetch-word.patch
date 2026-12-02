@@ -1,6 +1,6 @@
 R&C patch 7116: keep the word an idle RSX fetches when the guest moves put (gcm walker). Upstream candidate (general
 runtime + lifter fix; not yet proposed upstream). Built from the preplan draft-h1-walker-race.patch with all the
-review fixes (work/coord/preplan-1123/ffa/review.md). NOT run in a game yet: host tests only.
+review fixes. NOT run in a game yet: host tests only.
 
 Problem (H1, walker race). Facts:
 - [read in code] Full Frontal Assault 0x006F6138 (lifted ppu_recomp_035.cpp, func_006F6138), frame end, first
@@ -9,10 +9,10 @@ Problem (H1, walker race). Facts:
   at GET (l.11241-11244), with no wait for the RSX to take the JUMP-back; then resets the per-frame scratch ring the
   block came from. The same "put back to GET, no wait" shape is read in Into the Nexus 1.01 0x005F8AF8 (first
   injector) and the second injectors FFA 0x0073A4EC, Nexus 1.01 0x0063D3F4, A4O 0x006DC25C, ACiT 1.20 0x005F46F0
-  (work/coord/decomp-q-1123/ffa-inject.md + -check.md). Whether the non-FFA sites run is not measured.
+  (read in the lifted PPU code of each title). Whether the non-FFA sites run is not measured.
 - [read in code] The walker reads put once per pass on the frame thread (cellGcmSys.c gcm_rsx_process_fifo_unlocked),
   and nothing wakes it on a PPU put store.
-- [measured] ls-ffa-newgame-luamsg-1120-124120: put = 0x006080B8, the walker resumes there, decodes 0x49FC9A00
+- [measured] an FFA new-game run (2026-11-20): put = 0x006080B8, the walker resumes there, decodes 0x49FC9A00
   (scratch data), CALL 0x14 / FEED0001, "FIFO JUMP to unmapped", resync to put; ~1 flip per 6 s in phoenix_ph1.
 - [read, src:rpcs3-rsxfifo, behaviour only, nothing copied] RPCS3's puller re-reads put on every idle poll, fetches
   the word at get right after put moves and executes from its fetch cache; its FFA reference run shows no FIFO error.
@@ -44,8 +44,8 @@ Fix:
     That covers FFA's single JUMP-back word; a title that reuses later words of the span before the walker's next pass
     is not covered.
   - The slot is dropped on a resync (gcm_fifo_resync_why), when a pass starts at another offset, by a newer keep
-    (counted as dropped), and by the runtime's own put stores, which do not go through the hook: the two ring
-    recycle paths and cellGcm_syscall_set_fifo.
+    (counted as dropped), and by the runtime's own put stores, which do not go through the hook: ring recycle,
+    v0.19.0's segment advance (#566), and cellGcm_syscall_set_fifo.
   - Counter line `[gcm-putsnap] <when>: hook=N kept=N used=N changed=N dropped=N (mode M)`: every
     GCM_PUT_SNAP_STATS seconds of walker passes (default 30, 0 = exit only) and at exit (atexit). hook = guest put
     stores seen, kept = words kept, used = kept words taken by the fetch, changed = of those, words memory no longer
@@ -71,9 +71,9 @@ Tests (host, no game data):
   line and nothing else. Negative controls: the route test against the tree without this patch fails 24 of 307
   checks; the extractor fails on a ppu_loader.cpp without it; removing either recycle path's gcm_put_snap_forget(),
   vm_write64's low-word branch or its put-EA-0 guard, or moving vm_write32's hook after the store fails the test.
-Runs needed before merge (coordinator): re-lift + rebuild every title that is built (tools/lift.sh: tods, acit120,
+Runs needed before merge: re-lift + rebuild every title that is built (tools/lift.sh: tods, acit120,
 nexus101, ffa, a4o, qfb, dlhd, collection, collection_rc1, collection_rc2, collection_rc3; acit / nexus are the
-disc-1.00 lifts, not built), then FFA newgame (the fix) and the guards in work/coord/preplan-1123/ffa/plan.md s.5
+disc-1.00 lifts, not built), then FFA newgame (the fix) and five guard runs
 (G1-G5), each recording the counter line; FFA must show hook > 0, kept > 0.
 
 --- a/libs/video/cellGcmSys.c
@@ -133,7 +133,7 @@ disc-1.00 lifts, not built), then FFA newgame (the fix) and the guards in work/c
 + * back to GET with no wait for the RSX to take the JUMP-back, restores the word at GET and later resets the per-frame
 + * scratch ring the block came from (read in the lifted code). The port's walker then found scratch data at IO
 + * 0x006080B8 (0x49FC9A00 ...), decoded it, hit "FIFO JUMP to unmapped" and resynced to put about once per flip
-+ * (measured: ls-ffa-newgame-luamsg-1120-124120, ~1 flip per 6 s in phoenix_ph1). The same shape (put back to GET, no
++ * (measured in an FFA new-game run on 2026-11-20: ~1 flip per 6 s in phoenix_ph1). The same shape (put back to GET, no
 + * wait) is read in Into the Nexus 1.01 0x005F8AF8 / 0x0063D3F4, All 4 One 0x006DC25C and A Crack in Time 1.20
 + * 0x005F46F0; whether those run is not measured.
 + *
@@ -260,7 +260,15 @@ disc-1.00 lifts, not built), then FFA newgame (the fix) and the guards in work/c
                  s_fifo_getoff = io_begin;                          /* get */
                  put = io_begin;
                  /* Count it as the walker taking the JUMP to begin. The title's
-@@ -3984,6 +4117,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
+@@ -3960,6 +4093,7 @@ static void gcm_fifo_next_segment(u32 ctx)
+     /* The JUMP has to be in memory before `put` lets the walker reach it. */
+     atomic_thread_fence(memory_order_release);
+     vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_cur);      /* put: up to the JUMP */
++    gcm_put_snap_forget();                              /* R&C patch 7116: put moved without the hook */
+     if (s_gcm_kick_ev) SetEvent(s_gcm_kick_ev);          /* start the walker now */
+     /* The walker is a whole lap behind only if it is still inside the next
+      * segment. Bounded on no progress, like the recycle wait below. */
+@@ -3984,6 +4118,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
           * word at `current` before the jump lands there. */
          atomic_thread_fence(memory_order_release);
          vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);        /* put = begin */

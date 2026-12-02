@@ -129,6 +129,12 @@ int main(int argc, char** argv)
     CHECK(sc(sys_fs_stat, gstr("/dev_hdd0/game/BCUS98127/USRDIR/a.bin"), STAT, 0, 0) == 0 && rd64(STAT + 0x14) == 1500000000ull,
           "stat a.bin mtime %llu", (unsigned long long)rd64(STAT + 0x14));
     CHECK(!exists(g_upper, "game/BCUS98127/USRDIR/a.bin"), "a read must not copy up");
+    const int exclusive = CELL_FS_O_WRONLY | CELL_FS_O_CREAT | CELL_FS_O_EXCL | CELL_FS_O_TRUNC;
+    CHECK(sc(sys_fs_open, gstr("/dev_hdd0/game/BCUS98127/USRDIR/a.bin"), exclusive, FDOUT, 0) == (int32_t)CELL_EEXIST,
+          "raw exclusive create rejects a lower-only file");
+    CHECK(!exists(g_upper, "game/BCUS98127/USRDIR/a.bin"), "raw exclusive create must not shadow the lower file");
+    CHECK(read_all("/dev_hdd0/game/BCUS98127/USRDIR/a.bin", buf, 256) == 7 && !strcmp(buf, "LOWER-A"),
+          "raw exclusive create preserves the lower bytes");
     /* 2 create lands in the upper */
     CHECK(write_at("/dev_hdd0/game/BCUS98127/USRDIR/new.bin", CELL_FS_O_WRONLY | CELL_FS_O_CREAT | CELL_FS_O_TRUNC, "NEW") == 0, "create new.bin");
     CHECK(exists(g_upper, "game/BCUS98127/USRDIR/new.bin") && !exists(g_lower, "game/BCUS98127/USRDIR/new.bin"), "new.bin in the upper only");

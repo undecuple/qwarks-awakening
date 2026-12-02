@@ -1,0 +1,61 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -185,6 +185,10 @@
+             "-DCMAKE_PREFIX_PATH=<prefix>.")
+     endif()
+-
++
++    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++        target_sources(ps3recomp_runtime PRIVATE runtime/host/pad_keyboard_sdl2.c)
++    endif()
++
+     find_package(Threads REQUIRED)
+     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
+ endif()
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -274,6 +274,11 @@
+  * KZ3 patch 4010: the pads are SDL3, loaded at run time, but the window (and so the keyboard state) is the SDL2 the
+- * runtime links for the RSX and audio backends, so these two come from SDL2. Declared by hand: SDL2's header would
+- * clash with the SDL3 subset above. Scancodes are USB HID usages, the same in SDL2 and SDL3. */
++ * runtime links for the RSX and audio backends. Scancodes are USB HID usages,
++ * the same in SDL2 and SDL3. */
++#if defined(__linux__)
++/* Build the SDL2 keyboard calls separately from the SDL3 gamepad ABI checks. */
++extern int pad_host_window_focused(void);
++extern int pad_key_down(int key);
++#else
+ extern const unsigned char* SDL_GetKeyboardState(int* numkeys);
+ extern void* SDL_GetKeyboardFocus(void);
+ static int pad_host_window_focused(void)
+@@ -284,6 +289,7 @@
+ {
+     return SDL_GetKeyboardState(NULL)[key] != 0;
+ }
++#endif
+ #define PADKEY_UP 82   /* SDL_SCANCODE_UP */
+ #define PADKEY_DOWN 81   /* SDL_SCANCODE_DOWN */
+ #define PADKEY_LEFT 80   /* SDL_SCANCODE_LEFT */
+diff --git a/runtime/host/pad_keyboard_sdl2.c b/runtime/host/pad_keyboard_sdl2.c
+new file mode 100644
+--- /dev/null
++++ b/runtime/host/pad_keyboard_sdl2.c
+@@ -0,0 +1,16 @@
++#if defined(__linux__)
++/* The Linux RSX window pumps SDL2 events. Read its keyboard through the same
++ * API, including when SDL2 is sdl2-compat over SDL3. Keep the SDL2 declarations
++ * out of cellPad.c, which checks the dynamically loaded SDL3 gamepad ABI. */
++#include <SDL2/SDL_keyboard.h>
++
++int pad_host_window_focused(void)
++{
++    return SDL_GetKeyboardFocus() != NULL;
++}
++
++int pad_key_down(int key)
++{
++    return SDL_GetKeyboardState(NULL)[key] != 0;
++}
++#endif

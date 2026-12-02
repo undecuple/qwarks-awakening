@@ -1,0 +1,340 @@
+R&C patch 7133: chained PAD_SCRIPT anchors -- several "@fs:TEXT" parts in order, each timed from its own anchor; and
+sys_fs_open feeds the anchors too (A4O menu pads that wait for each screen, as their RPCS3 twins do).
+Why: the A4O save pads (tools/pad/a4o-save-loc-*.txt) pressed the whole menu at fixed pad-clock times, so a slower
+boot made every press miss: in a location-1 run on 2026-11-30 the lobby PRESS START movie opened at 191 s, after the
+190 s START, and the run sat on the MAIN MENU at 720 s. Their RPCS3 twins (tools/rpcs3-pad.py) already chain one anchor
+per menu screen; the port's player (7062) allowed one anchor per script, and the screens' movies were invisible to it:
+Bink opens built/movies/lob_*_fmv/*.bik with the lv2 sys_fs_open, which KZ3 4024's pre-open hook (cellFsOpen only) never
+saw, while RPCS3 logs every open as sys_fs_open.
+What (libs/input/pad_script_anchor.h, cellPad.c, runtime/syscalls/sys_fs.c):
+- Up to PAD_ANCHOR_PARTS (32) "@fs:TEXT" tokens per script; the events after the k-th form part k (PadScriptEvent
+  .anchored = k, 0 = unanchored), timed from anchor k. Anchor 1 is armed from the script's load; anchor k+1 is armed at
+  the pad poll that resolves anchor k (part k's events are on their clock from then); an open counts only for the
+  armed anchor (pad_anchor.armed). A text opened again and again (a menu sound bank echoing each accepted press) thus
+  fires each part on its next open after the previous anchor -- rpcs3-pad.py's rule (each anchor searched from the
+  previous match), so a port pad and its twin chain the same way. An anchor that never fires holds its part and all
+  later ones; fired parts play in parallel. Rejected: arming k+1 only after part k's last event fired -- in the A4O
+  port runs on disk the HUD opens 16-17 s after the level while the level part's START is at +13, so that rule would
+  wait for a HUD open that already happened; the menu echoes it would guard against come after the press anyway (the
+  d7bec9c0 echo logged before lob_optio_fmv in all 53 runs).
+- pad_anchor keeps 7062/7064's fields for part 0 (text, hit, resolved, at, at_f via an anonymous union over
+  part[0]), so one-anchor code, tests and 7132's port-1 script read the same names; API unchanged
+  (parse/note/poll/due/clock); pad_anchor_poll returns the resolved part number (1 for a single anchor).
+- Log: a one-anchor script prints 7062/7064's lines byte for byte. A chain prints at load one line per anchor,
+  "[cellPad] PAD_SCRIPT: anchor k/N '@fs:TEXT', M event(s) timed from it" (pad_script_anchor_report), and on firing
+  "[cellPad] script anchor k/N '@fs:TEXT' fired at T s (pad clock)" (+ "script anchor k/N at flip F: ..." under
+  PAD_ANCHOR_CLOCK). Event lines keep "t=@+T" (level_sweep move_check reads them).
+- sys_fs.c: g_ps3_sysfs_preopen_hook (NULL = none), called with the guest and host path of every sys_fs_open before
+  the host open (found or not), as 4024's hook for cellFsOpen; cellPad.c installs pad_script_sysfs_hook on it (an earlier
+  hook chained). A separate pointer so sys_fs.c links without ppu_fs.cpp (run_hdd0_overlay_test's unity build). No
+  existing port pad's anchor text appears in a [sys_fs] open line of any port run on disk (hud_global, streaming_sound,
+  level_uncached, sound.bnk), so their single anchors fire on the same open as before.
+Before 7133 a second "@" token was counted as unparsable; no port pad on main had two.
+Host test port/rc/tests/run_pad_anchor_test.sh (sections 6-7 + log-line checks): chain order, a repeated text picks
+the next open, an open before arming (or in the interval before the previous anchor resolved) is ignored, an unfired
+anchor blocks later parts, parallel parts, per-part flip clock, 32-anchor limit; the 9 chained A4O pads parse with no
+bad token and replay a fixture of the port's open order (loc-7 run 1130-145649, with the install copy's bank opens,
+the lobby's level_uncached and every menu echo as decoys) with each anchor on its own screen's open; sections 1-5
+(7062/7064) unchanged but section 1's second-anchor case. On main's patched tree (no 7133) it fails to compile.
+Combining with 7132 (PAD_SCRIPT2, port 1; not merged when this was written): 7132's s_anchor_script[2] slots call
+pad_anchor_note(&s->anchor, ...) per script, which is chain-aware here, so each script gets its own chain. Rebase =
+three textual merges: (1) pad_script_poll's fired lines take 7132's "%s" tag and 7133's label: "[cellPad] %s anchor
+%s'@fs:%s' fired ..." with (tag, lab, part[ak-1].text, now); (2) 7132's pad_script_load_env calls
+pad_script_anchor_report(name, s) in place of its na/printf pair; (3) pad_script_sysfs_hook calls 7132's
+pad_script_fs_note(guest_path) and pad_script_anchor_install also sets g_ps3_sysfs_preopen_hook once (under
+s_anchor_hooked).
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -1947,7 +1947,8 @@
+     int analog;            /* 1: ax[] = lx ly rx ry l2 r2 as 0..255 */
+     unsigned char ax[6];
+     int fired; double fired_at; int polls_left;
+-    int anchored;          /* R&C patch 7062: written after the script's "@fs:" anchor: t counts from the anchor */
++    int anchored;          /* R&C patch 7062: written after the script's "@fs:" anchor: t counts from the anchor
++                            * (7133: the part number, 1-based: t counts from the k-th anchor; 0 = unanchored) */
+     int seq;               /* R&C patch 7064: fire order (fired_at is on the event's own clock: pad_anchor_clock) */
+ } PadScriptEvent;
+ 
+@@ -2006,7 +2007,7 @@
+         int nv = 0, ok = 1;
+         if (*p == '@') {   /* R&C patch 7062: the anchor; the events after it count from it (invalid: skipped as bad) */
+             const char* q = pad_anchor_parse(&s->anchor, p);
+-            if (q) { s->in_anchor = 1; p = pad_script_skip(q); continue; }
++            if (q) { s->in_anchor = s->anchor.set; p = pad_script_skip(q); continue; }   /* 7133: part number */
+         }
+         if (!pad_script_number(p, &end, &t)) ok = 0;
+         else { p = pad_script_blank(end); if (*p != ':') ok = 0; else p = pad_script_blank(p + 1); }
+@@ -2058,11 +2059,14 @@
+     int i, fired = 0, ax_seq = -1;
+     const char* tag = s->inst ? "script2" : "script";   /* R&C patch 7132: port 1's lines read "script2" */
+     *ax_set = 0;
+-    if (pad_anchor_poll(&s->anchor, now)) {   /* R&C patch 7062 */
+-        printf("[cellPad] %s anchor '@fs:%s' fired at %.1f s (pad clock)\n", tag, s->anchor.text, now);
++    int ak = pad_anchor_poll(&s->anchor, now);   /* R&C patch 7062 (7133: the part whose anchor fired, 1-based) */
++    if (ak) {
++        char lab[32];   /* R&C patch 7133: "k/N " in a chain, "" for one anchor (7062's lines unchanged) */
++        pad_anchor_label(&s->anchor, ak, lab);
++        printf("[cellPad] %s anchor %s'@fs:%s' fired at %.1f s (pad clock)\n", tag, lab, s->anchor.part[ak - 1].text, now);
+         if (s->anchor.fclock)   /* R&C patch 7064 */
+-            printf("[cellPad] %s anchor at flip %.0f: anchored events on the flip clock, %g flips = 1 s\n",
+-                   tag, s->anchor.at_f, s->anchor.per_s);
++            printf("[cellPad] %s anchor %sat flip %.0f: anchored events on the flip clock, %g flips = 1 s\n",
++                   tag, lab, s->anchor.part[ak - 1].at_f, s->anchor.per_s);
+         fflush(stdout);
+     }
+     for (i = 0; i < s->n; i++) {
+@@ -2105,7 +2109,10 @@
+ /* R&C patch 7062: the anchor sees the game's opens through KZ3 4024's pre-open hook (runtime/ppu/ppu_fs.cpp, called for
+  * every cellFsOpen before the host open, so an open that fails counts too); an earlier hook is chained.
+  * R&C patch 7132: one anchor slot per script (PAD_SCRIPT, PAD_SCRIPT2), each noting every open for its own anchor, so
+- * the two scripts' anchors fire independently; the hook is installed once. */
++ * the two scripts' anchors fire independently; the hook is installed once.
++ * R&C patch 7133: and the lv2 sys_fs_open's (runtime/syscalls/sys_fs.c g_ps3_sysfs_preopen_hook): A4O's Bink opens
++ * its menu movies (the .bik files under built/movies/lob_start_fmv/ and the like) with the syscall, not cellFsOpen,
++ * so 4024's hook never saw them, while RPCS3's log (sys_fs_open) shows every open and its twins anchor on them. */
+ #define PAD_SCRIPT_ANCHOR_SLOTS 2
+ static PadScript* volatile s_anchor_script[PAD_SCRIPT_ANCHOR_SLOTS];
+ static void pad_script_fs_note(const char* guest_path)
+@@ -2126,24 +2133,46 @@
+ }
+ #ifndef PAD_ANCHOR_NO_FS_HOOK
+ extern void (*g_ps3_fs_preopen_hook)(const char* guest_path, const char* host_path);
++extern void (*g_ps3_sysfs_preopen_hook)(const char* guest_path, const char* host_path);   /* R&C patch 7133 */
+ static void (*s_anchor_prev_hook)(const char*, const char*);
++static void (*s_anchor_prev_sys_hook)(const char*, const char*);   /* R&C patch 7133 */
+ static int s_anchor_hooked;
+ static void pad_script_fs_hook(const char* guest_path, const char* host_path)
+ {
+     pad_script_fs_note(guest_path);
+     if (s_anchor_prev_hook) s_anchor_prev_hook(guest_path, host_path);
+ }
++static void pad_script_sysfs_hook(const char* guest_path, const char* host_path)   /* R&C patch 7133 */
++{
++    pad_script_fs_note(guest_path);
++    if (s_anchor_prev_sys_hook) s_anchor_prev_sys_hook(guest_path, host_path);
++}
+ static void pad_script_anchor_install(PadScript* s)
+ {
+     if (pad_script_anchor_slot(s) < 0 || s_anchor_hooked) return;
+     s_anchor_hooked = 1;
+     s_anchor_prev_hook = g_ps3_fs_preopen_hook;
+     g_ps3_fs_preopen_hook = pad_script_fs_hook;
++    s_anchor_prev_sys_hook = g_ps3_sysfs_preopen_hook;   /* R&C patch 7133 */
++    g_ps3_sysfs_preopen_hook = pad_script_sysfs_hook;
+ }
+ #else
+ static void pad_script_anchor_install(PadScript* s) { (void)pad_script_anchor_slot(s); }
+ #endif
+ 
++/* R&C patch 7133: a script's anchor load lines under the variable `name`: 7062's line for a single anchor, one
++ * "anchor k/N" line per anchor of a chain, each with the number of events timed from that anchor. */
++static void pad_script_anchor_report(const char* name, const PadScript* s)
++{
++    int k, i;
++    for (k = 1; k <= s->anchor.set; k++) {
++        char lab[32]; int na = 0;
++        for (i = 0; i < s->n; i++) na += s->ev[i].anchored == k;
++        printf("[cellPad] %s: anchor %s'@fs:%s', %d event(s) timed from it\n", name, pad_anchor_label(&s->anchor, k, lab),
++               s->anchor.part[k - 1].text, na);
++    }
++}
++
+ static char* pad_script_read_file(const char* path)        /* malloc'd, NUL-terminated; NULL if unreadable */
+ {
+     FILE* f = fopen(path, "rb");
+@@ -2179,8 +2208,7 @@
+     if (!((e && *e) || (pf && *pf))) return 0;
+     printf("[cellPad] %s: %d event(s)\n", name, s->n);
+     if (s->anchor.set) {   /* R&C patch 7062 */
+-        int na = 0, k; for (k = 0; k < s->n; k++) na += s->ev[k].anchored;
+-        printf("[cellPad] %s: anchor '@fs:%s', %d event(s) timed from it\n", name, s->anchor.text, na);
++        pad_script_anchor_report(name, s);   /* R&C patch 7133: a line per anchor */
+         pad_script_anchor_install(s);
+         {   /* R&C patch 7064: PAD_ANCHOR_CLOCK=flips[:N] puts the anchored events on the flip clock */
+             const char* ac = getenv("PAD_ANCHOR_CLOCK");
+diff --git a/libs/input/pad_script_anchor.h b/libs/input/pad_script_anchor.h
+--- a/libs/input/pad_script_anchor.h
++++ b/libs/input/pad_script_anchor.h
+@@ -9,8 +9,8 @@
+  * Grammar (added to KZ3 3006's v2): a token "@fs:TEXT" starts the anchored part of the script. Every event written
+  * after it is timed in seconds after the anchor fires; events before it keep their seconds since the first pad poll.
+  * The anchor fires at the first pad poll after the game opens (cellFsOpen, found or not) a path that contains TEXT;
+- * only the first such open counts, and only once the script is loaded (its first pad poll). One anchor per script: a
+- * second "@" token is counted as unparsable. Until the anchor fires, anchored events wait (none fires early).
++ * only the first such open counts, and only once the script is loaded (its first pad poll). (7062 allowed one anchor
++ * per script; 7133 chains several, below.) Until the anchor fires, anchored events wait (none fires early).
+  * Log: "[cellPad] script anchor '@fs:TEXT' fired at T s (pad clock)" once.
+  *
+  * The anchor is noted from the filesystem thread (pad_anchor_note: a flag) and resolved on the pad thread at its next
+@@ -20,53 +20,98 @@
+  * PAD_ANCHOR_CLOCK=flips[:N]). Anchored events then count guest flips since the anchor, N flips (default 60) = 1 s of
+  * script time, so an input lands at the same game frame after the level's control start whatever the fps; holds of
+  * anchored events ("for D s") count flips the same way. Unanchored events stay on the pad clock. Off (all zero) = 7062.
++ *
++ * R&C patch 7133: chained anchors. A script may hold up to PAD_ANCHOR_PARTS "@fs:TEXT" tokens; the events after the
++ * k-th token form part k, timed from anchor k. Anchor 1 is armed from the script's load; anchor k+1 is armed at the pad
++ * poll that resolves anchor k (part k's events are then on their clock), and an open counts for the armed anchor only.
++ * A text the game opens again and again (a menu's sound-bank echo of each accepted press) thus fires each part on its
++ * next open after the previous anchor, the rule tools/rpcs3-pad.py's watcher applies to the RPCS3 twins (each anchor
++ * searched from the previous match). An anchor that never fires holds its part and every later part. Fired parts play
++ * in parallel (part k's later events still fire after anchor k+1). Not armed "after part k's last event": in port
++ * runs on disk the A4O HUD opens 16-17 s after the level while the level part's START is at +13 s, so that rule would
++ * leave the HUD part waiting for an open that already happened. A one-anchor script is 7062/7064's: part 0 keeps the
++ * old field names (text, hit, resolved, at, at_f) and the log lines are unchanged; a chain's anchor lines carry "k/N".
++ * Before 7133 a second "@" token was unparsable.
+  * Pure C (host test port/rc/tests/run_pad_anchor_test.sh). */
+ #ifndef PAD_SCRIPT_ANCHOR_H
+ #define PAD_SCRIPT_ANCHOR_H
++#include <stdio.h>
+ #include <string.h>
+ 
+ #define PAD_ANCHOR_MAX 192
++#define PAD_ANCHOR_PARTS 32      /* R&C patch 7133: anchors per script */
+ 
+-typedef struct {
++typedef struct {                 /* R&C patch 7133: one anchor of a chain (7062's per-anchor fields) */
+     char text[PAD_ANCHOR_MAX];   /* the substring an opened path must contain */
+-    int set;                     /* an anchor was parsed */
+-    volatile int hit;            /* the filesystem saw a matching open (set once, from any thread) */
++    volatile int hit;            /* the filesystem saw a matching open while this anchor was armed */
+     int resolved;                /* the pad thread saw the hit ... */
+     double at;                   /* ... at this pad-clock second */
++    double at_f;                 /* R&C patch 7064: the flip count when the anchor resolved */
++} pad_anchor_part;
++
++typedef struct {
++    union {                      /* R&C patch 7133: part[0] is 7062's single anchor, also under its old names */
++        pad_anchor_part part[PAD_ANCHOR_PARTS];
++        struct {
++            char text[PAD_ANCHOR_MAX];   /* the substring an opened path must contain */
++            volatile int hit;            /* the filesystem saw a matching open (set once, from any thread) */
++            int resolved;                /* the pad thread saw the hit ... */
++            double at;                   /* ... at this pad-clock second */
++            double at_f;                 /* R&C patch 7064: the flip count when the anchor resolved */
++        };
++    };
++    int set;                     /* anchors parsed: 0 none, 1 = 7062's single anchor, more = a chain (7133) */
++    volatile int armed;          /* R&C patch 7133: the anchor an open can fire now (0-based; == set: all fired) */
+     int fclock;                  /* R&C patch 7064: anchored events on the frame clock ... */
+     double per_s;                /* ... this many flips = 1 s of script time */
+     double fnow;                 /* the flip count, set by the pad thread before each poll (pad_anchor_frames) */
+-    double at_f;                 /* the flip count when the anchor resolved */
+ } pad_anchor;                    /* all zero = no anchor (a static PadScript needs no init) */
+ 
+-/* p at '@': parse "@fs:TEXT" (TEXT runs to a separator: space, tab, CR, LF, ',' or '#'). Returns the end of the
+- * token, or NULL when it is not a valid anchor (unknown kind, empty or too long TEXT, or a second anchor). */
++/* p at '@': parse "@fs:TEXT" (TEXT runs to a separator: space, tab, CR, LF, ',' or '#') as the next anchor of the
++ * chain. Returns the end of the token, or NULL when it is not a valid anchor (unknown kind, empty or too long TEXT,
++ * or more than PAD_ANCHOR_PARTS anchors). The events after it belong to part a->set (1-based). */
+ static inline const char* pad_anchor_parse(pad_anchor* a, const char* p)
+ {
+-    if (p[0] != '@' || strncmp(p + 1, "fs:", 3) != 0 || a->set) return NULL;
++    if (p[0] != '@' || strncmp(p + 1, "fs:", 3) != 0 || a->set >= PAD_ANCHOR_PARTS) return NULL;
+     const char* t = p + 4;
+     size_t n = 0;
+     while (t[n] && t[n] != ' ' && t[n] != '\t' && t[n] != '\r' && t[n] != '\n' && t[n] != ',' && t[n] != '#') n++;
+     if (n == 0 || n >= PAD_ANCHOR_MAX) return NULL;
+-    memcpy(a->text, t, n); a->text[n] = 0;
+-    a->set = 1;
++    memcpy(a->part[a->set].text, t, n); a->part[a->set].text[n] = 0;
++    a->set++;
+     return t + n;
+ }
+ 
+-/* Filesystem thread: a path was opened. 1 when this open fired the anchor (the first match). */
++/* Filesystem thread: a path was opened. 1 when this open fired the armed anchor (its first match while armed). */
+ static inline int pad_anchor_note(pad_anchor* a, const char* path)
+ {
+-    if (!a->set || a->hit || !path || !strstr(path, a->text)) return 0;
+-    a->hit = 1;
++    int k = a->armed;
++    if (!a->set || k >= a->set || !path) return 0;
++    pad_anchor_part* q = &a->part[k];
++    if (q->hit || !strstr(path, q->text)) return 0;
++    q->hit = 1;
+     return 1;
+ }
+ 
+-/* Pad thread, every poll before the events: 1 when the anchor resolved at this poll (at = now). */
++/* Pad thread, every poll before the events: the armed anchor resolves at this poll (at = now) once its open was seen,
++ * and the next anchor is armed. Returns the resolved anchor's part number (1-based; 7062's single anchor: 1), else 0. */
+ static inline int pad_anchor_poll(pad_anchor* a, double now)
+ {
+-    if (!a->set || !a->hit || a->resolved) return 0;
+-    a->at = now; a->at_f = a->fnow; a->resolved = 1;
+-    return 1;
++    int k = a->armed;
++    if (!a->set || k >= a->set) return 0;
++    pad_anchor_part* q = &a->part[k];
++    if (!q->hit || q->resolved) return 0;
++    q->at = now; q->at_f = a->fnow; q->resolved = 1;
++    a->armed = k + 1;   /* R&C patch 7133: from now on an open can fire the next anchor */
++    return k + 1;
++}
++
++/* R&C patch 7133: the anchor's label in log lines: "k/N " in a chain, "" for a one-anchor script (7062's lines). */
++static inline const char* pad_anchor_label(const pad_anchor* a, int part, char buf[32])
++{
++    buf[0] = 0;
++    if (a->set > 1) snprintf(buf, 32, "%d/%d ", part, a->set);
++    return buf;
+ }
+ 
+ /* R&C patch 7064: the frame clock. flips_per_s <= 0 leaves it off. */
+@@ -78,22 +123,24 @@
+ /* Pad thread, before each poll: the current guest flip count (only read when the frame clock is on). */
+ static inline void pad_anchor_frames(pad_anchor* a, double flips) { a->fnow = flips; }
+ 
+-/* The clock an event runs on, in script seconds: an unanchored event, the pad clock (now); an anchored one, seconds
+- * since the anchor resolved: flips since then / per_s on the frame clock, else now - at. Only meaningful for an
+- * anchored event once the anchor resolved. Holds compare two readings of the same event's clock. */
++/* The clock an event runs on, in script seconds: an unanchored event (anchored 0), the pad clock (now); an event of
++ * part k (anchored k; 7062's single anchor: 1), seconds since anchor k resolved: flips since then / per_s on the frame
++ * clock, else now - at. Only meaningful once that anchor resolved. Holds compare two readings of the same clock. */
+ static inline double pad_anchor_clock(const pad_anchor* a, int anchored, double now)
+ {
+     if (!anchored) return now;
+-    if (a->fclock) return (a->fnow - a->at_f) / a->per_s;
+-    return now - a->at;
++    const pad_anchor_part* q = &a->part[anchored - 1];
++    if (a->fclock) return (a->fnow - q->at_f) / a->per_s;
++    return now - q->at;
+ }
+ 
+-/* 1 when an event of time t is due at pad-clock second now: now >= t for an unanchored event; for an anchored one,
+- * the anchor resolved and its clock (pad_anchor_clock: now - anchor, or flips since the anchor / per_s) >= t (never
++/* 1 when an event of time t is due at pad-clock second now: now >= t for an unanchored event; for one of part k,
++ * anchor k resolved and its clock (pad_anchor_clock: now - anchor, or flips since the anchor / per_s) >= t (never
+  * before the anchor fired). */
+ static inline int pad_anchor_due(const pad_anchor* a, int anchored, double t, double now)
+ {
+     if (!anchored) return now >= t;
+-    return a->resolved && pad_anchor_clock(a, 1, now) >= t;
++    if (anchored > a->set) return 0;
++    return a->part[anchored - 1].resolved && pad_anchor_clock(a, anchored, now) >= t;
+ }
+ #endif
+diff --git a/runtime/syscalls/sys_fs.c b/runtime/syscalls/sys_fs.c
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -362,6 +362,10 @@
+  * r6 = mode (permissions, ignored on Windows)
+  * r7 = arg (unused)
+  * -----------------------------------------------------------------------*/
++/* R&C patch 7133: called with the guest and host path of every sys_fs_open before the host open (found or not), as
++ * KZ3 4024's g_ps3_fs_preopen_hook is for cellFsOpen (runtime/ppu/ppu_fs.cpp); NULL = none. PAD_SCRIPT's "@fs:"
++ * anchors (libs/input/cellPad.c) watch both: A4O's Bink opens its menu movies through this syscall. */
++void (*g_ps3_sysfs_preopen_hook)(const char* guest_path, const char* host_path) = NULL;
+ int64_t sys_fs_open(ppu_context* ctx)
+ {
+     uint32_t path_addr  = LV2_ARG_PTR(ctx, 0);
+@@ -419,6 +423,7 @@
+     { char dec_path[1200];
+       const char* use = edat_resolve(host_path, dec_path, sizeof dec_path);
+       if (use != host_path) snprintf(host_path, sizeof host_path, "%s", use); }
++    if (g_ps3_sysfs_preopen_hook) g_ps3_sysfs_preopen_hook(ps3_path, host_path);   /* R&C patch 7133 */
+ 
+     /* (The fd slot is claimed at the end, under fs_slot_lock, once the host
+      * file is open.) */

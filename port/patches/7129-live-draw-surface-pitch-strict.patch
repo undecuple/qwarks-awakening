@@ -1,0 +1,103 @@
+R&C patch 7129 (2026-11-25): pitch-strict colour-surface lookups for texture binds (A4O location 4 post-fx layer).
+
+Problem: A4O location 4 (Octonok Cay, level seaside) draws a wrong post-fx layer. The game's post-fx targets share
+guest memory with the shadow pass: 0x01AC8180 is a 2016x2016 colour surface (surface[21], pitch 4032) early in the
+frame, then 240x176 / 256x176 / 480x352 colour targets at the same packed pool later. Texture binds of 0x01AC8180 as
+256x176 R5G6B5 pitch 512 and 480x352 A8R8G8B8 pitch 1920 resolved to surface[21] ('[alias-subrect] keep whole
+surface' in a scripted run from a save on 2026-11-25): the base-offset match takes the exact size, else the newest
+last_draw_generation, and ignores pitch; surface_window then refuses a sub-rect on the pitch mismatch and binds the
+whole 2016x2016 surface squeezed into the UVs. Separately, ld_colour_window (patch 7005) maps a window by host size:
+surface[9] is 960 px wide on the host but its guest pitch is 960 bytes, so '(16,193)' was not the texels the guest
+reads; it also ran for a draw sampling its own target, ahead of the feedback branch. The surface table is never full
+(0 '[surface table full]' in all runs, measured), so this is not an eviction effect.
+Fix (rsx_live_draw.c):
+1. Texture bind, base-offset colour-surface match: for a LINEAR texture with a non-zero pitch, a surface whose guest
+   pitch is known (non-zero) and differs from the texture pitch is skipped. Among the rest the old rule holds (exact
+   size first, else the newest last_draw_generation). None left: falls through to the existing path (colour window,
+   self-read feedback, zeta/depth, guest VRAM). Swizzled textures are unchanged (no row pitch to compare).
+2. ld_colour_window returns -1 when the texture base is the current colour target's base (self read: the feedback
+   branch after it serves that), and skips a candidate surface whose host row is wider than its guest pitch
+   (w*4 > pitch), or where the window would wrap past the pitch (x+tw > pitch/4) or run past the surface (y+th > h).
+Log: "[surf-pitch] on|off (LD_SURF_PITCH_STRICT)" once, then the first 16 rejected candidates of either lookup as
+"[surf-pitch] reject tex 0x.. pitch P -> surface[i] 0x.. WxH pitch Q".
+LD_SURF_PITCH_STRICT=0 = old behaviour of both lookups (A/B).
+ASSUMPTION: a surface pitch of 0 (unknown) stays a candidate, as before.
+Source: own reading of the live-draw bind path and logs, and RPCS3's surface_store.h behaviour (only pitch-compatible
+overlapping surfaces serve a texture, newest by last-use tag) read on GitHub; no code copied. `// @` addresses: not
+applicable (runtime code, no game function).
+Host test: none fits (the bind path is D3D12 command recording inside rsx_live_draw.c; no host harness for it).
+Not run in the game yet.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -6603,11 +6603,36 @@
+                   fprintf(stderr, "[cwin] %s (LD_CWIN)\n", on ? "on" : "off"); }
+     return on;
+ }
++/* R&C patch 7129: pitch-strict surface lookups (A4O location 4, seaside). The post-fx targets share guest memory with
++ * the shadow pass's 2016x2016 surface (pitch 4032) at 0x01AC8180; the base-offset colour match bound that surface for
++ * 256x176 / 480x352 linear textures of pitch 512 / 1920, and ld_colour_window mapped windows by host size. On the RSX a
++ * linear texture reads guest rows at its own pitch, so only a surface with the same guest pitch holds its texels
++ * (RPCS3 serves a texture only from pitch-compatible overlapping surfaces, newest first; read, not copied).
++ * LD_SURF_PITCH_STRICT=0 = old behaviour of both lookups. */
++static int ld_surf_pitch_strict(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_SURF_PITCH_STRICT"); on = (e && e[0] == '0') ? 0 : 1;
++                  fprintf(stderr, "[surf-pitch] %s (LD_SURF_PITCH_STRICT)\n", on ? "on" : "off"); }
++    return on;
++}
++static void ld_surf_pitch_reject(const rsx_dsp_texture* t, u32 si, u32 q)
++{
++    static u32 n;
++    if (n++ < 16) {
++        const surface_t* s = &g.surfaces[si];
++        fprintf(stderr, "[surf-pitch] reject tex 0x%08X pitch %u -> surface[%u] 0x%08X %ux%u pitch %u\n",
++                t->offset, t->pitch, si, s->offset, s->w, s->h, q);
++    }
++}
+ static int ld_colour_window(const rsx_dsp_texture* t, u32 target)
+ {
+-    (void)target;
+     if (!ld_cwin_on() || !t->width || !t->height || !t->pitch) return -1;
+     if ((t->format & TEX_FMT_BASE_MASK) != RSX_TEX_FMT_A8R8G8B8) return -1;
++    const int strict = ld_surf_pitch_strict();
++    /* 7129: a texture at the current target's base is a self read: the feedback path after this call serves it. */
++    if (strict && target < g.n_surfaces && g.surfaces[target].location == t->location &&
++        g.surfaces[target].offset == t->offset) return -1;
+     int src = -1; u32 dx = 0, dy = 0;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         const surface_t* s = &g.surfaces[i];
+@@ -6616,6 +6641,12 @@
+         if (gp != t->pitch || t->offset <= s->offset) continue;
+         const u32 d = t->offset - s->offset, y = d / gp, x = (d % gp) / 4u;
+         if ((d % gp) % 4u || y >= s->h || x >= s->w) continue;
++        /* 7129: host texel (x,y) is guest byte y*gp + x*4 only when the host row fits the guest pitch; a window that
++         * runs past the pitch would wrap into the next guest row, one past h would leave the surface. */
++        if (strict && (s->w * 4u > gp || x + t->width > gp / 4u || y + t->height > s->h)) {
++            ld_surf_pitch_reject(t, i, gp);
++            continue;
++        }
+         if (src < 0 || s->colour_gen > g.surfaces[src].colour_gen) { src = (int)i; dx = x; dy = y; }   /* the newest colour */
+     }
+     if (src < 0) return -1;
+@@ -15993,11 +16024,18 @@
+               }
+           } }
+         if (!zeta_pref && !self_exact && !dxt_own) { u32 best_gen = 0;
++          /* R&C patch 7129: a linear texture walks guest rows at its own pitch, so a surface with another known guest
++           * pitch does not hold its texels and is not a candidate (swizzled textures: unchanged, no row pitch). */
++          const int pitch_strict = (t.format & TEX_FMT_LINEAR) && t.pitch && ld_surf_pitch_strict();
+           for (u32 i = 0; i < g.n_surfaces; i++) {
+               const surface_t* sf_i = &g.surfaces[i];
+               if (sf_i->location != t.location || sf_i->offset != t.offset ||
+                   i == target)
+                   continue;
++              if (pitch_strict && sf_i->pitch && sf_i->pitch != t.pitch) {
++                  ld_surf_pitch_reject(&t, i, sf_i->pitch);
++                  continue;
++              }
+               if (sf_i->w == t.width && sf_i->h == t.height) { sampled = (int)i; break; }
+               if (sampled < 0 || sf_i->last_draw_generation > best_gen) {
+                   sampled = (int)i;

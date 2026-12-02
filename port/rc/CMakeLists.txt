@@ -10,7 +10,7 @@ if(NOT RC_EXE)
     set(RC_EXE "${RC_GAME}")
 endif()
 project(rc_${RC_GAME}
-    VERSION 0.4.1
+    VERSION 0.4.2
     LANGUAGES C CXX
     DESCRIPTION "Recompiled PS3 game project (ps3recomp)"
 )
@@ -116,6 +116,13 @@ if(EXISTS "${RECOMP_DIR}/ppu_hle_nids.cpp")
 else()
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     set(HLE_NID_TABLE "${CMAKE_CURRENT_BINARY_DIR}/ppu_hle_nids.cpp")
+    set(RC_HLE_PLATFORM_ARGS "")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # These are Windows host settings helpers that the source scanner
+        # picks up by prefix. They have no guest NIDs.
+        list(APPEND RC_HLE_PLATFORM_ARGS
+            --exclude cellPad_keybinds_profile --exclude cellPad_keybinds_mouse)
+    endif()
     set(RC_PATCHSET_STAMP "")
     if(EXISTS "${PS3RECOMP_DIR}/.rc-patchset")
         set(RC_PATCHSET_STAMP "${PS3RECOMP_DIR}/.rc-patchset")
@@ -124,7 +131,7 @@ else()
         OUTPUT "${HLE_NID_TABLE}"
         COMMAND "${Python3_EXECUTABLE}"
                 "${PS3RECOMP_DIR}/tools/gen_hle_nids.py"
-                --out "${HLE_NID_TABLE}" --all
+                --out "${HLE_NID_TABLE}" --all ${RC_HLE_PLATFORM_ARGS}
         DEPENDS "${PS3RECOMP_DIR}/tools/gen_hle_nids.py"
                 "${PS3RECOMP_DIR}/tools/nid_database.py"
                 # The patch-set stamp (tools/ps3recomp-patched.sh) changes with port/patches, so an HLE function a
@@ -195,6 +202,10 @@ endif()
 set(GAME_OVERRIDES "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${RC_GAME}/${RC_GAME}_ppu_overrides.cpp")
     set(GAME_OVERRIDES "${RC_GAME}/${RC_GAME}_ppu_overrides.cpp")
+endif()
+# RC_SPU_JOBCAP (2026-11-25): the ig job-call recorder for tools/spu/jobreplay, C glue beside the overrides (a4o only).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${RC_GAME}/${RC_GAME}_igjobcap.c")
+    list(APPEND GAME_OVERRIDES "${RC_GAME}/${RC_GAME}_igjobcap.c")
 endif()
 # The logger (port/common/log: KZ3's logger plus rc_log_info.c, the header and end block) and the game's identity
 # for the log header, read from data/titles/catalog.json by build_title (acit120 -> id acit).
@@ -281,6 +292,7 @@ add_executable(${PROJECT_NAME}
     rc_keybinds_shared.c                     # <data folder>/shared/keybinds.ini over the game's key defaults (C: pad_keybinds.h)
     rc_trace_read.cpp                        # RC_TRACE_READ access tracer (diagnostic, default off)
     rc_cpu_check.c                           # startup CPU-feature check (exit 3), from the build's own -m flags
+    rc_abort_trap.cpp                        # abort/terminate trap: "[abort-trap]" line + backtrace (RC_ABORT_TRAP)
     ${RC_LOG_SOURCES}
     stubs.cpp
     ${RC_GAME}/hle_${RC_GAME}.cpp            # the game's HLE for imports the runtime leaves unresolved
@@ -306,19 +318,29 @@ add_executable(${PROJECT_NAME}
 #                          vector mpy*, selb, ...) under #if __SSE4_1__; built for plain x86-64 they are byte loops
 #                          (shipped DLHD exe 8eb25377: three 16-byte loops per shufb in elf_008e3500 func 0x42C8). The
 #                          runtime library is already built with -msse4.1 (ps3recomp CMakeLists.txt,
-#                          PS3RECOMP_HAS_MSSE41), so the CPU floor does not move; rc_cpu_check then requires SSE4.1
-#                          (RC_CPU_REQUIRE_SSE41). DLHD Edge LZMA task, host bench on 663 real level1 blocks
+#                          PS3RECOMP_HAS_MSSE41), so these images do not raise the default CPU floor.
+#                          DLHD Edge LZMA task, host bench on 663 real level1 blocks
 #                          (tools/spu/lzma_bench): 16.4 -> 2.13 ms per block, same output and SPU state for every block.
-#                          Per image, not per build: port/rc/tests/run_spu_isa_diff_test.sh finds spu_fma/fms/fnms giving
-#                          other bits with -msse4.1 than without (2026-11-23, beyond patch 1040's flush), so only images
-#                          without those ops are listed. elf_008e3500 has none (integer LZMA decoder). Default: that
-#                          image for dlhd, nothing for the other titles.
-set(RC_SPU_SSE41_IMAGES_DEFAULT "")
-if(RC_GAME STREQUAL "dlhd")
-    set(RC_SPU_SSE41_IMAGES_DEFAULT "elf_008e3500")
-endif()
+#                          Per image, not per build (cmake/rc_spu_sse41_images.cmake holds the per-title defaults and
+#                          the flags): a listed image also gets SPU_FMA_BASE (R&C patch 7127), which keeps
+#                          spu_fma/fms/fnms on the plain path, so a listed image computes the plain build's bits
+#                          (port/rc/tests/run_spu_isa_diff_test.sh, every helper and mode; without the guard the fma
+#                          family differs under -msse4.1, 2026-11-23). Defaults: elf_008e3500 for dlhd (no fma op); the
+#                          27 ig job images and the ig kernel for a4o (2026-11-25, fps plan S7; 25 use the fma family);
+#                          nothing for the other titles (2026-12-01; from 2026-11-30 to 2026-12-01
+#                          nexus101/ffa/tods/qfb/collection_rc1-3 and dlhd's Boomrang audio were defaults too; they are
+#                          opt-in candidate lists now, rc_spu_sse41_candidate, until each family's checks pass). NONE = no image, the plain baseline of an A/B
+#                          (2026-11-25): an empty value on a fresh a4o dir follows the a4o default, NONE never does.
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/rc_spu_sse41_images.cmake")
+rc_spu_sse41_default("${RC_GAME}" RC_SPU_SSE41_IMAGES_DEFAULT)
+# A build dir configured before a default changed keeps its cached list; follow the new default unless the list was
+# set by hand (it differs from the default the cache was last given; before RC_SPU_SSE41_IMAGES_AUTO existed, the
+# 2026-11-23 default: elf_008e3500 for dlhd, empty for the rest).
+rc_spu_sse41_cache_follow("${RC_GAME}" "${RC_SPU_SSE41_IMAGES_DEFAULT}")
 set(RC_SPU_SSE41_IMAGES "${RC_SPU_SSE41_IMAGES_DEFAULT}" CACHE STRING
-    "lifted SPU images (dir names under SPU_DIR, ;-separated, or ALL) built with -msse4.1 -ffp-contract=off")
+    "lifted SPU images (dir names under SPU_DIR, ;-separated, ALL, or NONE) built with -msse4.1 -ffp-contract=off -DSPU_FMA_BASE")
+rc_spu_sse41_selected("${RC_SPU_SSE41_IMAGES}" RC_SPU_SSE41_SELECTED)
+set(RC_SPU_SSE41_IMAGES_AUTO "${RC_SPU_SSE41_IMAGES_DEFAULT}" CACHE INTERNAL "the default RC_SPU_SSE41_IMAGES last had")
 if(SPU_SOURCES)
     set_source_files_properties(${SPU_SOURCES} PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
@@ -329,16 +351,23 @@ if(SPU_SOURCES)
         foreach(src IN LISTS SPU_LIFTED)
             get_filename_component(img "${src}" DIRECTORY)
             get_filename_component(img "${img}" NAME)
-            if(RC_SPU_SSE41_IMAGES STREQUAL "ALL" OR img IN_LIST RC_SPU_SSE41_IMAGES)
-                set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-O2;-msse4.1;-ffp-contract=off")
+            if(RC_SPU_SSE41_SELECTED STREQUAL "ALL" OR img IN_LIST RC_SPU_SSE41_SELECTED)
+                rc_spu_sse41_flags(_sse41_opts _sse41_defs)   # R&C patch 7127: the defs carry SPU_FMA_BASE
+                set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "${_sse41_opts}"
+                                                                COMPILE_DEFINITIONS "${_sse41_defs}")
                 list(APPEND RC_SPU_SSE41_DONE "${img}")
             endif()
         endforeach()
         if(RC_SPU_SSE41_DONE)
-            set_source_files_properties(rc_cpu_check.c PROPERTIES COMPILE_DEFINITIONS RC_CPU_REQUIRE_SSE41)
             message(STATUS "Lifted SPU with -msse4.1: ${RC_SPU_SSE41_DONE}")
         endif()
     endif()
+endif()
+# The runtime's private -msse4.1 flag is invisible to rc_cpu_check.c. Check
+# the actual runtime options as well as lifted images before guarding startup.
+get_target_property(_rc_runtime_compile_options ps3recomp_runtime COMPILE_OPTIONS)
+if("-msse4.1" IN_LIST _rc_runtime_compile_options OR RC_SPU_SSE41_DONE)
+    set_source_files_properties(rc_cpu_check.c PROPERTIES COMPILE_DEFINITIONS RC_CPU_REQUIRE_SSE41)
 endif()
 
 # app.rc carries the icon, the version block and the manifest, and needs a
@@ -369,6 +398,22 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 target_link_libraries(${PROJECT_NAME} PRIVATE
     ps3recomp_runtime
 )
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND PS3RECOMP_RSX_VULKAN)
+    # cellPad loads SDL3 by soname so it can coexist with the SDL2 window and audio.
+    # Keep the discovered library visible to dlopen in the Nix shell as well.
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_get_variable(RC_SDL3_LIBRARY_DIR sdl3 libdir)
+        if(RC_SDL3_LIBRARY_DIR)
+            # Skip CMake's install-time RPATH padding. An empty path element
+            # would let the dynamic loader search the working directory.
+            set_target_properties(${PROJECT_NAME} PROPERTIES
+                BUILD_WITH_INSTALL_RPATH TRUE
+                INSTALL_RPATH "${RC_SDL3_LIBRARY_DIR}")
+        endif()
+    endif()
+endif()
 
 # KZ3 logger: route the runtime's and the port's printf/fprintf/puts/fputs/fflush through kz3_log (the line router:
 # [tag] -> level; log file in <exe dir>/logs/<game id>; stdout only with RC_LOG_STDOUT=1). Only the runtime library, the

@@ -1,7 +1,7 @@
 /* Full Frontal Assault 1.05: the text of each Lua error caught at luaD_pcall (diagnostic, default off).
  * Included by port/rc/ffa/hle_ffa.cpp; port/rc/tests/test_ffa_lua_errmsg.cpp includes it too.
  *
- * Why: run ls-ffa-newgame-1119-203122 caught 1000-1999 Lua errors at 238 s, when phoenix_ph1 opened, all at the setjmp
+ * Why: a new-game run (2026-11-19) caught 1000-1999 Lua errors at 238 s, when phoenix_ph1 opened, all at the setjmp
  * call 0x0080DE98 with status 3 (LUA_ERRSYNTAX: a lua_load failed), and the patch 1116 line `[ljmp] caught` has no text.
  * RC_LUA_ERRMSG=N prints the first N of them (then every 1000th) as
  *   [lua-err] #n status=S (NAME) L=0x... msg='<the parser's message>' chunk='<chunk name>'
@@ -20,7 +20,7 @@
  *   length at +0x0C; chunk name = vm_read32(u + 0x10) when func == f_parser (a lua_load), else none (a lua_pcall).
  * Each syntax message already starts with the chunk id ([string "..."]:line:), so `chunk=` mostly confirms it.
  *
- * The source text (2026-11-20, run ls-ffa-newgame-luamsg-1120-001755: every phoenix_ph1 failure is
+ * The source text (2026-11-20, a new-game run with this switch: every phoenix_ph1 failure is
  * `[string "execute"]:1: unexpected symbol near `]'` with chunk 'execute'). For a lua_load the line also carries
  *   src='<first 200 bytes of the chunk>' ra=<return addresses up the guest stack>
  *   SParser.z (u + 0) is the ZIO, laid out by luaZ_init func_0081D9D8: {n +0, p +4, reader +8, data +0xC, L +0x10}.

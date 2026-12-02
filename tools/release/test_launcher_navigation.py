@@ -2,7 +2,8 @@
 """Native launcher interaction checks using synthetic libraries and software SDL.
 
 Pass --launcher after building launcher/. Without an artifact this is explicitly
-SKIP, not a UI pass. No game files, game processes or network requests are needed.
+SKIP, not a UI pass. The direct-play check starts a synthetic child process.
+No game files or network requests are needed.
 Screenshots show synthetic UI states, not evidence that any game is playable.
 """
 import argparse
@@ -15,6 +16,72 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def direct_play_checks(launcher, scratch, library, env):
+    engine = scratch / 'fake-engine.py'
+    engine.write_text('''import argparse
+import os
+import subprocess
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument('command', choices=['play'])
+parser.add_argument('--library', required=True)
+parser.add_argument('--game', required=True)
+parser.add_argument('--data')
+parser.add_argument('--exit-with-game', action='store_true')
+args = parser.parse_args()
+if not args.exit_with_game or args.game != 'tods':
+    sys.exit(91)
+status = int(os.environ['FAKE_GAME_STATUS'])
+if os.environ.get('FAKE_ENGINE_NO_GAME'):
+    print('GAME_RESULT game=tods kind=exit code=' + str(status), file=sys.stderr)
+    sys.exit(status)
+if status < 0:
+    script = 'import os; os.kill(os.getpid(), ' + str(-status) + ')'
+else:
+    script = 'raise SystemExit(' + str(status & 255) + ')'
+subprocess.run([sys.executable, '-c', script], check=False)
+print('EXITED game=tods code=' + str(status) + ' seconds=0', file=sys.stderr)
+kind = 'signal' if status < 0 else 'exit'
+game = os.environ.get('FAKE_REPORTED_GAME', args.game)
+print(f'GAME_RESULT game={game} kind={kind} code=' + os.environ.get('FAKE_REPORTED_STATUS', str(abs(status))))
+sys.exit(92 if status < 0 or status in (90, 91) or status > 255 else status)
+''', encoding='utf-8')
+    command = [str(launcher), '--library', str(library), '--engine', f'"{sys.executable}" "{engine}"']
+
+    def run(name, args, expected, needle, **fixture):
+        # Direct play must work with no video device at all.
+        r = subprocess.run(command + args, env=dict(env, SDL_VIDEODRIVER='no-such-driver', **fixture),
+                           capture_output=True, text=True, timeout=15)
+        good = r.returncode == expected and needle in r.stderr
+        print(('PASS ' if good else 'FAIL ') + name)
+        return {'case': name, 'ok': good, 'exit': r.returncode, 'stderr': r.stderr}
+
+    cases = ((0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (70, 70), (90, 92), (91, 92),
+             (-15, 92), (241, 241), (256, 92), (346, 92), (347, 92))
+    results = [run(f'direct-play-{code}', ['--play', 'tods'], expected, f'EXITED game=tods code={code} ',
+                   FAKE_GAME_STATUS=str(code)) for code, expected in cases]
+    results.append(run('direct-play-missing-title', ['--play'], 91, 'give one game ID'))
+    results.append(run('direct-play-two-titles', ['--play', 'tods', '--play', 'nexus'], 91, 'give one game ID'))
+    results.append(run('direct-play-screenshot', ['--play', 'tods', '--screenshot', str(scratch / 'refused.png')], 91,
+                       'cannot be combined with --screenshot'))
+    for option in ('--screenshot', '--engine', '--library', '--data'):
+        results.append(run(f'direct-play-missing-value-{option}', ['--play', 'tods', option], 91, 'give a value'))
+        results.append(run(f'direct-play-option-as-value-{option}', ['--play', 'tods', option, '--theme', 'light'], 91,
+                           'give a value'))
+    results.append(run('direct-play-mismatched-status', ['--play', 'tods'], 90, 'without a game result',
+                       FAKE_GAME_STATUS='70', FAKE_REPORTED_STATUS='3'))
+    results.append(run('direct-play-mismatched-title', ['--play', 'tods'], 90, 'without a game result',
+                       FAKE_GAME_STATUS='70', FAKE_REPORTED_GAME='nexus'))
+    for code in (0, 1, 2):
+        results.append(run(f'engine-exit-{code}-without-game', ['--play', 'tods'], 90, 'without a game result',
+                           FAKE_GAME_STATUS=str(code), FAKE_ENGINE_NO_GAME='1'))
+    for code in (90, 91):
+        results.append(run(f'engine-exit-{code}-without-game', ['--play', 'tods'], code, 'GAME_RESULT',
+                           FAKE_GAME_STATUS=str(code), FAKE_ENGINE_NO_GAME='1'))
+    return results
 
 
 def main():
@@ -89,6 +156,7 @@ def main():
         ]
         results = []
         env = dict(os.environ, SDL_VIDEODRIVER='dummy', SDL_RENDER_DRIVER='software')
+        results.extend(direct_play_checks(launcher, scratch, paths['normal'], env))
 
         def run(name, fixture, screen, keys='', expected=None, game=selected, size='1280x720', theme='dark', scroll=None):
             command = [str(launcher), '--library', str(paths[fixture]), '--engine', engine,

@@ -2,7 +2,7 @@
  *
  * 00591B88 and 007660E0: the collision-query probe (DIAGNOSTIC, default off, RC_COLLPROBE; nexus101_collprobe.inc).
  * Both call the lifted body unchanged; with RC_COLLPROBE unset they do nothing else. 2026-11-19, prison_transport fall
- * (work/coord/nexus-fall-1119/static-1119.md).
+ * (after a static read of the lifted collision code).
  */
 #include "ppu_recomp.h"
 #include "ppu_overrides.h"   /* PPU_OVERRIDE_<addr> and the <name>__lifted declarations */

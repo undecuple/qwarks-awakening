@@ -1,0 +1,473 @@
+From Killzone 3 vulkan-linux at db3f5dfeaf5016a558d41aadbdc3813223737754.
+Vulkan draw engine: write back before guest-visible RSX semaphore releases and NV0039 reads, then invalidate NV0039 writes.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 498d844..6481884 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1935,6 +1935,11 @@ static void nv0039_copy(u32 notify)
+     if (rsx_live_draw_enabled())
+         wb = rsx_live_draw_writeback_range(sl ? 0u : 1u, (u32)(lo_in - (s64)src) + s_nv0039.off_in,
+                                            (u32)(hi_in - lo_in));
++#ifdef __linux__
++    if (rsx_draw_engine_enabled())   /* patch 8006: the engine's targets in the source bytes, oldest write first */
++        wb += rsx_draw_engine_writeback_range(sl ? 0u : 1u, (u32)(lo_in - (s64)src) + s_nv0039.off_in,
++                                              (u32)(hi_in - lo_in));
++#endif
+     s_nv0039_wb += wb;
+     const long long m2mf_t0 = rsx_perf_walk_on() ? rsx_perf_now() : 0;   /* patch 2029 */
+     for (u32 y = 0; y < n; y++) {
+@@ -1951,6 +1956,15 @@ static void nv0039_copy(u32 notify)
+         marked = rsx_live_draw_note_guest_write(dl ? 0u : 1u, (u32)(lo_out - (s64)dst) + s_nv0039.off_out,
+                                                 (u32)(hi_out - lo_out));
+         rsx_live_draw_set_write_source(0u);
++#ifdef __linux__
++    }
++    if (rsx_draw_engine_enabled()) {   /* patch 8006: cached textures over the written bytes are stale; a
++                                        * pitch-compatible rectangle is pushed into the engine surface it covers */
++        const u32 dloc = dl ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN, doff = (u32)(lo_out - (s64)dst) + s_nv0039.off_out;
++        rsx_draw_engine_guest_changed(dloc, doff, (u32)(hi_out - lo_out));
++        if (n > 1 && out_inc == 1 && in_inc == 1 && !(len & 3u) && pout > 0 && !(pout & 3) && (u32)pout >= len)
++            rsx_draw_engine_guest_wrote(dloc, doff, (u32)pout, len / 4u, n);
++#endif
+     }
+     if (rsx_live_draw_enabled())   /* patch 2017 diagnostic, LD_GUEST_WRITE_DBG=1 */
+         rsx_live_draw_watch_copy(dl ? 0u : 1u, (u32)(lo_out - (s64)dst) + s_nv0039.off_out,
+@@ -3987,6 +4001,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                     if (m == 0x64u)      s_sema_offset = v;
+                     else if (m == 0x6Cu) {   /* patch 2017: RSX output in main memory first */
+                         if (rsx_live_draw_enabled()) rsx_live_draw_before_guest_sync();
++#ifdef __linux__
++                        if (rsx_draw_engine_enabled()) rsx_draw_engine_before_guest_sync();   /* patch 8006 */
++#endif
+                         /* The RSX has fetched past a RELEASE before its
+                          * semaphore write lands, so a guest that sees the
+                          * label must also see `get` past the command. `get`
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index 729dc3e..6aba052 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -540,6 +540,11 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+         extern u32 rsx_live_draw_before_guest_sync(void);
+         extern int rsx_live_draw_enabled(void);
+         if (rsx_live_draw_enabled()) rsx_live_draw_before_guest_sync();
++#ifdef __linux__
++        extern int rsx_draw_engine_enabled(void);
++        extern u32 rsx_draw_engine_before_guest_sync(void);
++        if (rsx_draw_engine_enabled()) rsx_draw_engine_before_guest_sync();   /* patch 8006 */
++#endif
+       }
+       if ((method == 0x1D70 || method == 0x1D74) && s_sem_ctx == 0xFEED0001u) {
+         extern void vm_write32(uint32_t a, uint32_t v);
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 9f2474f..41f91a5 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1745,6 +1745,85 @@ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
+     for (u32 i = 0; i < n_targets; i++) {
+         g.surfaces[targets[i]].color_serial = serial;
+         g.surfaces[targets[i]].guest_dirty = 1;
++#ifdef __linux__
++    }
++}
++
++/* ---- guest-visible sync points ------------------------------------------ */
++
++/* Write one dirty colour surface back to guest memory in its own layout.
++ * 4 and 8 bytes per pixel only (eng_transfer_bpp); 0 when it cannot. */
++static int eng_surface_writeback(u32 slot)
++{
++    eng_surface* s = &g.surfaces[slot];
++    if (!s->guest_dirty) return 1;
++    const u32 bpp = eng_transfer_bpp(s->fmt);
++    if (!bpp || !s->pitch || s->pitch < s->w * bpp || !g.be->readback) return 0;
++    rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w * bpp / 4u, s->h);
++    s->guest_dirty = 0;
++    eng_textures_touch(s->location, s->offset, s->pitch * s->h);
++    return 1;
++}
++
++/* Write back every dirty surface and depth target in `location` that
++ * overlaps [lo, hi) (all of them for hi == 0), oldest write first: two
++ * targets that share bytes must leave the later one in guest memory. */
++static u32 eng_writeback_dirty(u32 location, u32 lo, u32 hi)
++{
++    typedef struct { u64 serial; u32 slot; int depth; } wb_entry;
++    wb_entry q[ENG_MAX_SURFACES + ENG_MAX_ZDEPTHS];
++    u32 n = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        if (!s->handle || !s->guest_dirty || s->location != location) continue;
++        if (hi && (s->offset >= hi || s->offset + s->pitch * s->h <= lo)) continue;
++        q[n].serial = s->color_serial; q[n].slot = i; q[n].depth = 0; n++;
++    }
++    for (u32 i = 0; i < g.n_zdepths; i++) {
++        const eng_zdepth* z = &g.zdepths[i];
++        if (!z->handle || !z->guest_dirty || z->location != location) continue;
++        if (hi && (z->offset >= hi || z->offset + z->pitch * z->used_h <= lo)) continue;
++        q[n].serial = z->depth_serial; q[n].slot = i; q[n].depth = 1; n++;
++    }
++    for (u32 i = 1; i < n; i++) {   /* insertion sort by write serial */
++        const wb_entry k = q[i];
++        u32 j = i;
++        while (j && q[j - 1].serial > k.serial) { q[j] = q[j - 1]; j--; }
++        q[j] = k;
++    }
++    u32 done = 0;
++    for (u32 i = 0; i < n; i++)
++        done += q[i].depth ? eng_zdepth_to_guest(q[i].slot) : eng_surface_writeback(q[i].slot);
++    return done;
++}
++
++u32 rsx_draw_engine_before_guest_sync(void)
++{
++    if (!g.ready) return 0;
++    return eng_writeback_dirty(RSX_LOCATION_MAIN, 0, 0);
++}
++
++u32 rsx_draw_engine_writeback_range(u32 location, u32 offset, u32 bytes)
++{
++    if (!g.ready || !bytes) return 0;
++    return eng_writeback_dirty(location, offset, offset + bytes < offset ? 0xFFFFFFFFu : offset + bytes);
++}
++
++void rsx_draw_engine_guest_changed(u32 location, u32 offset, u32 bytes)
++{
++    if (!g.ready || !bytes) return;
++    const u32 hi = offset + bytes < offset ? 0xFFFFFFFFu : offset + bytes;
++    for (u32 i = 0; i < g.n_textures; i++) {
++        eng_texture* e = &g.textures[i];
++        if (!e->handle || e->location != location || e->offset >= hi) continue;
++        const u32 span = e->depth > 1
++            ? eng_texture_span_3d(e->format, e->width, e->height, e->depth, e->levels, e->pitch)
++            : eng_texture_span(e->format, e->width, e->height, e->levels, e->pitch, e->cubemap != 0);
++        if (e->offset + (span ? span : 1u) <= offset) continue;
++        /* Hash all of it at its next use, not at the next sparse sample. */
++        e->last_hash_frame = g.frames - 1u;
++        e->last_full_frame = g.frames - ENG_TEXHASH_FULL_EVERY;
++#endif
+     }
+ }
+
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 097692c..1cc50a1 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -363,6 +363,22 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+
++#ifdef __linux__
++/* Guest-visible sync points. The engine renders on the host GPU, so guest
++ * memory only holds a target's pixels once something stores them there.
++ *  before_guest_sync: a semaphore release (NV4097 back-end/texture-read, NV406E)
++ *    is about to make earlier GPU work observable to the CPU/SPUs. Store every
++ *    dirty colour and depth target in MAIN memory, oldest write first. Returns
++ *    how many targets it stored.
++ *  writeback_range: the same for the dirty targets of `location` overlapping
++ *    [offset, offset + bytes), before a copy (NV0039) reads those bytes.
++ *  guest_changed: the CPU, an SPU or a copy wrote [offset, offset + bytes):
++ *    cached textures overlapping it are hashed in full at their next use. */
++u32  rsx_draw_engine_before_guest_sync(void);
++u32  rsx_draw_engine_writeback_range(u32 location, u32 offset, u32 bytes);
++void rsx_draw_engine_guest_changed(u32 location, u32 offset, u32 bytes);
++
++#endif
+ /* --- test hooks ---------------------------------------------------------- */
+
+ /* Draws that ran the guest's OWN programs in the last presented frame. A draw
+diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
+index cb5e741..fae2c0b 100644
+--- a/libs/video/tests/test_gcm_fifo_user_command.c
++++ b/libs/video/tests/test_gcm_fifo_user_command.c
+@@ -45,6 +45,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_flip_stream.c b/libs/video/tests/test_gcm_flip_stream.c
+index 617a753..5f038db 100644
+--- a/libs/video/tests/test_gcm_flip_stream.c
++++ b/libs/video/tests/test_gcm_flip_stream.c
+@@ -82,6 +82,11 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_flip_wrap.c b/libs/video/tests/test_gcm_flip_wrap.c
+index 0769091..781c271 100644
+--- a/libs/video/tests/test_gcm_flip_wrap.c
++++ b/libs/video/tests/test_gcm_flip_wrap.c
+@@ -48,6 +48,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_get_on_jump.c b/libs/video/tests/test_gcm_get_on_jump.c
+index c6dc61c..a17e0a2 100644
+--- a/libs/video/tests/test_gcm_get_on_jump.c
++++ b/libs/video/tests/test_gcm_get_on_jump.c
+@@ -60,6 +60,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_get_on_release.c b/libs/video/tests/test_gcm_get_on_release.c
+index 05c5a8c..d806b37 100644
+--- a/libs/video/tests/test_gcm_get_on_release.c
++++ b/libs/video/tests/test_gcm_get_on_release.c
+@@ -58,6 +58,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_legacy_state_filter.c b/libs/video/tests/test_gcm_legacy_state_filter.c
+index deebea1..b522aa0 100644
+--- a/libs/video/tests/test_gcm_legacy_state_filter.c
++++ b/libs/video/tests/test_gcm_legacy_state_filter.c
+@@ -51,6 +51,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_nop_runs.c b/libs/video/tests/test_gcm_nop_runs.c
+index d55caff..3eb834f 100644
+--- a/libs/video/tests/test_gcm_nop_runs.c
++++ b/libs/video/tests/test_gcm_nop_runs.c
+@@ -55,6 +55,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_park_reuse.c b/libs/video/tests/test_gcm_park_reuse.c
+index 295b29e..86a85dd 100644
+--- a/libs/video/tests/test_gcm_park_reuse.c
++++ b/libs/video/tests/test_gcm_park_reuse.c
+@@ -64,6 +64,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_resync_labels.c b/libs/video/tests/test_gcm_resync_labels.c
+index 192b6a6..b0b1e94 100644
+--- a/libs/video/tests/test_gcm_resync_labels.c
++++ b/libs/video/tests/test_gcm_resync_labels.c
+@@ -63,6 +63,11 @@ void rsx_draw_engine_set_display_buffer(u32 id, u32 location, u32 offset, u32 pi
+ { (void)id; (void)location; (void)offset; (void)pitch; (void)width; (void)height; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_walker_prof.c b/libs/video/tests/test_gcm_walker_prof.c
+index 98023f8..5aa0f7f 100644
+--- a/libs/video/tests/test_gcm_walker_prof.c
++++ b/libs/video/tests/test_gcm_walker_prof.c
+@@ -66,6 +66,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_nv3089_engine_read.c b/libs/video/tests/test_nv3089_engine_read.c
+index 35daebb..39b2fb9 100644
+--- a/libs/video/tests/test_nv3089_engine_read.c
++++ b/libs/video/tests/test_nv3089_engine_read.c
+@@ -55,6 +55,11 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ /* guest_read is defined below: it plays the engine's part. */
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++#ifdef __linux__
++u32  rsx_draw_engine_before_guest_sync(void) { return 0; }   /* patch 8006 */
++u32  rsx_draw_engine_writeback_range(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; return 0; }
++void rsx_draw_engine_guest_changed(u32 l, u32 o, u32 b) { (void)l; (void)o; (void)b; }
++#endif
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_rsx_draw_engine.c b/libs/video/tests/test_rsx_draw_engine.c
+index 1fac6fc..a5ed580 100644
+--- a/libs/video/tests/test_rsx_draw_engine.c
++++ b/libs/video/tests/test_rsx_draw_engine.c
+@@ -283,13 +283,23 @@ static const u8 g_stub_pixel16[8] = { 0x00, 0x3C, 0x00, 0x40, 0x00, 0x42, 0x00,
+ /* With g_stub_ramp set, pixel (c, r) reads back as R,G,B,A = 4c+1, 4c+2,
+  * 4c+3, 0x80+r instead, so every byte of a row is distinct. */
+ static int g_stub_ramp;
++#ifdef __linux__
++/* The surfaces the readback hook was asked for, in order (patch 8006 tests). */
++static u32 g_rb_order[16];
++static int g_rb_n;
++#endif
+
+ /* The engine asks for rows packed at the surface's own pixel size, so the
+  * pitch tells the two formats apart. */
+ static void stub_readback(void* u, u32 s, u32 x, u32 y, u32 w, u32 h,
+                           void* out, u32 pitch)
+ {
++#ifdef __linux__
++    (void)u; (void)x; (void)y;
++    if (g_rb_n < 16) g_rb_order[g_rb_n++] = s;
++#else
+     (void)u; (void)s; (void)x; (void)y;
++#endif
+     const u32 bpp = pitch >= w * 8u ? 8u : 4u;
+     for (u32 r = 0; r < h; r++)
+         for (u32 c = 0; c < w; c++) {
+@@ -1296,6 +1306,80 @@ static void test_queued_flip_buffer(void)
+     CHECK(stub.n_present == presents, "noting a flip does not present");
+     rsx_draw_engine_present();
+     CHECK(presented_surface == first, "host present follows the noted flip");
++#ifdef __linux__
++    engine_down();
++}
++
++/* ---- guest-visible sync points (patch 8006) ------------------------------ */
++
++static void test_guest_sync_points(void)
++{
++    printf("-- guest sync points\n");
++    engine_up();
++    /* Two A8R8G8B8 targets in MAIN memory, 256 rows of 1024 bytes each. */
++    m(M_CONTEXT_DMA_COLOR_A, DMA_MAIN);
++    m(M_COLOR_A_PITCH, 1024u);
++    m(M_COLOR_A_OFFSET, 0x300000u);
++    draw_triangle();
++    const u32 a = stub.bound_rt[0];
++    m(M_COLOR_A_OFFSET, 0x400000u);
++    draw_triangle();
++    const u32 b = stub.bound_rt[0];
++    m(M_COLOR_A_OFFSET, 0x300000u);
++    draw_triangle();                       /* A is now the newest write */
++    CHECK(a && b && a != b, "two main-memory targets exist");
++
++    u8* ga = vm_base + 0x300000u;
++    u8* gb = vm_base + 0x400000u;
++    memset(ga, 0, 16); memset(gb, 0, 16);
++    g_rb_n = 0;
++    CHECK(rsx_draw_engine_before_guest_sync() == 2, "a sync point stores both dirty main-memory targets");
++    CHECK(g_rb_n == 2 && g_rb_order[0] == b && g_rb_order[1] == a,
++          "oldest write first (B then A, not creation order)");
++    CHECK(ga[0] == 0x44 && ga[1] == 0x11 && ga[2] == 0x22 && ga[3] == 0x33 && gb[0] == 0x44,
++          "the render-side pixels are visible in guest memory as A8R8G8B8");
++    g_rb_n = 0;
++    CHECK(rsx_draw_engine_before_guest_sync() == 0 && g_rb_n == 0, "a clean target is not stored twice");
++
++    /* Range form: only the targets overlapping the bytes a copy reads. */
++    draw_triangle();                       /* A dirty again */
++    m(M_COLOR_A_OFFSET, 0x400000u);
++    draw_triangle();                       /* and B */
++    memset(ga, 0, 16); memset(gb, 0, 16);
++    g_rb_n = 0;
++    CHECK(rsx_draw_engine_writeback_range(RSX_LOCATION_MAIN, 0x400000u + 5u * 1024u, 64u) == 1 &&
++          g_rb_n == 1 && g_rb_order[0] == b && gb[0] == 0x44 && ga[0] == 0,
++          "a range write-back stores only the target it overlaps");
++    CHECK(rsx_draw_engine_writeback_range(RSX_LOCATION_LOCAL, 0x400000u, 64u) == 0,
++          "the other memory space is not touched");
++    g_rb_n = 0;
++    CHECK(rsx_draw_engine_before_guest_sync() == 1 && g_rb_order[0] == a, "the rest is stored at the next sync point");
++    engine_down();
++
++    /* A local-memory target is not guest-visible at a semaphore release. */
++    engine_up();
++    draw_triangle();
++    g_rb_n = 0;
++    CHECK(rsx_draw_engine_before_guest_sync() == 0 && g_rb_n == 0, "a local-memory target is left on the GPU");
++    engine_down();
++
++    /* NV0039 wrote bytes under a cached texture: re-decoded at once, even
++     * where only the full hash would have seen it. */
++    u8* tex = vm_base + BIG_TEX_OFFSET;
++    engine_up();
++    bind_big_texture();
++    memset(tex, 0x11, BIG_TEX_BYTES);
++    draw_triangle();
++    rsx_draw_engine_present();
++    tex[3 * 2048 + 100] ^= 0xFF;           /* between the sampled blocks */
++    rsx_draw_engine_guest_changed(RSX_LOCATION_MAIN, BIG_TEX_OFFSET + 3u * 2048u, 200u);
++    CHECK(frames_to_notice(0) == 0, "guest_changed makes the next texture fetch see the copied bytes");
++    rsx_draw_engine_present();
++    tex[3 * 2048 + 100] ^= 0xFF;
++    rsx_draw_engine_guest_changed(RSX_LOCATION_MAIN, BIG_TEX_OFFSET + BIG_TEX_BYTES, 64u);
++    rsx_draw_engine_guest_changed(RSX_LOCATION_LOCAL, BIG_TEX_OFFSET, 64u);
++    CHECK(frames_to_notice(0) == -1, "a write outside the texture, or in the other memory space, does not invalidate it");
++#endif
+     engine_down();
+ }
+
+@@ -2769,6 +2853,9 @@ int main(void)
+     test_custom_guest_mapping();
+     test_polygon_offset();
+     test_queued_flip_buffer();
++#ifdef __linux__
++    test_guest_sync_points();
++#endif
+     test_transfer_coherence();
+     test_tiled_main_memory();
+     test_tiled_fetches();

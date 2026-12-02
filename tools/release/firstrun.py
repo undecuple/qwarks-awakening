@@ -35,10 +35,10 @@ with a profile and glue (port/rc/<profile>/) builds the same way. Standard libra
               (available - 3 GiB) / 1 GiB, 1..min(cores, 16) (KZ3's measured llvm-mingw rule)
   --stop-file the launcher's Cancel: when the file appears the running tool's process tree ends, its step leaves no
               marker, RESULT step=cancelled, exit 130; the next start resumes there
-  --dry-run   print the plan (steps, weights, done or pending, commands); runs and writes nothing
+  --dry-run   print the CPU check and plan (steps, weights, done or pending, commands); writes nothing
 
 Steps (name: what; marker keys):
-  check      firstrun_check.run_checks in process (always)
+  check      firstrun_check.run_checks and the default build's CPU requirements in process (always)
   toolkit    tools/ps3recomp_patched.py when the source tree's patched toolkit is missing or stale (always checked)
   extract    an ISO's PS3_GAME (and PS3_DISC.SFB) into <build>/disc (only for an ISO)
   load       ppu_loader.py + find_functions.py into <build>/analysis              (tools/lift.sh)
@@ -80,6 +80,7 @@ from typing import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # the embeddable Python keeps the script folder off sys.path
 import catalog  # noqa: E402
+import cpu_check  # noqa: E402
 import firstrun_check as fc  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -690,14 +691,53 @@ def safe_clean(ctx, d):
         shutil.rmtree(r)
 
 
+def redact(line, *, home, profile, user, username):
+    """Mask the configured homes and account names in a line of build-log text."""
+    sep = r"(?:\\+|/)"                # native, mixed, or doubled backslashes in JSON
+    start = r"(?:(?<![\w./\\-])|(?<=-[IL]))"  # also accept attached compiler include/library paths
+    end = r"(?![\w.-])"                # do not match a prefix of a sibling folder
+    # Step counts such as 1/2 are also slash-delimited, even when an account name is numeric.
+    rules = {"literal": r"%USERPROFILE%|<user>|(?<![\w./\\-])\d+/\d+(?![\w./\\-])"}
+    labels = {"profile": "%USERPROFILE%", "home": "~"}
+    profile = profile.replace("\\", "/").rstrip("/")
+    home = home.rstrip("/")
+    if profile:
+        path = sep.join(map(re.escape, profile.split("/")))
+        rules["profile"] = rf"{start}(?i:{path}){end}"
+    if home.startswith("/"):
+        wine_path = sep.join(map(re.escape, home.split("/")))
+        rules["home"] = rf"{start}(?:{re.escape(home)}|[Zz]:{wine_path}){end}"
+
+    names = [(username, True), (profile.rsplit("/", 1)[-1], True), (user, False), (home.rsplit("/", 1)[-1], False)]
+    # A profile can add a suffix to the account name. Match the full profile component first.
+    for i, (name, windows) in enumerate(sorted(names, key=lambda entry: -len(entry[0]))):
+        if not name:
+            continue
+        key = f"name{i}"
+        word = re.escape(name)
+        if windows:
+            word = rf"(?i:{word})"
+        if len(name) <= 2:
+            # Require a complete path component for short names, which often occur in ordinary text.
+            rules[key] = rf"(?<=[\\/]){word}{end}|(?<![\w.-]){word}(?={sep})"
+        else:
+            rules[key] = rf"(?<!\w){word}(?!\w)"
+        labels[key] = "<user>"
+
+    pattern = "|".join(f"(?P<{key}>{value})" for key, value in rules.items())
+    return re.sub(pattern, lambda match: labels.get(match.lastgroup, match[0]), line)
+
+
 class Log:
     def __init__(self, path):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.path = path
         self.f = open(path, "w", encoding="utf-8", newline="\n")
+        self.identity = {"home": os.getenv("HOME", ""), "profile": os.getenv("USERPROFILE", ""),
+                         "user": os.getenv("USER", ""), "username": os.getenv("USERNAME", "")}
 
     def write(self, line):
-        self.f.write(line.rstrip("\r\n") + "\n")
+        self.f.write(redact(line.rstrip("\r\n"), **self.identity) + "\n")
         self.f.flush()
 
     def close(self):
@@ -854,15 +894,22 @@ class Runner:
             return 130
 
     def check(self):
-        """The check step in process: firstrun_check.run_checks; sets the context's facts and toolkit."""
+        """Check the build inputs and CPU in process, then set the context's facts and toolkit."""
         c = self.ctx
         r = fc.run_checks(c.root, c.game, c.eboot, c.disc, c.build, c.toolkit if c.toolkit_kind == "given" else "",
                           c.allow_stale, extracted=os.path.isdir(c.b("disc", "PS3_GAME")), update=c.update)
         for chk in r.checks:
             self.emit(f"{chk['level']} {chk['code']}: {chk['message']}")
-        self.log.write("# facts " + json.dumps(r.facts, sort_keys=True))
-        if not r.passed():
-            return r.reasons()
+        self.log.write("# facts " + json.dumps(r.facts, sort_keys=True, ensure_ascii=False))
+        reasons = r.reasons()
+        if title := r.facts.get("title"):
+            incompatible, message = check_cpu(c, title)
+            if incompatible:
+                reasons.append(message)
+            elif message:
+                self.log.write(message)
+        if reasons:
+            return reasons
         c.facts = r.facts
         tk = r.facts["toolkit"]
         c.toolkit, c.toolkit_kind, c.toolkit_make = tk["path"], tk["kind"], tk["state"] == "make"
@@ -894,6 +941,18 @@ def header(ctx, log_path):
             f"# eboot {ctx.eboot or '(none)'}", f"# disc {ctx.disc or '(none)'}", f"# log {log_path}"]
 
 
+def check_cpu(ctx, title):
+    """Return (incompatible, message), with an empty message on success."""
+    try:
+        missing, unknown = cpu_check.missing(ctx.game, root=ctx.root)
+    except (OSError, ValueError, KeyError):
+        return False, "The CPU could not be checked."
+    if missing:
+        features = ", ".join(sorted(missing))
+        return True, f"This processor lacks {features}, which {title} needs."
+    return False, "The CPU could not be checked." if unknown else ""
+
+
 def dry_run(ctx, steps, log_path, out=sys.stdout):
     r = fc.run_checks(ctx.root, ctx.game, ctx.eboot, ctx.disc, ctx.build, ctx.toolkit if ctx.toolkit_kind == "given" else "",
                       ctx.allow_stale, update=ctx.update)
@@ -904,6 +963,8 @@ def dry_run(ctx, steps, log_path, out=sys.stdout):
         g = fc.resolve_game(ctx.root, ctx.game)
     except ValueError:
         return 1
+    incompatible, message = check_cpu(ctx, g["entry"]["title"])
+    print(message or "CPU check OK", file=out)
     ctx.facts = r.facts
     ctx.profile, ctx.entry = g["profile"], g["entry"]
     tk = r.facts.get("toolkit") or fc.toolkit_state(ctx.root)
@@ -916,7 +977,7 @@ def dry_run(ctx, steps, log_path, out=sys.stdout):
         print(f"{i + 1}/{len(steps)} {s.name:10} {100 * s.weight / tot:5.1f}%  {state:7} {s.label}", file=out)
         for argv in s.commands(ctx):
             print("    " + subprocess.list2cmdline(argv), file=out)
-    return 0 if r.passed() else 1
+    return 0 if r.passed() and not incompatible else 1
 
 
 def _interrupt(*_):

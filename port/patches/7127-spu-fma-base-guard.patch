@@ -1,0 +1,62 @@
+R&C patch 7127 (fps plan S7 fix #1, 2026-11-25): SPU_FMA_BASE keeps spu_fma/fms/fnms on the plain x86-64 path in a
+TU built with -msse4.1.
+
+Why: the lifted ig job images of All 4 One build for plain x86-64 (port/rc/CMakeLists.txt RC_SPU_SSE41_IMAGES empty for
+a4o), so every shufb is three 16-byte loops and the rotqby/rotqbyi/shlqbyi permutes are byte loops
+(read in the lifted job code: IndexTrim's compaction loop has 36 shufb per iteration; the main thread waits
+~39 ms per frame on SPU 2). -msse4.1 per image was blocked because 25 of the 27 ig images use the fma family, whose bits
+differ under -msse4.1 (the SSE4.1 vector path of KZ3 patches 1038/1040/1097, the RE notes s.39).
+What: runtime/spu/spu_helpers.h: SPU__FMA_VEC = __SSE4_1__ && !SPU_FMA_BASE selects the SSE4.1 vector fma block (it
+was `#if defined(__SSE4_1__)`); with SPU_FMA_BASE the per-lane definitions after it are used, and spu__fmaf skips its
+__FMA__ builtin. Such a TU runs the same C, the same double arithmetic and the same libm fmaf call as a TU built
+without -msse4.1; every other helper keeps its SSE4.1 fast path. Without SPU_FMA_BASE nothing changes (every title's
+default build, and DLHD's elf_008e3500, which uses no fma op).
+Not claimed with -mfma: GCC then expands the fmaf fallback call inline (no port build uses -mfma).
+Switch: port/rc/CMakeLists.txt defines SPU_FMA_BASE for every image in RC_SPU_SSE41_IMAGES.
+Test: port/rc/tests/run_spu_isa_diff_test.sh builds the helpers as base / sse41 / sse41+mfma / sse41+SPU_FMA_BASE and
+requires sse41+SPU_FMA_BASE == base bit for bit for every helper (the fma family included) and the edge rows (fma over
+the 28^3 cube of zeros, subnormals, FLT_MIN/MAX, exponent 255, NaN patterns; shufb forms with every control byte; byte
+rotates/shifts with every count), in fma modes 0/1/2 and MXCSR 0x1F80/0x9FC0/0xFFC0. Host only: no game run.
+Overlaps branch rc-spu-fma-sse41 patch 7121 (unmerged; it changes the base path's bits to the SSE4.1 path's instead).
+Not reached (read in code, refute review 2026-11-25 (b1); no code change): the runtime's own TUs that include
+spu_helpers.h (spu_interp.c with its spu_fma calls, spu_drain.c, spu_channels.c) build in ps3recomp_runtime with
+-msse4.1 and without SPU_FMA_BASE, so interpreted SPU code takes the vector fma path (with the patch-1040 flush in
+mode 0). An RC_IGJOBS_INTERP=<job> run (interpreted job) is therefore not bit-equal to the lifted image in the fma
+family: a product in the float subnormal range flushes to +-0 interpreted and stays subnormal lifted. The bit identity
+here holds per lifted TU; read any interpreted-vs-lifted A/B with that in mind.
+
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index 488449e..a95b0b9 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -906,8 +906,20 @@ SPU_HOT u128 spu_fm(u128 a, u128 b) { u128 r; SPU__F2(r, a, b, _mm_mul_ps, a._f3
+  * 0x10000000) or outside the normal float range (zero, subnormal, overflow, inf, NaN): those rare cases
+  * still call fmaf, so the result is bit-identical to the old fmaf path.
+  * ASSUMPTION: the host rounding mode is round-to-nearest without DAZ (nothing in the runtime changes MXCSR). */
++/* R&C patch 7127: SPU_FMA_BASE (defined by port/rc/CMakeLists.txt for each image in RC_SPU_SSE41_IMAGES) keeps the
++ * fma family on the plain x86-64 path whatever -m flags the TU has: spu__fmaf without the __FMA__ builtin here, and
++ * spu_fma/fms/fnms from the per-lane definitions after the SSE4.1 block below (SPU__FMA_VEC 0). A TU built with
++ * -msse4.1 -DSPU_FMA_BASE then runs the same C, the same double arithmetic and the same libm fmaf call as one built
++ * without -msse4.1, so its fma/fms/fnms bits equal the old build's in every g_kz3_spu_slowcg mode and MXCSR state
++ * (port/rc/tests/run_spu_isa_diff_test.sh); every other helper keeps its SSE4.1 fast path. Not claimed with -mfma:
++ * GCC then expands the fmaf fallback call inline (no port build uses -mfma). */
++#if defined(__SSE4_1__) && !defined(SPU_FMA_BASE)
++#  define SPU__FMA_VEC 1
++#else
++#  define SPU__FMA_VEC 0
++#endif
+ SPU_HOT float spu__fmaf(float a, float b, float c) {
+-#if defined(__FMA__)
++#if defined(__FMA__) && !defined(SPU_FMA_BASE)   /* R&C patch 7127 */
+     return __builtin_fmaf(a, b, c);
+ #else
+     const double s = (double)a * (double)b + (double)c;
+@@ -925,7 +937,7 @@ SPU_HOT float spu__fmaf(float a, float b, float c) {
+  * fmaf: the mixer's silent buffers made every sum an exact zero, which the scalar rule sent to fmaf.
+  * A lane outside the rule (float subnormal/overflow range, NaN/inf, a rounding midpoint) runs all four
+  * lanes through spu__fmaf as before. KZ3_SPU_FASTCG=0 keeps the old per-lane path. */
+-#if defined(__SSE4_1__)   /* patch 1097: with -mfma too (hardware fast path in spu__fma4) */
++#if SPU__FMA_VEC   /* patch 1097: with -mfma too (hardware fast path in spu__fma4); R&C patch 7127: not with SPU_FMA_BASE */
+ #if defined(__FMA__)
+ #include <immintrin.h>
+ #endif

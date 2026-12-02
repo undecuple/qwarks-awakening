@@ -16,7 +16,11 @@
  * the hand test: mouse right turns the camera right. */
 #include "../rc_mouse.h"
 #include "pad_mouse.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "win32_compat.h"
+#endif
 
 extern "C" volatile unsigned g_rc_mouse_take_flip;   /* main.cpp: presented-frame count at the last camera update (stage 3 cursor rule) */
 extern "C" volatile int g_rc_mouse_take_any;        /* main.cpp: a camera update has run */

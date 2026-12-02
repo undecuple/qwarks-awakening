@@ -1,0 +1,350 @@
+R&C patch 7132: PAD_SCRIPT2 / PAD_SCRIPT2_FILE drive port 1 -- a second scripted pad for local co-op tests (A4O).
+Source: jsp (jstars-project) patch 7011 "PAD_SCRIPT2 drives port 1" (port/patches/7011-pad-script2-port1.patch there),
+hand-ported onto R&C's pad-script stack (KZ3 3006 PAD_SCRIPT v2 + R&C 7062 "@fs:" anchors + 7064 PAD_ANCHOR_CLOCK), which
+jsp's 6003/6007/6008/6010 player is not: the port follows 7011's rules, not its code.
+
+Why: A4O's local co-op row (PARITY "Local co-op") needs a second controller in a headless run, on the port and on RPCS3
+with the same input. PAD_SCRIPT drove port 0 only (`if (s_sc && port_no == 0)` in cellPadGetData), port 1 read
+as disconnected without a host pad (pad_track_assign, cellPadGetData's port gate, GetInfo/GetInfo2/PeriphGetInfo), and
+there was one anchor slot (s_anchor_script).
+
+What (test input; nothing changes while PAD_SCRIPT2 and PAD_SCRIPT2_FILE are unset):
+- PAD_SCRIPT2="..." and PAD_SCRIPT2_FILE=path take PAD_SCRIPT's grammar (3006 v2, 7062 anchors, 7064 PAD_ANCHOR_CLOCK)
+  and drive port 1; the text and the file add up, as for port 0. The two scripts run on ONE clock (t0 = the first
+  cellPadGetData, as before), each with its own events, holds, stick state and anchor: the anchor hook (KZ3 4024's
+  pre-open hook, installed once) notes every open in each script's own slot (s_anchor_script[2]).
+- pad_port_on(i): port 0 always (the virtual pad), port 1 while PAD_SCRIPT2* is set, any port with a host pad. Every
+  connection test uses it: the ASSIGN_CHANGES tracking and its cellPadInit baseline, cellPadGetData's port gate,
+  cellPadGetInfo (count and status), cellPadGetInfo2, cellPadPeriphGetInfo. A host pad on port 1 keeps working (the
+  script ORs its buttons in, as on port 0).
+- The env loading moved out of cellPadGetData into pad_script_load_env(s, inst) (same lines, same order); port 0's log
+  lines are unchanged. Port 1's read "[cellPad] PAD_SCRIPT2: N event(s)", "PAD_SCRIPT2: anchor '@fs:TEXT' ...",
+  "[cellPad] script2 anchor ... fired", "[cellPad] script2 t=..." (so tools reading "script t=" / "PAD_SCRIPT:" -- the
+  level sweep's move check, runprov's event count -- still see port 0 only), plus one "[cellPad] PAD_SCRIPT2: port 1
+  first GetData at T s (pad clock)" when the game first reads port 1.
+Not changed: [kbport] (4026) still sees host pads only (its player table knows KZ3 only; with a KZ3 EBOOT and a host pad
+on port 0 it may take port 1 for the keyboard, so do not mix KZ3's own-port keyboard with PAD_SCRIPT2).
+
+Host test: port/rc/tests/run_pad_script2_test.sh cuts pad_port_on and the script parser/player/anchor slots/env loader
+out of the patched cellPad.c and runs them with PAD_SCRIPT2 unset (port 1 off, old behaviour), with both scripts (each
+port its own events, anchors independent), with PAD_SCRIPT2 text only, and parses the co-op pad drafts; static checks
+that no connection test bypasses pad_port_on. Without this patch it fails at the cut (no pad_port_on).
+Run: tools/pad/run_scripted.sh NAME SECS PADFILE PADFILE2, or a level-sweep step with "pad2".
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -166,10 +166,22 @@
+ static int s_port_reported[PAD_MAX_HOST_PORTS];
+ static unsigned long long pad_now_ms(void);
+ static int s_port_changed[PAD_MAX_HOST_PORTS];
++/* R&C patch 7132 (from jsp 7011): PAD_SCRIPT2 / PAD_SCRIPT2_FILE (test input, PAD_SCRIPT's grammar) drive port 1. While
++ * either is set, port 1 reads as connected whether or not a host pad is there, as port 0 always does. Unset: as before. */
++static int pad_script2_set(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        const char* e = getenv("PAD_SCRIPT2"); const char* f = getenv("PAD_SCRIPT2_FILE");
++        v = ((e && *e) || (f && *f)) ? 1 : 0;
++    }
++    return v;
++}
++static int pad_port_on(int i) { return s_host_state[i].connected || i == 0 || (i == 1 && pad_script2_set()); }
+ static void pad_track_assign(void)
+ {
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+-        const int on = s_host_state[i].connected || i == 0;   /* port 0: the virtual pad */
++        const int on = pad_port_on(i);   /* port 0: the virtual pad (7132: and port 1 with PAD_SCRIPT2) */
+         if (on != s_port_reported[i]) { s_port_reported[i] = on; s_port_changed[i] = 1; }
+     }
+ }
+@@ -1868,7 +1880,7 @@
+     /* What is there at start is the baseline; only later changes are
+      * flagged CELL_PAD_STATUS_ASSIGN_CHANGES. */
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+-        s_port_reported[i] = s_host_state[i].connected || i == 0;
++        s_port_reported[i] = pad_port_on(i);
+         s_port_changed[i] = 0;
+     }
+ 
+@@ -1945,6 +1957,7 @@
+     int log_sec, log_n, log_suppressed;
+     pad_anchor anchor; int in_anchor;   /* R&C patch 7062 */
+     int seq;                            /* R&C patch 7064: events fired so far */
++    int inst;                           /* R&C patch 7132: 0 = PAD_SCRIPT (port 0), 1 = PAD_SCRIPT2 (port 1): log tag */
+ } PadScript;
+ 
+ static const char* pad_script_skip(const char* p)          /* separators and comments */
+@@ -2043,12 +2056,13 @@
+ static int pad_script_poll(PadScript* s, double now, unsigned* mask, unsigned char ax[6], int* ax_set)
+ {
+     int i, fired = 0, ax_seq = -1;
++    const char* tag = s->inst ? "script2" : "script";   /* R&C patch 7132: port 1's lines read "script2" */
+     *ax_set = 0;
+     if (pad_anchor_poll(&s->anchor, now)) {   /* R&C patch 7062 */
+-        printf("[cellPad] script anchor '@fs:%s' fired at %.1f s (pad clock)\n", s->anchor.text, now);
++        printf("[cellPad] %s anchor '@fs:%s' fired at %.1f s (pad clock)\n", tag, s->anchor.text, now);
+         if (s->anchor.fclock)   /* R&C patch 7064 */
+-            printf("[cellPad] script anchor at flip %.0f: anchored events on the flip clock, %g flips = 1 s\n",
+-                   s->anchor.at_f, s->anchor.per_s);
++            printf("[cellPad] %s anchor at flip %.0f: anchored events on the flip clock, %g flips = 1 s\n",
++                   tag, s->anchor.at_f, s->anchor.per_s);
+         fflush(stdout);
+     }
+     for (i = 0; i < s->n; i++) {
+@@ -2062,18 +2076,18 @@
+             sec = (int)now;
+             if (sec != s->log_sec) {
+                 if (s->log_suppressed)
+-                    printf("[cellPad] script t=%ds: %d more event(s) fired (log limit)\n", s->log_sec, s->log_suppressed);
++                    printf("[cellPad] %s t=%ds: %d more event(s) fired (log limit)\n", tag, s->log_sec, s->log_suppressed);
+                 s->log_sec = sec; s->log_n = 0; s->log_suppressed = 0;
+             }
+             if (s->log_n++ < PAD_SCRIPT_LOG_PER_SEC) {
+                 if (e->analog)
+-                    printf("[cellPad] script t=%s%.1fs sticks l=(%u,%u) r=(%u,%u) l2=%u r2=%u for %.2fs (at %.1fs)\n",
+-                           e->anchored ? (s->anchor.fclock ? "@f+" : "@+") : "", e->t, e->ax[0], e->ax[1], e->ax[2], e->ax[3], e->ax[4], e->ax[5], e->hold_s, now);
++                    printf("[cellPad] %s t=%s%.1fs sticks l=(%u,%u) r=(%u,%u) l2=%u r2=%u for %.2fs (at %.1fs)\n",
++                           tag, e->anchored ? (s->anchor.fclock ? "@f+" : "@+") : "", e->t, e->ax[0], e->ax[1], e->ax[2], e->ax[3], e->ax[4], e->ax[5], e->hold_s, now);
+                 else if (e->hold_s < 0)
+-                    printf("[cellPad] script t=%s%.1fs press 0x%04X for %d polls (at %.1fs)\n",
+-                           e->anchored ? (s->anchor.fclock ? "@f+" : "@+") : "", e->t, e->mask, PAD_SCRIPT_HOLD_POLLS, now);
++                    printf("[cellPad] %s t=%s%.1fs press 0x%04X for %d polls (at %.1fs)\n",
++                           tag, e->anchored ? (s->anchor.fclock ? "@f+" : "@+") : "", e->t, e->mask, PAD_SCRIPT_HOLD_POLLS, now);
+                 else
+-                    printf("[cellPad] script t=%s%.1fs press 0x%04X for %.2fs (at %.1fs)\n", e->anchored ? (s->anchor.fclock ? "@f+" : "@+") : "", e->t,
++                    printf("[cellPad] %s t=%s%.1fs press 0x%04X for %.2fs (at %.1fs)\n", tag, e->anchored ? (s->anchor.fclock ? "@f+" : "@+") : "", e->t,
+                            e->mask, e->hold_s, now);
+                 fflush(stdout);
+             } else s->log_suppressed++;
+@@ -2089,26 +2103,45 @@
+ }
+ 
+ /* R&C patch 7062: the anchor sees the game's opens through KZ3 4024's pre-open hook (runtime/ppu/ppu_fs.cpp, called for
+- * every cellFsOpen before the host open, so an open that fails counts too); an earlier hook is chained. */
++ * every cellFsOpen before the host open, so an open that fails counts too); an earlier hook is chained.
++ * R&C patch 7132: one anchor slot per script (PAD_SCRIPT, PAD_SCRIPT2), each noting every open for its own anchor, so
++ * the two scripts' anchors fire independently; the hook is installed once. */
++#define PAD_SCRIPT_ANCHOR_SLOTS 2
++static PadScript* volatile s_anchor_script[PAD_SCRIPT_ANCHOR_SLOTS];
++static void pad_script_fs_note(const char* guest_path)
++{
++    int i;
++    for (i = 0; i < PAD_SCRIPT_ANCHOR_SLOTS; i++) {
++        PadScript* s = s_anchor_script[i];
++        if (s) pad_anchor_note(&s->anchor, guest_path);
++    }
++}
++static int pad_script_anchor_slot(PadScript* s)   /* the slot s holds (taken now if new), -1 without an anchor or a slot */
++{
++    int i;
++    if (!s->anchor.set) return -1;
++    for (i = 0; i < PAD_SCRIPT_ANCHOR_SLOTS; i++) if (s_anchor_script[i] == s) return i;
++    for (i = 0; i < PAD_SCRIPT_ANCHOR_SLOTS; i++) if (!s_anchor_script[i]) { s_anchor_script[i] = s; return i; }
++    return -1;
++}
+ #ifndef PAD_ANCHOR_NO_FS_HOOK
+ extern void (*g_ps3_fs_preopen_hook)(const char* guest_path, const char* host_path);
+ static void (*s_anchor_prev_hook)(const char*, const char*);
+-static PadScript* volatile s_anchor_script;
++static int s_anchor_hooked;
+ static void pad_script_fs_hook(const char* guest_path, const char* host_path)
+ {
+-    PadScript* s = s_anchor_script;
+-    if (s) pad_anchor_note(&s->anchor, guest_path);
++    pad_script_fs_note(guest_path);
+     if (s_anchor_prev_hook) s_anchor_prev_hook(guest_path, host_path);
+ }
+ static void pad_script_anchor_install(PadScript* s)
+ {
+-    if (!s->anchor.set || s_anchor_script) return;
++    if (pad_script_anchor_slot(s) < 0 || s_anchor_hooked) return;
++    s_anchor_hooked = 1;
+     s_anchor_prev_hook = g_ps3_fs_preopen_hook;
+-    s_anchor_script = s;
+     g_ps3_fs_preopen_hook = pad_script_fs_hook;
+ }
+ #else
+-static void pad_script_anchor_install(PadScript* s) { (void)s; }
++static void pad_script_anchor_install(PadScript* s) { (void)pad_script_anchor_slot(s); }
+ #endif
+ 
+ static char* pad_script_read_file(const char* path)        /* malloc'd, NUL-terminated; NULL if unreadable */
+@@ -2128,6 +2161,51 @@
+     return buf;
+ }
+ 
++/* R&C patch 7132: load script instance `inst` from the environment -- 0: PAD_SCRIPT + PAD_SCRIPT_FILE (port 0), 1:
++ * PAD_SCRIPT2 + PAD_SCRIPT2_FILE (port 1); the text and the file add up -- print its load lines (prefixed with the
++ * variable's name, so port 0's lines read as before) and install its anchor in its own slot. 1 when the instance is set.
++ * The body was inline in cellPadGetData (3006, 7062, 7064). */
++static int pad_script_load_env(PadScript* s, int inst)
++{
++    const char* name = inst ? "PAD_SCRIPT2" : "PAD_SCRIPT";
++    const char* e = getenv(name); const char* pf = getenv(inst ? "PAD_SCRIPT2_FILE" : "PAD_SCRIPT_FILE");
++    s->inst = inst;
++    if (e && *e) pad_script_parse(s, e);
++    if (pf && *pf) {
++        char* txt = pad_script_read_file(pf);
++        if (txt) { pad_script_parse(s, txt); free(txt); }
++        else printf("[cellPad] %s_FILE: WARNING cannot read '%s'\n", name, pf);
++    }
++    if (!((e && *e) || (pf && *pf))) return 0;
++    printf("[cellPad] %s: %d event(s)\n", name, s->n);
++    if (s->anchor.set) {   /* R&C patch 7062 */
++        int na = 0, k; for (k = 0; k < s->n; k++) na += s->ev[k].anchored;
++        printf("[cellPad] %s: anchor '@fs:%s', %d event(s) timed from it\n", name, s->anchor.text, na);
++        pad_script_anchor_install(s);
++        {   /* R&C patch 7064: PAD_ANCHOR_CLOCK=flips[:N] puts the anchored events on the flip clock */
++            const char* ac = getenv("PAD_ANCHOR_CLOCK");
++            if (ac && !strncmp(ac, "flips", 5) && (ac[5] == 0 || ac[5] == ':')) {
++                double per = ac[5] == ':' ? atof(ac + 6) : 60.0;
++                if (per > 0) {
++                    pad_anchor_frame_clock(&s->anchor, per);
++                    printf("[cellPad] %s: anchored events on the flip clock, %g flips = 1 s (PAD_ANCHOR_CLOCK)\n", name, per);
++                } else printf("[cellPad] %s: WARNING PAD_ANCHOR_CLOCK='%s': bad flip rate, wall clock kept\n", name, ac);
++            } else if (ac && *ac)
++                printf("[cellPad] %s: WARNING PAD_ANCHOR_CLOCK='%s' unknown (want flips or flips:N), wall clock kept\n", name, ac);
++        }
++    } else {   /* R&C patch 7064: the flip clock times anchored events only; say so rather than ignore it */
++        const char* ac = getenv("PAD_ANCHOR_CLOCK");
++        if (ac && *ac)
++            printf("[cellPad] %s: WARNING PAD_ANCHOR_CLOCK='%s' ignored: the script has no @fs: anchor, wall clock kept\n", name, ac);
++    }
++    if (s->dropped)
++        printf("[cellPad] %s: WARNING %d event(s) dropped over the limit of %d\n", name, s->dropped, PAD_SCRIPT_MAX);
++    if (s->bad)
++        printf("[cellPad] %s: WARNING %d unparsable event(s) skipped\n", name, s->bad);
++    fflush(stdout);
++    return 1;
++}
++
+ /* HLE args are GUEST effective addresses; guest structs are BIG-ENDIAN. The
+  * vm_write helpers from ppu_memory.h translate + byte-swap. (cellPad was
+  * written for host pointers and was never actually invoked until its NIDs
+@@ -2225,7 +2303,7 @@
+     }
+ skip_inject: ;
+ 
+-    if (port_no >= PAD_MAX_HOST_PORTS || (!s_host_state[port_no].connected && port_no != 0)) {
++    if (port_no >= PAD_MAX_HOST_PORTS || !pad_port_on((int)port_no)) {   /* R&C patch 7132: pad_port_on */
+         goto emit;   /* data stays zeroed -> len=0 */
+     }
+     /* port 0 is always a valid (virtual) pad; s_host_state[0] is neutral if no
+@@ -2286,60 +2364,35 @@
+      * given wall-clock seconds. PAD_AUTOPRESS only pulses CROSS and START, which is enough to clear a "press
+      * start" screen but not to navigate a menu or play a level. PAD_SCRIPT="..." and PAD_SCRIPT_FILE=path add
+      * up. Legit input simulation on the same footing as PAD_AUTOPRESS/PAD_STICK. */
+-    { static int s_sc = -1; static PadScript s_script; static int s_ax_was = 0;
++    { static int s_sc = -1; static PadScript s_script[2]; static int s_on[2], s_ax_was[2];
+       static unsigned long long t0 = 0;   /* not ULONGLONG: this builds on POSIX too */
+       if (s_sc < 0) {
+-          const char* e = getenv("PAD_SCRIPT"); const char* pf = getenv("PAD_SCRIPT_FILE");
+-          s_sc = 0;
+-          if (e && *e) pad_script_parse(&s_script, e);
+-          if (pf && *pf) {
+-              char* txt = pad_script_read_file(pf);
+-              if (txt) { pad_script_parse(&s_script, txt); free(txt); }
+-              else printf("[cellPad] PAD_SCRIPT_FILE: WARNING cannot read '%s'\n", pf);
+-          }
+-          if ((e && *e) || (pf && *pf)) {
+-              s_sc = 1; t0 = GetTickCount64();
+-              printf("[cellPad] PAD_SCRIPT: %d event(s)\n", s_script.n);
+-              if (s_script.anchor.set) {   /* R&C patch 7062 */
+-                  int na = 0, k; for (k = 0; k < s_script.n; k++) na += s_script.ev[k].anchored;
+-                  printf("[cellPad] PAD_SCRIPT: anchor '@fs:%s', %d event(s) timed from it\n", s_script.anchor.text, na);
+-                  pad_script_anchor_install(&s_script);
+-                  {   /* R&C patch 7064: PAD_ANCHOR_CLOCK=flips[:N] puts the anchored events on the flip clock */
+-                      const char* ac = getenv("PAD_ANCHOR_CLOCK");
+-                      if (ac && !strncmp(ac, "flips", 5) && (ac[5] == 0 || ac[5] == ':')) {
+-                          double per = ac[5] == ':' ? atof(ac + 6) : 60.0;
+-                          if (per > 0) {
+-                              pad_anchor_frame_clock(&s_script.anchor, per);
+-                              printf("[cellPad] PAD_SCRIPT: anchored events on the flip clock, %g flips = 1 s (PAD_ANCHOR_CLOCK)\n", per);
+-                          } else printf("[cellPad] PAD_SCRIPT: WARNING PAD_ANCHOR_CLOCK='%s': bad flip rate, wall clock kept\n", ac);
+-                      } else if (ac && *ac)
+-                          printf("[cellPad] PAD_SCRIPT: WARNING PAD_ANCHOR_CLOCK='%s' unknown (want flips or flips:N), wall clock kept\n", ac);
+-                  }
+-              } else {   /* R&C patch 7064: the flip clock times anchored events only; say so rather than ignore it */
+-                  const char* ac = getenv("PAD_ANCHOR_CLOCK");
+-                  if (ac && *ac)
+-                      printf("[cellPad] PAD_SCRIPT: WARNING PAD_ANCHOR_CLOCK='%s' ignored: the script has no @fs: anchor, wall clock kept\n", ac);
+-              }
+-              if (s_script.dropped)
+-                  printf("[cellPad] PAD_SCRIPT: WARNING %d event(s) dropped over the limit of %d\n", s_script.dropped, PAD_SCRIPT_MAX);
+-              if (s_script.bad)
+-                  printf("[cellPad] PAD_SCRIPT: WARNING %d unparsable event(s) skipped\n", s_script.bad);
+-              fflush(stdout);
+-          }
++          /* R&C patch 7132: script 0 (PAD_SCRIPT, port 0) and script 1 (PAD_SCRIPT2, port 1), each with its own events,
++           * hold state and anchor, on ONE clock (t0): a two-pad script pair is written on one timeline. */
++          int on0 = pad_script_load_env(&s_script[0], 0);
++          int on1 = pad_script_load_env(&s_script[1], 1);
++          s_on[0] = on0; s_on[1] = on1;
++          if (on0 || on1) t0 = GetTickCount64();
++          s_sc = on0 || on1;
+       }
+-      if (s_sc && port_no == 0) {
++      if (s_sc && port_no < 2 && s_on[port_no]) {
++          PadScript* sp = &s_script[port_no];
+           double now = pad_clock(t0);   /* PR #344: PAD_CLOCK=flips counts guest flips (3006's v2 grammar unchanged) */
+           unsigned m = 0; unsigned char ax[6]; int ax_set = 0;
+-          if (s_script.anchor.fclock)   /* R&C patch 7064: the anchored events' frame clock */
+-              pad_anchor_frames(&s_script.anchor, (double)cellGcm_flip_request_count());
+-          pad_script_poll(&s_script, now, &m, ax, &ax_set);
++          if (port_no == 1) {   /* R&C patch 7132: once, so a log shows the game reads the scripted second pad */
++              static int said = 0;
++              if (!said) { said = 1; printf("[cellPad] PAD_SCRIPT2: port 1 first GetData at %.1f s (pad clock)\n", now); fflush(stdout); }
++          }
++          if (sp->anchor.fclock)   /* R&C patch 7064: the anchored events' frame clock */
++              pad_anchor_frames(&sp->anchor, (double)cellGcm_flip_request_count());
++          pad_script_poll(sp, now, &m, ax, &ax_set);
+           data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(m & 0xFF);
+           data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((m >> 8) & 0xFF);
+           if (ax_set) {
+               hs->analog_lx = ax[0]; hs->analog_ly = ax[1]; hs->analog_rx = ax[2]; hs->analog_ry = ax[3];
+-              hs->trigger_l2 = ax[4]; hs->trigger_r2 = ax[5]; hs->connected = 1; s_ax_was = 1;
+-          } else if (s_ax_was) {   /* hold over: back to centre (with no pad attached the host state keeps it) */
+-              s_ax_was = 0;
++              hs->trigger_l2 = ax[4]; hs->trigger_r2 = ax[5]; hs->connected = 1; s_ax_was[port_no] = 1;
++          } else if (s_ax_was[port_no]) {   /* hold over: back to centre (with no pad attached the host state keeps it) */
++              s_ax_was[port_no] = 0;
+               hs->analog_lx = hs->analog_ly = hs->analog_rx = hs->analog_ry = 128;
+               hs->trigger_l2 = hs->trigger_r2 = 0;
+           }
+@@ -2604,7 +2657,7 @@
+      * and have to answer the same way. */
+     u32 connected = 0;
+     for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++)
+-        if (s_host_state[i].connected || i == 0) connected++;
++        if (pad_port_on((int)i)) connected++;   /* R&C patch 7132 */
+ 
+     vm_write32(gaddr + 0x00, s_max_connect);
+     vm_write32(gaddr + 0x04, connected);
+@@ -2615,7 +2668,7 @@
+      * info+0x208+port -- saw port 0 disconnected and never polled the pad. */
+     for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
+         int on = (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
+-                  (s_host_state[i].connected || i == 0));
++                  pad_port_on((int)i));
+         vm_write16(gaddr + 0x00C + i * 2, on ? 0x054C : 0);   /* vendor: Sony  */
+         vm_write16(gaddr + 0x10A + i * 2, on ? 0x0268 : 0);   /* product: DS3  */
+         vm_write8(gaddr + 0x208 + i, (u8)((on ? CELL_PAD_STATUS_CONNECTED : 0) | pad_status_take(i)));
+@@ -2644,7 +2697,7 @@
+         /* Always present a virtual pad on port 0 (standard emulator behavior) so
+          * boot flows that block until a controller is connected can proceed even
+          * with no physical device attached. */
+-        if (s_host_state[i].connected || i == 0) {
++        if (pad_port_on((int)i)) {   /* R&C patch 7132: and port 1 with PAD_SCRIPT2 */
+             info->port_status[i]       = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
+             info->port_setting[i]      = s_port_setting[i];
+             info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
+@@ -2699,7 +2752,7 @@
+     for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++) {
+         /* Same virtual-pad-on-port-0 rule as cellPadGetInfo2, so both views of
+          * the ports agree (a game that cross-checks them must see one truth). */
+-        if ((i < PAD_MAX_HOST_PORTS && s_host_state[i].connected) || i == 0) {
++        if ((i < PAD_MAX_HOST_PORTS && pad_port_on((int)i)) || i == 0) {   /* R&C patch 7132: pad_port_on */
+             info->port_status[i]       = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
+             info->port_setting[i]      = s_port_setting[i];
+             info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY

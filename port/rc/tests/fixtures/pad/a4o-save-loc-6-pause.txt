@@ -1,0 +1,26 @@
+# Fixture: an 8-anchor @fs: chain (patch 7133), CONTINUE at 50 s, no level anchor: in-level pause and options presses.
+50:0x4000
+@fs:bank/ff/ffffc54a/resident_sound.dat
+118:0x0008
+@fs:built/movies/lob_start_fmv/
+6:0x0008
+@fs:built/movies/lob_mmenu_fmv/
+45:0x4000
+@fs:built/movies/lob_optio_fmv/
+20:0x4000
+@fs:bank/d7/d7bec9c0/resident_sound.dat
+3:0x0010/0.15 4:0x0010/0.15 13:0x4000
+@fs:bank/cf/cfff19b1/resident_sound.dat
+4:0x0040/0.15 8:0x0040/0.15 12:0x0040/0.15 16:0x0040/0.15 21:0x4000
+@fs:bank/d7/d7bec9c0/resident_sound.dat
+16:0x4000 31:0x4000 46:0x4000 61:0x4000 76:0x0008
+@fs:ui/screens/hud_global.gfx
+5:0,0,0,0/0.5 10:0,0,0,0/0.5 10.6:0,-1,0,0/4 15:0,0,0,0/0.5
+20:0x0008
+26:0x0040/0.15 30:0x0040/0.15 34:0x0040/0.15
+40:0x4000
+50:0x0040/0.15 54:0x0040/0.15
+65:0x2000
+72:0x0008
+80:0,0,0,0/0.5 85:0,0,0,0/0.5 85.6:0,-1,0,0/4 90:0,0,0,0/0.5
+95:0,-1,0,0/4 99.5:0x4000 100:0x8000

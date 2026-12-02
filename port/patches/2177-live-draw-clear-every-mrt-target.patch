@@ -1,0 +1,81 @@
+R&C patch 2177 (2026-11-25): CLEAR_SURFACE clears every bound colour target (MRT B..D), not only target A.
+
+Problem: A4O location 4 (seaside) shows earlier frames ghosted over each other (a scripted
+run from a save on 2026-11-25, shots from 0480 on); RPCS3 shows the same spot clean. sink_clear_impl
+resolves only color_offset[0] (current_surface()) and issues one ClearRenderTargetView, so with SURFACE_COLOR_TARGET
+0x13/0x17/0x1F the targets B..D, which the draw path binds (the MRT block before OMSetRenderTargets), are never
+cleared and keep the previous frames. The offline draw engine (rsx_draw_engine.c) already loops over every target.
+Diagnosis read in code; a guess until a game run confirms it.
+Fix (rsx_live_draw.c, sink_clear_impl, after the target-A colour clear): for r = 1 .. ld_rt_count(color_target)-1,
+resolve the target as the draw path does (surface_get on color_location[r]/color_offset[r] with A's clip size and
+format, stop at an invalid slot or one equal to A), clear it with A's colour and rect (scissor/clip rect, LD_CLEAR_TEST
+magenta included), and note it as A is noted: ld_surface_note_write(CLEAR), ld_ui_note_clear, colour_gen bump +
+ld_cw_note. ld_gt_other(LD_GT_CLEAR) stays once per clear command. Surfaces rest in RENDER_TARGET state (a new
+surface is created in it), so no barrier is needed, as for A.
+Log: "[clear-mrt] ... on|off" once at the first colour clear, then "[clear-mrt] frame= rts=N rt0= rt1= rt2= rt3= mask=
+rect= argb=" once per distinct (targets, mask, rect) key, first 16, only for clears that reached a target B..D.
+LD_CLEAR_MRT_A_ONLY=1 = old behaviour (A only).
+Known gap: the per-channel colour mask (COLOR_MASK / COLOR_MASK_MRT) is not applied to clears, for A or B..D; a
+masked clear writes all four channels. Separate issue, not changed here.
+ASSUMPTION: the clear colour is converted as for A (8-bit ARGB / 255 into the float clear value), also for FP16
+(R16G16B16A16_FLOAT) MRT targets; RSX MRT targets share A's format, as the draw path assumes.
+Source: own reading of the live-draw and draw-engine paths, and RPCS3's clear behaviour (clears all bound colour
+targets) read on GitHub; no code copied. `// @` addresses: not applicable (runtime code, no game function).
+Host test: none fits (the clear path is D3D12 command recording; no host harness for sink_clear exists).
+Not run in the game yet.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -15930,6 +15930,51 @@
+             crect.right >= (LONG)g.surfaces[target].w && crect.bottom >= (LONG)g.surfaces[target].h));
+         ld_gt_other(LD_GT_CLEAR);   /* patch 2052 */
+         if (target < MAX_SURFACES) { g.surfaces[target].colour_gen = ++g_ld_cw_gen; ld_cw_note(target, "clear", mask); }   /* patch 2044 */
++        /* R&C patch 2177: CLEAR_SURFACE clears every bound colour target, not only A. Targets B..D are
++         * resolved as the draw path resolves them (surface_get on color_location/offset[r], A's clip and
++         * format, stop at an invalid slot or one equal to A) and cleared with the same colour and rect.
++         * Known gap: the per-channel colour mask is not applied (to A either). LD_CLEAR_MRT_A_ONLY=1 = old. */
++        { static int a_only = -1;
++          if (a_only < 0) { a_only = getenv("LD_CLEAR_MRT_A_ONLY") ? 1 : 0;
++                            fprintf(stderr, "[clear-mrt] clears reach every bound colour target: %s\n",
++                                    a_only ? "off (LD_CLEAR_MRT_A_ONLY=1)" : "on"); }
++          rsx_dsp_surface msf;
++          rsx_dsp_get_surface(&g.rsx, &msf);
++          const u32 want = a_only ? 1u : ld_rt_count(msf.color_target);
++          u32 mrt_off[4] = { 0, 0, 0, 0 }, n_mrt = 1;
++          for (u32 rt = 1; rt < want; rt++) {
++              const u32 s = surface_get(msf.color_location[rt], msf.color_offset[rt],
++                                        msf.clip_w, msf.clip_h, ld_color_dxgi(msf.color_format));
++              if (s == LD_INVALID_SURFACE || s == target) break;
++              g.surfaces[s].pitch = msf.color_pitch[rt];
++              g.list->lpVtbl->ClearRenderTargetView(g.list, rtv_handle(LD_SWAP_BUFFERS + s), col,
++                                                    n_crect, n_crect ? &crect : NULL);
++              ld_surface_note_write(s, LD_SURFACE_WRITE_CLEAR);
++              ld_ui_note_clear(s, !n_crect || (crect.left <= 0 && crect.top <= 0 &&
++                  crect.right >= (LONG)g.surfaces[s].w && crect.bottom >= (LONG)g.surfaces[s].h));
++              if (s < MAX_SURFACES) { g.surfaces[s].colour_gen = ++g_ld_cw_gen; ld_cw_note(s, "clear-mrt", mask); }
++              mrt_off[rt] = msf.color_offset[rt];
++              n_mrt++;
++          }
++          if (n_mrt > 1) {   /* the first 16 distinct (targets, mask, rect) keys */
++              static u32 seen[16]; static u32 n_seen;
++              u32 key = n_mrt * 0x9E3779B1u ^ mask;
++              if (n_crect) key = ((key * 31u + (u32)crect.left) * 31u + (u32)crect.top) * 31u +
++                                 ((u32)crect.right << 16 ^ (u32)crect.bottom);
++              key = key * 31u + msf.color_offset[0];
++              for (u32 k = 1; k < 4; k++) key = key * 31u + mrt_off[k];
++              u32 k = 0;
++              while (k < n_seen && seen[k] != key) k++;
++              if (k == n_seen && n_seen < 16u) {
++                  seen[n_seen++] = key;
++                  fprintf(stderr, "[clear-mrt] frame=%u rts=%u rt0=0x%X rt1=0x%X rt2=0x%X rt3=0x%X mask=0x%02X "
++                          "rect=%ld,%ld-%ld,%ld argb=0x%08X\n", g_ld_frames, n_mrt, msf.color_offset[0],
++                          mrt_off[1], mrt_off[2], mrt_off[3], mask,
++                          n_crect ? (long)crect.left : 0L, n_crect ? (long)crect.top : 0L,
++                          n_crect ? (long)crect.right : (long)g.surfaces[target].w,
++                          n_crect ? (long)crect.bottom : (long)g.surfaces[target].h, c);
++              }
++          } }
+     }
+     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
+         rsx_dsp_surface sf;

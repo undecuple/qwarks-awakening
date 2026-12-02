@@ -22,14 +22,14 @@ publishes hop_ret_pc = the link, host_depth++, and calls spu_indirect_branch at 
 caller's continuation inside the callee's host frame and rejoined lifted code at the next entry (0xA410; lvl12 0x7808 or 0x7870).
 spu_drain_call(link) then saw a pc != its return pc and ran the caller's loop as callee work, one host level deeper; the
 next pass's bisl nested again. Evidence (N = interpreter entry, J = where it stopped, /d = host depth mod 256):
-- work/proton/tods-play-1114 (2026-10-22): [spu-depth] img=2 host_depth=2000; ring `0A3B4 N:1B360/205 J:0A410/205`,
+- a ToD play run (2026-10-22): [spu-depth] img=2 host_depth=2000; ring `0A3B4 N:1B360/205 J:0A410/205`,
   then /206, /207: one level per loop pass, and J is 0xA410, never the bracket's 0xA400.
-- ls-tods-lvl12-zordoom-prison-1123-231208 (2026-11-23, main exe, -level "zordoom prison"): last flip 5030 at t=113 s,
+- a ToD level run (2026-11-23, main exe, -level "zordoom prison"): last flip 5030 at t=113 s,
   then `[spu-depth] img=2 pc=0x07808 lr=0x07998 host_depth=2000`, ring `N:1D930/199 J:07808/199` .. `/208`, and four
   "For PhysColl, WwsJobDelay timed out" lines (app_stdout.txt:6196-6242). Lifted call site:
   work/spu/tods/lift/jobmod_5c9062ea153f_eDFF8/spu_recomp.c:4382 (hop_ret_pc = 0x7998; host_depth++;
   spu_indirect_branch; spu_drain_call(ctx, 0x7998)).
-- lvl17-meridian-city-1113-121244 (2026-11-13): two PhysColl lanes halt at depth 2000 with rings N:1BE00 -> J:0DA34 and
+- a ToD Meridian City level run (2026-11-13): two PhysColl lanes halt at depth 2000 with rings N:1BE00 -> J:0DA34 and
   N:1B360 -> J:0A410 (app_stdout.txt:5619-5634).
 The microstep -> interpreter handoff (spu_smc_microstep_body) had the same gap from the other side: it stopped at
 drain_ret_pc, which an immediate bisl has not set yet (it still names the outer bracket, or 0 after the inline fast drain).

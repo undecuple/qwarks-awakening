@@ -1,12 +1,74 @@
+v0.19.0 rebase: mirror the cleared reverse entry to the published guest
+table. populate_offset_table publishes both new entries as before.
+Clear a displaced mapping's entries only while they still point to its EA/IO
+pair, and retire the old range before replacing a record at the same EA.
+
 Let cellGcmMapEaIoAddress map a range again, as LV2 sys_rsx_context_iomap does (no already-mapped check): ToD maps
 pages of its IO window a second time at the NEW GAME level load and quit with exit code 1 on the ADDRESS_OVERWRAP
 return. A record with the same EA is replaced; the 1 MB tables follow LV2 page by page (an IO page moved to a new EA
 clears the old EA entry).
 
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index ee215aa..4d71d7b 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
-@@ -3849,22 +3849,35 @@
+@@ -504,21 +504,33 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
+
+ static int s_ppu_note_on;   /* patch 2083, set by cellGcm_ppu_note_install */
+ extern int ppu_store_note_pages(uint32_t ea, uint32_t size, int on) __attribute__((weak));
+-/* Clear offset table entries for an IO mapping */
+-static void clear_offset_table(u32 ea, u32 io, u32 size)
++/* Forget NOTE bits only for an EA whose current binding is removed.
++ * A stale range can still describe a page the guest has since remapped. */
++static void gcm_clear_ea_offset(u32 ea_page)
+ {
+-    u32 pages = size >> 20;
+-    u32 ea_page = ea >> 20;
+-    u32 io_page = io >> 20;
++    s_io_address_table[ea_page] = 0xFFFF;
++    gcm_mirror_offset_entry(ea_page, GCM_OFFSET_TABLE_PAGES);
++    const u32 ea = ea_page << 20;
++    if (s_ppu_note_on && ppu_store_note_pages && !gcm_ea_is_local(ea))
++        ppu_store_note_pages(ea, 1u << 20, 0);
++}
+
+-    for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
+-        s_io_address_table[ea_page + i] = 0xFFFF;
+-        s_ea_address_table[io_page + i] = 0xFFFF;
+-        gcm_mirror_offset_entry(ea_page + i, io_page + i);
++/* Clear only entries that still belong to this mapping. */
++static void clear_offset_table(u32 ea, u32 io, u32 size)
++{
++    const u32 pages = (u32)(((u64)size + 0xFFFFFu) >> 20);
++    const u32 ea_page = ea >> 20;
++    const u32 io_page = io >> 20;
++
++    for (u32 i = 0; i < pages && ea_page + i < 65536 && io_page + i < 65536; i++) {
++        const u32 e = ea_page + i, o = io_page + i;
++        if (s_io_address_table[e] == o)
++            gcm_clear_ea_offset(e);
++        if (s_ea_address_table[o] == e) {
++            s_ea_address_table[o] = 0xFFFF;
++            gcm_mirror_offset_entry(GCM_OFFSET_TABLE_PAGES, o);
++        }
+     }
+-    /* KZ3 patch 2083: an unmapped range is no longer location 1: its PPU store NOTE bits go (main memory only;
+-     * the local window keeps its bits). */
+-    if (s_ppu_note_on && pages && ppu_store_note_pages) ppu_store_note_pages(ea, pages << 20, 0);
+ }
+
+ /* Find an IO mapping by EA */
+@@ -535,7 +547,8 @@ static IoMapping* find_mapping_by_ea(u32 ea)
+ static IoMapping* find_mapping_by_io(u32 io)
+ {
+     for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
+-        if (s_io_mappings[i].active && s_io_mappings[i].io == io)
++        if (s_io_mappings[i].active && s_io_mappings[i].io == io &&
++            s_ea_address_table[io >> 20] == (s_io_mappings[i].ea >> 20))
+             return &s_io_mappings[i];
+     }
+     return NULL;
+@@ -4999,22 +5012,36 @@ s32 cellGcmMapEaIoAddress(u32 ea, u32 io, u32 size)
          printf("[cellGcmSys] MapEaIoAddress REFUSED: size 0x%X is not a non-zero multiple of 1MB\n", size);
          return CELL_GCM_ERROR_INVALID_ALIGNMENT;
      }
@@ -23,6 +85,7 @@ diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 +    if (mapping) {
 +        printf("[cellGcmSys] MapEaIoAddress: ea 0x%08X mapped again (was io 0x%08X size 0x%X)\n",
 +               ea, mapping->io, mapping->size);
++        clear_offset_table(mapping->ea, mapping->io, mapping->size);
 +    } else {
 +        mapping = find_free_mapping();
 +        if (!mapping) {
@@ -40,7 +103,7 @@ diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 +        u32 io_page = (io >> 20) + i, ea_page = (ea >> 20) + i;
 +        u16 old_ea = io_page < 65536 ? s_ea_address_table[io_page] : 0xFFFF;
 +        if (old_ea != 0xFFFF && old_ea != ea_page && s_io_address_table[old_ea] == io_page)
-+            s_io_address_table[old_ea] = 0xFFFF;
++            gcm_clear_ea_offset(old_ea);
      }
  
      mapping->ea     = ea;

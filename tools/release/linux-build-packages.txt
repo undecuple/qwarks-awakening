@@ -2,6 +2,7 @@
 # check runs the same list in an ubuntu:22.04 container): the compiler, Python for the scripts, and the X11, Wayland,
 # xkbcommon, EGL/GL, D-Bus and udev headers SDL3 is built against (it loads those libraries at run time).
 build-essential
+gcc-mingw-w64-x86-64
 python3
 pkg-config
 libx11-dev

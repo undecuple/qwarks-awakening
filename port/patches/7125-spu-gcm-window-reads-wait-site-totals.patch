@@ -1,0 +1,138 @@
+R&C patch 7125 (frame-rate diagnostic, 2026-11-24, default off): counters for RC_JOBWAIT_TRACE (port/rc/a4o).
+
+Why: A4O's main thread waits 53-62 ms per heavy frame at the ig job wait (lr 0x7735A0 in func_007733F0); whether those
+SPU jobs wait on walker output (RSX labels, reports, put/get) decides whether walker work turns into frame rate.
+What:
+- runtime/spu (spu_coherency.c, spu_dma.h GET path, spu_channels.c GETLLAR): per SPU counts of reads of the
+  GCM label window (inject base + 0x0000-0x0FFF) or report area (+0x38000-0x3FFFF), and of the control register
+  (+0x2000-0x200F). Off while g_spu_gcmwin_base is 0 (one compare per GET / GETLLAR); the A4O glue arms it.
+  The SPU index (& 7) is the SPURS SPU number (SpursKernelContext spuNum, LS 0x1C8) while the host thread runs a SPURS
+  policy module (spurs_policy.c spu_run_policy_module sets a thread-local around the run), else ctx->spu_id. SPURS
+  contexts are made with spu_context_init(ctx, 0), so spu_id alone counted every SPURS read as SPU 0; ctx->spu_id
+  itself is unchanged (review fix, 2026-11-24).
+  ASSUMPTION: the report area ends at +0x40000 (sys_rsx.c names its start; codec scratch starts at +0x40000).
+- libs/video/cellGcmSys.c: rsx_perf_note_gcm_wait also keeps a cumulative per-lr table that the reporter never clears,
+  read by rsx_perf_gcm_wait_site_total(lr, &n, &ticks) (the label-0x48 spin at lr 0x6916D4 is rarely in the top 4 of
+  [perf-wait]). Filled only with RSX_PERF=1, as the existing table.
+Switch: none here; RC_JOBWAIT_TRACE=1 in the A4O glue (port/rc/a4o/a4o_ppu_overrides.cpp) arms the SPU counts. Host
+only so far: no game run.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 3298a34..57df7c3 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2448,14 +2448,31 @@ int rsx_perf_on_gcm_thread(void)
+ enum { RSX_PERF_SITES = 32 };
+ static unsigned  s_perf_site_lr[RSX_PERF_SITES];
+ static long long s_perf_site_t[RSX_PERF_SITES], s_perf_site_n[RSX_PERF_SITES];
++/* R&C patch 7125: the same per site, cumulative and never cleared by the reporter, for a reader that wants one site
++ * whatever its rank (RC_JOBWAIT_TRACE's label-0x48 spin in port/rc/a4o). Same single writer. */
++static unsigned  s_perf_cum_lr[RSX_PERF_SITES];
++static long long s_perf_cum_t[RSX_PERF_SITES], s_perf_cum_n[RSX_PERF_SITES];
+ void rsx_perf_note_gcm_wait(unsigned lr, long long ticks)
+ {
++    for (int i = 0; i < RSX_PERF_SITES; i++)
++        if (s_perf_cum_lr[i] == lr || s_perf_cum_lr[i] == 0) {   /* R&C patch 7125 */
++            s_perf_cum_lr[i] = lr; s_perf_cum_t[i] += ticks; s_perf_cum_n[i]++; break;
++        }
+     for (int i = 0; i < RSX_PERF_SITES; i++) {
+         if (s_perf_site_lr[i] == lr || s_perf_site_lr[i] == 0) {
+             s_perf_site_lr[i] = lr; s_perf_site_t[i] += ticks; s_perf_site_n[i]++; return;
+         }
+     }
+ }
++/* R&C patch 7125: cumulative usleep calls and QPC ticks of the cellGcmInit thread at guest lr; 0 if never seen. Needs
++ * RSX_PERF=1 (sys_timer.c times usleep only then). */
++int rsx_perf_gcm_wait_site_total(unsigned lr, long long* n, long long* ticks)
++{
++    for (int i = 0; i < RSX_PERF_SITES; i++)
++        if (s_perf_cum_lr[i] == lr) { *n = s_perf_cum_n[i]; *ticks = s_perf_cum_t[i]; return 1; }
++    *n = 0; *ticks = 0;
++    return 0;
++}
+ /* Patch 2029: the walker split ([perf-walk]) and RSX_PERF_SAMPLE=2 (sample the
+  * walker thread) count only inside RSX_PERF_PROF=A,B (seconds since the first
+  * walk), so a level run keeps clean windows before and after it. */
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 8dcd8ee..f77e156 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -950,6 +950,8 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+     switch (cmd) {
+     case MFC_GETLLAR_CMD:
+         kz3_pm_budget_halt(ctx, "GETLLAR");   /* KZ3 patch 1048 */
++        { extern uint32_t g_spu_gcmwin_base; extern void spu_gcmwin_note(uint32_t spu_id, uint32_t ea, uint32_t size);
++          if (__builtin_expect(g_spu_gcmwin_base != 0, 0)) spu_gcmwin_note(ctx->spu_id, ea, MFC_ATOMIC_LINE); }   /* R&C patch 7125 */
+         /* Lockstep tick: a guest GETLLAR..PUTLLC poll loop is intra-function
+          * (all gotos), so it never crosses the SPU_DRAIN tick site -- without a
+          * tick here a polling SPU would hold the run token forever while the
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 964d23c..f39b4f4 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -691,3 +691,30 @@ void (*g_spu_guest_write_hook)(uint32_t ea, uint32_t size) = 0;
+ void (*g_spu_guest_read_hook)(uint32_t ea, uint32_t size) = 0;
+ void spu_set_guest_read_hook(void (*hook)(uint32_t ea, uint32_t size)) { g_spu_guest_read_hook = hook; }
+ void spu_set_guest_write_hook(void (*hook)(uint32_t ea, uint32_t size)) { g_spu_guest_write_hook = hook; }
++/* R&C patch 7125 (RC_JOBWAIT_TRACE, port/rc/a4o): SPU reads of the GCM label / report window and of the control register
++ * (put/get/ref), per SPU (index & 7). 0 = off (one compare per GET / GETLLAR). Armed by the title glue with the HLE
++ * inject base (libs/video/cellGcmSys.c GCM_LABEL_GUEST_BASE, GCM_CONTROL_GUEST_ADDR; sys_rsx.c RSX_REPORTS_EA).
++ * [0] label 0x0000-0x0FFF or report 0x38000-0x3FFFF, [1] control 0x2000-0x200F (offsets from the base).
++ * The SPU index: the SPURS SPU number (SpursKernelContext spuNum, LS 0x1C8) while this host thread runs a SPURS policy
++ * module (spurs_policy.c sets it around the run, jobs run on that thread included); else the caller's ctx->spu_id
++ * (an lv2 SPU thread's id; SPURS contexts all carry spu_id 0, so spu_id alone would count every SPURS read as SPU 0).
++ * ASSUMPTION: the report area is 0x38000..0x40000 (sys_rsx.c names its start only; cellAdec scratch starts at 0x40000). */
++uint32_t g_spu_gcmwin_base = 0;
++volatile long long g_spu_gcmwin_reads[8][2];
++#if defined(_MSC_VER)
++static __declspec(thread) int s_gcmwin_spurs_spu = -1;
++#else
++static __thread int s_gcmwin_spurs_spu = -1;
++#endif
++void spu_gcmwin_set_spurs_spu(int spu_num) { s_gcmwin_spurs_spu = spu_num; }   /* -1 = not in a SPURS run */
++void spu_gcmwin_note(uint32_t spu_id, uint32_t ea, uint32_t size)
++{
++    const uint32_t b = g_spu_gcmwin_base;
++    if (!b || !size) return;
++    const uint32_t spu = s_gcmwin_spurs_spu >= 0 ? (uint32_t)s_gcmwin_spurs_spu : spu_id;
++    const uint64_t lo = ea, hi = (uint64_t)ea + size;
++    int kind = -1;
++    if ((lo < (uint64_t)b + 0x1000u && hi > b) || (lo < (uint64_t)b + 0x40000u && hi > (uint64_t)b + 0x38000u)) kind = 0;
++    else if (lo < (uint64_t)b + 0x2010u && hi > (uint64_t)b + 0x2000u) kind = 1;
++    if (kind >= 0) __atomic_add_fetch(&g_spu_gcmwin_reads[spu & 7u][kind], 1, __ATOMIC_RELAXED);
++}
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index d300a90..a817f17 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -717,6 +717,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+         /* KZ3 patch 2084: LD_POST_WB_DIAG (libs/video) counts GETs of live RSX surfaces; null unless that is on. */
+         { extern void (*g_spu_guest_read_hook)(uint32_t ea, uint32_t size);   /* spu_coherency.c */
+           if (g_spu_guest_read_hook && size) g_spu_guest_read_hook((uint32_t)ea, size); }
++        /* R&C patch 7125: RC_JOBWAIT_TRACE counts SPU reads of the GCM label/report window and control register. */
++        { extern uint32_t g_spu_gcmwin_base; extern void spu_gcmwin_note(uint32_t spu_id, uint32_t ea, uint32_t size);
++          if (__builtin_expect(g_spu_gcmwin_base != 0, 0)) spu_gcmwin_note(spu->spu_id, (uint32_t)ea, size); }
+         /* LBP overlay-load diagnosis: a GET of the FMOD overlay descriptor
+          * (32B from ~0x94Fxxx) then a large GET from a NULL source = the
+          * overlay never loads. Dump the descriptor content to see where the
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 815d4e7..e647955 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -559,6 +559,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     unsigned batch_before = g_wws_batch_gets;
+     unsigned claim_before = g_spu_putllc_sync_hit;
+ 
++    /* R&C patch 7125: this host thread runs SPURS SPU spu_num until the run ends (the GCM-window read counts' index). */
++    { extern void spu_gcmwin_set_spurs_spu(int); spu_gcmwin_set_spurs_spu((int)spu_num); }
+     g_kz3_pm_run_t0 = kz3_pm_run_budget_ms() ? kz3_pm_now_ms() : 0;   /* patch 1048 */
+     kz3_pm_select_run_begin();                                        /* patch 1058 */
+     if (g_kz3_run_ctx_hook) g_kz3_run_ctx_hook(ctx, 1, 1, wid, spu_num);   /* KZ3 patch 1081 */
+@@ -573,6 +575,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     if (g_kz3_run_ctx_hook) g_kz3_run_ctx_hook(ctx, 0, 1, wid, spu_num);   /* KZ3 patch 1081 */
+     g_kz3_pm_run_t0 = 0;
+     kz3_pm_select_run_end(ctx, wid);                                  /* patch 1058 */
++    { extern void spu_gcmwin_set_spurs_spu(int); spu_gcmwin_set_spurs_spu(-1); }   /* R&C patch 7125 */
+     /* A lane's run should only end through exitToKernel. Anything else strands
+      * the jobs it had claimed (GH3's once-per-~10-songs freeze): say how. */
+     if (((uint32_t)ctx->pc & SPU_LS_MASK) != SPURS_PM_EXIT_TO_KERNEL_LS) {

@@ -1,5 +1,5 @@
 diff --git a/libs/audio/cellVoice.c b/libs/audio/cellVoice.c
-index 2a50981..63077d6 100644
+index ceaa331..1200144 100644
 --- a/libs/audio/cellVoice.c
 +++ b/libs/audio/cellVoice.c
 @@ -22,6 +22,32 @@ typedef struct {
@@ -76,8 +76,8 @@ index 2a50981..63077d6 100644
      return CELL_OK;
  }
  
-@@ -214,3 +249,51 @@ s32 cellVoiceGetSignalState(CellVoicePortId portId, u32 attr, void* attrValue)
-     /* RPCS3 reports a detached microphone and does not write attrValue. */
+@@ -215,3 +250,51 @@ s32 cellVoiceGetSignalState(CellVoicePortId portId, u32 attr, void* attrValue)
+      * This stub leaves attrValue untouched because no sample is available. */
      return (s32)CELL_VOICE_ERROR_DEVICE_NOT_PRESENT;
  }
 +
@@ -129,7 +129,7 @@ index 2a50981..63077d6 100644
 +    return CELL_OK;
 +}
 diff --git a/libs/audio/cellVoice.h b/libs/audio/cellVoice.h
-index 8f6472d..41fff57 100644
+index f961cb9..e6f515e 100644
 --- a/libs/audio/cellVoice.h
 +++ b/libs/audio/cellVoice.h
 @@ -27,6 +27,12 @@ extern "C" {
@@ -145,7 +145,7 @@ index 8f6472d..41fff57 100644
  
  /* Constants */
  #define CELL_VOICE_PORT_MAX          16
-@@ -91,6 +97,10 @@ s32 cellVoiceResetPort(CellVoicePortId portId);
+@@ -92,6 +98,10 @@ s32 cellVoiceResetPort(CellVoicePortId portId);
  s32 cellVoiceUpdatePort(CellVoicePortId portId, const CellVoicePortParam* param);
  s32 cellVoiceGetSignalState(CellVoicePortId portId, u32 attr, void* attrValue);
  
@@ -156,9 +156,9 @@ index 8f6472d..41fff57 100644
  s32 cellVoiceSetCallback(CellVoiceEventCallback callback, void* arg);
  
  #ifdef __cplusplus
-diff --git a/b/libs/audio/tests/test_voice_notify_queue.c b/libs/audio/tests/test_voice_notify_queue.c
+diff --git a/libs/audio/tests/test_voice_notify_queue.c b/libs/audio/tests/test_voice_notify_queue.c
 new file mode 100644
-index 0000000..cf626be
+index 0000000..baf8eac
 --- /dev/null
 +++ b/libs/audio/tests/test_voice_notify_queue.c
 @@ -0,0 +1,99 @@
@@ -262,7 +262,7 @@ index 0000000..cf626be
 +    return fails ? 1 : 0;
 +}
 diff --git a/libs/audio/tests/test_voice_port_control.c b/libs/audio/tests/test_voice_port_control.c
-index b26b2d7..2cfa030 100644
+index 0ac6eb4..8b4e5a8 100644
 --- a/libs/audio/tests/test_voice_port_control.c
 +++ b/libs/audio/tests/test_voice_port_control.c
 @@ -17,6 +17,7 @@ s32 cellVoiceUpdatePort(CellVoicePortId, const CellVoicePortParam*) __attribute_
@@ -273,7 +273,7 @@ index b26b2d7..2cfa030 100644
  
  uint8_t* vm_base;
  uint32_t ppu_vm_size;
-diff --git a/b/libs/audio/tests/voice_event_stubs.h b/libs/audio/tests/voice_event_stubs.h
+diff --git a/libs/audio/tests/voice_event_stubs.h b/libs/audio/tests/voice_event_stubs.h
 new file mode 100644
 index 0000000..ceaa0ab
 --- /dev/null
@@ -317,7 +317,7 @@ index 0000000..ceaa0ab
 +    return 0;
 +}
 +#endif
-diff --git a/b/tools/test_voice_notify_queue.py b/tools/test_voice_notify_queue.py
+diff --git a/tools/test_voice_notify_queue.py b/tools/test_voice_notify_queue.py
 new file mode 100644
 index 0000000..96759c2
 --- /dev/null

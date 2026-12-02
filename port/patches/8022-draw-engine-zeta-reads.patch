@@ -1,0 +1,527 @@
+From Killzone 3 vulkan-linux at db3f5dfeaf5016a558d41aadbdc3813223737754.
+Vulkan draw engine: refresh depth snapshots, handle read-only self-sampling and preserve the written depth region.
+
+v0.19 context from Killzone 3 db3f5dfe:port/patches/8022-draw-engine-zeta-reads.patch.
+Keep the R&C Linux guards and the upstream depth-bounds sampler exclusion in both builds.
+
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index b2a9d2d..dcb6e82 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -18,6 +18,9 @@
+ #include "rsx_tiling.h"
+ #include "rsx_vertex_formats.h"
+ #include "rsx_vp_decompiler.h"
++#ifdef __linux__
++#include "rsx_zeta_rules.h"   /* patch 8022 */
++#endif
+
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -119,6 +122,9 @@ typedef struct {
+     u32 handle;
+     u32 snapshot;          /* sampleable copy, or 0                        */
+     u32 snap_w, snap_h;    /* the region that copy holds                    */
++#ifdef __linux__
++    u64 snap_serial;       /* depth_serial that copy holds (patch 8022)     */
++#endif
+     int cleared;
+     int had_write;
+     int snapshot_valid;
+@@ -1126,10 +1132,16 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+     z->w = want_w; z->h = want_h;
+     z->handle = handle;
+     z->snapshot = 0;
++#ifdef __linux__
++    z->snap_serial = 0;
++#endif
+     z->cleared = 0;
+     z->had_write = 0;
+     z->snapshot_valid = 0;
+     z->depth_serial = 0;
++#ifdef __linux__
++    z->used_w = z->used_h = 0;   /* patch 8022: the written region starts again */
++#endif
+     z->guest_dirty = 0;
+     z->last_use = g.frames;
+     z->ext_w = z->ext_h = 0;
+@@ -1138,6 +1150,14 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+     if (slot == g.n_zdepths) g.n_zdepths++;
+     return slot;
+ }
++#ifdef __linux__
++
++/* Patch 8022 (rsx_zeta_rules.h), each read at engine init, 1 unless set to 0:
++ * PS3RECOMP_ENG_ZSNAP_SERIAL=0  a depth snapshot is kept until the next clear (old);
++ * PS3RECOMP_ENG_ZSELF_SNAP=0    a DEPTH24_D8 read of the bound zeta goes through guest memory (old);
++ * PS3RECOMP_ENG_ZUSED_GROW=0    the written region is the last write's clip (old). */
++static int s_zsnap_serial = 1, s_zself_snap = 1, s_zused_grow = 1;
++#endif
+
+ /* A depth target read back as a texture, but only once the pass has executed
+  * a depth-WRITING draw: a write-enable bit alone does not prove the pass
+@@ -1156,7 +1176,17 @@ static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
+      * copy already does). */
+     const u32 w = (tex_w && tex_w < z->w) ? tex_w : z->w;
+     const u32 h = (tex_h && tex_h < z->h) ? tex_h : z->h;
++#ifdef __linux__
++    /* Patch 8022: only while it holds the zeta's current content. A snapshot
++     * used to be kept until the next depth clear, so a read after more
++     * depth-writing draws into the same zeta saw the older depth (live-draw
++     * clears had_write when it takes one and takes another after the next
++     * write; patch 2022). */
++    if (rsx_zeta_snapshot_reusable(z->snapshot_valid && z->snapshot, z->snap_w, z->snap_h,
++                                   z->snap_serial, w, h, z->depth_serial, s_zsnap_serial))
++#else
+     if (z->snapshot_valid && z->snapshot && z->snap_w == w && z->snap_h == h)
++#endif
+         return z->snapshot;
+     if (!g.be->depth_snapshot) return 0;
+     const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, w, h);
+@@ -1172,6 +1202,9 @@ static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
+     z->snapshot = tex;
+     z->snap_w = w;
+     z->snap_h = h;
++#ifdef __linux__
++    z->snap_serial = z->depth_serial;
++#endif
+     z->snapshot_valid = 1;
+     return tex;
+ }
+@@ -1733,10 +1766,25 @@ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
+     eng_zdepth* z = &g.zdepths[slot];
+     z->depth_serial = ++g.write_serial;
+     z->guest_dirty = 1;
++#ifdef __linux__
++    /* Patch 8022 (2022 cause 1): the region holding host-side depth is the
++     * largest clip written through since the layout last changed, not the
++     * last write's clip: a smaller pass into a bigger zeta (KZ3 binds its
++     * 1280x720 scene zeta with a 512x512 clip too) left a full-size read
++     * refused by depth_as_color and stored only that corner to guest memory.
++     * ASSUMPTION: a whole clear through a smaller clip keeps the grown region
++     * (the host target is cleared whole; RSX would keep the older depth past
++     * the clip, which the host no longer has either way). */
++    rsx_zeta_written_region(&z->used_w, &z->used_h, &z->pitch, &z->zfmt,
++                            sf->clip_w ? sf->clip_w : g.width,
++                            sf->clip_h ? sf->clip_h : g.height,
++                            sf->zeta_pitch, sf->depth_format, s_zused_grow);
++#else
+     z->zfmt = sf->depth_format;
+     z->pitch = sf->zeta_pitch;
+     z->used_w = sf->clip_w ? sf->clip_w : g.width;
+     z->used_h = sf->clip_h ? sf->clip_h : g.height;
++#endif
+ }
+
+ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
+@@ -2803,7 +2851,11 @@ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
+ }
+
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
++#ifdef __linux__
++                              u32 current_zslot, int self_snap_ok, u32 tex_used,
++#else
+                               u32 current_zslot, u32 tex_used,
++#endif
+                               u32 textures[RSX_BE_MAX_TEXTURES],
+                               rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES])
+ {
+@@ -2852,16 +2904,33 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             const eng_zdepth* z = &g.zdepths[i];
+             if (z->location != t.location || z->offset != t.offset || !z->depth_serial)
+                 continue;
++#ifdef __linux__
++            if (rsx_zeta_read_takes_depth(z->depth_serial, surface_at >= 0,
++                                          surface_at >= 0 ? g.surfaces[surface_at].color_serial : 0)) {
++#else
+             if (surface_at < 0 || z->depth_serial > g.surfaces[surface_at].color_serial) {
++#endif
+                 zsrc = (int)i;
+                 g.zdepths[i].last_use = g.frames;
+             }
+             break;
+         }
+         if (zsrc >= 0) {
++#ifdef __linux__
++            /* DEPTH24_D8 keeps the backend's own snapshot when it has one;
++             * anything else goes through guest memory. Patch 8022 (2022
++             * cause 3): so does a read of the zeta this draw has bound while
++             * it does not both test and write depth (deferred lighting, soft
++             * particles): the zeta does not change during the draw, so the
++             * snapshot is what RSX returns, without the wait for the GPU and
++             * the store through guest memory. */
++            if (base_fmt == RSX_TEX_FMT_DEPTH24_D8 &&
++                (current_zslot != (u32)zsrc || self_snap_ok)) {
++#else
+             /* DEPTH24_D8 keeps the backend's own snapshot when it has one;
+              * anything else goes through guest memory. */
+             if (base_fmt == RSX_TEX_FMT_DEPTH24_D8 && current_zslot != (u32)zsrc) {
++#endif
+                 const u32 snap = eng_zdepth_snapshot((u32)zsrc, t.width, t.height);
+                 if (snap) { textures[u] = snap; continue; }
+             }
+@@ -3455,7 +3524,14 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     /* The depth-bounds copy's unit is not the guest's: its texture state,
+      * whatever an earlier draw left there, is not resolved. */
+     const u32 dbz_bit = s_dbz.unit ? 1u << (s_dbz.unit - 1u) : 0u;
++#ifdef __linux__
++    u32 tex_mask = sink_bind_textures(targets, n_targets, zslot,
++                                      s_zself_snap && rsx_zeta_self_read_snapshot_ok(rs.depth_test,
++                                                                                     rs.depth_write),
++                                      tex_used & ~dbz_bit,
++#else
+     u32 tex_mask = sink_bind_textures(targets, n_targets, zslot, tex_used & ~dbz_bit,
++#endif
+                                       textures, samplers);
+     if (tex_mask == ENG_INVALID) return;
+     if (dbz_bit && (tex_used & dbz_bit)) {
+@@ -3788,6 +3864,11 @@ int rsx_draw_engine_init(u32 width, u32 height)
+       s_texhash_full_always = e && *e && strcmp(e, "0") != 0; }
+     { const char* e = getenv("PS3RECOMP_ENG_DEPTH_VIA_GUEST");
+       s_depth_via_guest = e && *e && strcmp(e, "0") != 0; }
++#ifdef __linux__
++    { const char* e = getenv("PS3RECOMP_ENG_ZSNAP_SERIAL"); s_zsnap_serial = !(e && *e && atoi(e) == 0); }
++    { const char* e = getenv("PS3RECOMP_ENG_ZSELF_SNAP");   s_zself_snap   = !(e && *e && atoi(e) == 0); }
++    { const char* e = getenv("PS3RECOMP_ENG_ZUSED_GROW");   s_zused_grow   = !(e && *e && atoi(e) == 0); }
++#endif
+     g.vp_cb = (u8*)calloc(1, ENG_VP_CB_BYTES);
+     if (!g.vp_cb) return -1;
+     if (g.be->init && g.be->init(g.be->user, g.width, g.height) != 0) {
+diff --git a/libs/video/rsx_zeta_rules.h b/libs/video/rsx_zeta_rules.h
+new file mode 100644
+index 0000000..0602e00
+--- /dev/null
++++ b/libs/video/rsx_zeta_rules.h
+@@ -0,0 +1,66 @@
++/* KZ3 patch 8022: the rules by which the draw engine (rsx_draw_engine.c) reads a zeta (a depth surface) through a
++ * texture unit. Pure functions, no engine state, so a host test calls them directly and the engine module can move
++ * without them. They are the engine's form of the D3D12 live-draw patches 2022, 2044, 2059 and 2063:
++ *
++ *  - Order (2044, and 2022 cause 2): an address that is both a colour surface and a zeta holds whichever was written
++ *    last, as RSX memory does. A depth-only pass names its zeta as a colour target with every channel masked; such a
++ *    draw writes no colour, so it does not count as a colour write (the engine bumps a surface's colour serial only
++ *    for a draw with a non-zero colour mask, or a colour clear).
++ *  - Self read (2022 cause 3): a draw that samples the zeta it has bound, while not both testing and writing depth,
++ *    may sample a snapshot of it: the zeta does not change during that draw, so that is what RSX returns. With depth
++ *    test and write both on it is a feedback loop and keeps the store through guest memory.
++ *  - Fresh snapshot (2022, live-draw clears had_write when it takes one): a snapshot is reused only while it holds
++ *    the zeta's current content (the depth serial it was taken at) and the region asked for. Before, the engine kept
++ *    a snapshot until the next depth clear, so a read after more depth-writing draws saw the older depth.
++ *  - Written region (2022 cause 1): the region of a zeta that holds host-side depth is the largest clip written
++ *    through since its layout (pitch, depth format) last changed, not the last write's clip. KZ3 binds its 1280x720
++ *    scene zeta with a 512x512 clip too; a full-size read after such a write was refused by depth_as_color and the
++ *    store through guest memory wrote only the 512x512 corner.
++ *  - Exact size (2063): the snapshot and the depth_as_color texture are the texture's own w x h from the top-left
++ *    of the zeta; the engine already asks for that (eng_zdepth_snapshot, eng_zdepth_as_color), no rule needed here.
++ *  - 2059 has no engine form: the engine converts depth bytes on the data side (depth_as_color) only when the bind
++ *    takes the zeta, and tags shadow compares from the texture's own format, so the shader never disagrees with the
++ *    bind.
++ * Host tests: libs/video/tests/test_rsx_draw_engine.c, section "zeta reads (patch 8022)". */
++#pragma once
++#ifdef __linux__
++#include <stdint.h>
++
++/* Does a texture read at an address with this zeta (depth_serial: serial of its last depth write or clear, 0 never)
++ * take the depth? have_colour: a colour surface sits at the same address, colour_serial its last colour write. */
++static inline int rsx_zeta_read_takes_depth(uint64_t depth_serial, int have_colour, uint64_t colour_serial)
++{
++    return depth_serial != 0 && (!have_colour || depth_serial > colour_serial);
++}
++
++/* May a draw that samples its own bound zeta read a snapshot of it? */
++static inline int rsx_zeta_self_read_snapshot_ok(int depth_test, int depth_write)
++{
++    return !(depth_test && depth_write);
++}
++
++/* Is the snapshot (have: one exists and is valid) at snap_w x snap_h taken at snap_serial still what a read of
++ * w x h at depth_serial needs? check_serial 0 = the old rule (size only, kept until the next clear). */
++static inline int rsx_zeta_snapshot_reusable(int have, uint32_t snap_w, uint32_t snap_h, uint64_t snap_serial,
++                                             uint32_t w, uint32_t h, uint64_t depth_serial, int check_serial)
++{
++    return have && snap_w == w && snap_h == h && (!check_serial || snap_serial == depth_serial);
++}
++
++/* The written region after a depth write or clear through clip_w x clip_h at pitch / zfmt. *used_w, *used_h,
++ * *pitch, *zfmt hold the previous write's (0 = none). grow 0 = the old rule (the last write's clip). */
++static inline void rsx_zeta_written_region(uint32_t* used_w, uint32_t* used_h, uint32_t* pitch, uint32_t* zfmt,
++                                           uint32_t clip_w, uint32_t clip_h, uint32_t new_pitch, uint32_t new_zfmt,
++                                           int grow)
++{
++    if (!grow || !*used_w || !*used_h || *pitch != new_pitch || *zfmt != new_zfmt) {
++        *used_w = clip_w;
++        *used_h = clip_h;
++    } else {
++        if (clip_w > *used_w) *used_w = clip_w;
++        if (clip_h > *used_h) *used_h = clip_h;
++    }
++    *pitch = new_pitch;
++    *zfmt = new_zfmt;
++}
++#endif
+diff --git a/libs/video/tests/test_rsx_draw_engine.c b/libs/video/tests/test_rsx_draw_engine.c
+index 45fa954..79796b0 100644
+--- a/libs/video/tests/test_rsx_draw_engine.c
++++ b/libs/video/tests/test_rsx_draw_engine.c
+@@ -15,6 +15,9 @@
+ #include "rsx_draw_engine.h"
+ #include "rsx_primitives.h"   /* RSX_PRIMITIVE_* */
+ #include "rsx_test_programs.h"
++#ifdef __linux__
++#include "rsx_zeta_rules.h"   /* patch 8022 */
++#endif
+ #include "rsx_tiling.c"        /* the engine looks the bound tiles up there */
+
+ #include <stdio.h>
+@@ -2856,6 +2859,241 @@ static void test_clear_rect(void)
+     engine_down();
+ }
+
++#ifdef __linux__
++/* ---- zeta reads (patch 8022, rsx_zeta_rules.h) ---------------------------- */
++
++/* The pure rules first, then each through the engine with its switch at 0 as
++ * the negative control: the old behaviour must show, or the case would pass
++ * without the fix. */
++static void test_zeta_rules_pure(void)
++{
++    printf("-- zeta read rules (patch 8022)\n");
++    CHECK(!rsx_zeta_read_takes_depth(0, 0, 0), "a zeta never written or cleared is not read");
++    CHECK(rsx_zeta_read_takes_depth(5, 0, 0), "a written zeta with no colour surface there is read");
++    CHECK(rsx_zeta_read_takes_depth(5, 1, 4) && !rsx_zeta_read_takes_depth(5, 1, 6),
++          "with a colour surface at the address, whichever was written last wins");
++    CHECK(!rsx_zeta_self_read_snapshot_ok(1, 1) && rsx_zeta_self_read_snapshot_ok(1, 0) &&
++          rsx_zeta_self_read_snapshot_ok(0, 1) && rsx_zeta_self_read_snapshot_ok(0, 0),
++          "a draw reads a snapshot of its own zeta unless it both tests and writes depth");
++    CHECK(rsx_zeta_snapshot_reusable(1, 64, 64, 7, 64, 64, 7, 1) &&
++          !rsx_zeta_snapshot_reusable(1, 64, 64, 7, 64, 64, 8, 1) &&
++          !rsx_zeta_snapshot_reusable(1, 64, 64, 7, 32, 64, 7, 1) &&
++          !rsx_zeta_snapshot_reusable(0, 64, 64, 7, 64, 64, 7, 1),
++          "a snapshot is reused only at the same size and depth serial");
++    CHECK(rsx_zeta_snapshot_reusable(1, 64, 64, 7, 64, 64, 8, 0),
++          "control: with the serial check off a newer depth reuses the old snapshot");
++    u32 w = 0, h = 0, pitch = 0, fmt = 0;
++    rsx_zeta_written_region(&w, &h, &pitch, &fmt, 512, 512, 5120, 2, 1);
++    rsx_zeta_written_region(&w, &h, &pitch, &fmt, 1280, 720, 5120, 2, 1);
++    rsx_zeta_written_region(&w, &h, &pitch, &fmt, 512, 512, 5120, 2, 1);
++    CHECK(w == 1280 && h == 720, "the written region is the largest clip (%ux%u)", w, h);
++    rsx_zeta_written_region(&w, &h, &pitch, &fmt, 512, 512, 1024, 2, 1);
++    CHECK(w == 512 && h == 512 && pitch == 1024, "a new pitch starts the region again (%ux%u)", w, h);
++    rsx_zeta_written_region(&w, &h, &pitch, &fmt, 640, 360, 1024, 1, 1);
++    CHECK(w == 640 && h == 360 && fmt == 1, "a new depth format starts it again (%ux%u)", w, h);
++    rsx_zeta_written_region(&w, &h, &pitch, &fmt, 1280, 720, 1024, 1, 1);
++    rsx_zeta_written_region(&w, &h, &pitch, &fmt, 512, 512, 1024, 1, 0);
++    CHECK(w == 512 && h == 512, "control: with growth off it is the last write's clip (%ux%u)", w, h);
++}
++
++/* Z24S8 at ZETA_OFFSET, pitch 1024, colour A elsewhere: nothing sampled. */
++static void zeta_8022_setup(void)
++{
++    m(M_CONTEXT_DMA_ZETA, DMA_LOCAL);
++    m(M_SURFACE_FORMAT, 8u | (2u << 5));
++    m(M_ZETA_PITCH, 256u * 4u);
++    m(M_COLOR_A_OFFSET, 0x90000u);
++}
++
++/* A depth-writing draw into the zeta at ZETA_OFFSET through a w x h clip, no
++ * clear, sampling nothing. */
++static void zeta_8022_write(u32 w, u32 h)
++{
++    m(M_SURFACE_CLIP_H, w << 16);
++    m(M_SURFACE_CLIP_V, h << 16);
++    m(M_ZETA_OFFSET, ZETA_OFFSET);
++    m(M_COLOR_MASK, 0u);
++    m(M_DEPTH_TEST, 1u);
++    m(M_DEPTH_WRITE, 1u);
++    m(M_TEX_UNIT + 0x0C, 0u);
++    draw_triangle();
++}
++
++/* Read ZETA_OFFSET's depth (DEPTH24_D8) after one write, a second write
++ * without a clear, then twice more; returns the snapshot calls. */
++static int zeta_8022_fresh_snapshot_run(u32* first, u32* second, u32* third)
++{
++    engine_up();
++    zeta_8022_setup();
++    depth_pass();
++    *first = sample_depth();
++    zeta_8022_write(256, 256);
++    *second = sample_depth();
++    *third = sample_depth();
++    const int n = stub.n_depth_snapshot;
++    engine_down();
++    return n;
++}
++
++static void test_zeta_fresh_snapshot(void)
++{
++    printf("-- zeta snapshot follows later depth writes (patch 8022)\n");
++    u32 a, b, c;
++    int n = zeta_8022_fresh_snapshot_run(&a, &b, &c);
++    CHECK(n == 2 && a && b && b != a && c == b,
++          "a depth write after the snapshot takes a new one at the next read, then it is kept "
++          "(%d snapshots, handles %u %u %u)", n, a, b, c);
++    setenv("PS3RECOMP_ENG_ZSNAP_SERIAL", "0", 1);
++    n = zeta_8022_fresh_snapshot_run(&a, &b, &c);
++    unsetenv("PS3RECOMP_ENG_ZSNAP_SERIAL");
++    CHECK(n == 1 && b == a,
++          "control PS3RECOMP_ENG_ZSNAP_SERIAL=0: the stale snapshot is read (%d snapshots)", n);
++}
++
++/* A deferred-lighting draw: the zeta written, then sampled as DEPTH24_D8 by a
++ * draw that keeps it bound with depth test on and writes off; then by one that
++ * writes depth too. */
++static u32 g_8022_last_snap;
++static u32 stub_8022_snapshot(void* u, u32 d, u32 w, u32 h)
++{ return g_8022_last_snap = stub_depth_snapshot(u, d, w, h); }
++
++static void zeta_8022_self_read_run(int* snaps_a, int* readbacks_a, u32* bound_a,
++                                    int* snaps_b, int* readbacks_b)
++{
++    engine_up();
++    rsx_draw_backend be = g_stub_backend;
++    be.depth_snapshot = stub_8022_snapshot;
++    rsx_draw_engine_set_backend(&be);
++    g_8022_last_snap = 0;
++    zeta_8022_setup();
++    depth_pass();
++    m(M_COLOR_MASK, 0x01010101u);
++    m(M_DEPTH_TEST, 1u);
++    m(M_DEPTH_WRITE, 0u);
++    bind_texture_unit(RSX_LOCATION_LOCAL, ZETA_OFFSET);
++    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((0x90u | 0x20u) << 8) | (1u << 16));
++    draw_triangle();
++    *snaps_a = stub.n_depth_snapshot; *readbacks_a = stub.n_depth_readback;
++    *bound_a = stub.bound_tex[0];
++    m(M_DEPTH_WRITE, 1u);
++    draw_triangle();
++    *snaps_b = stub.n_depth_snapshot; *readbacks_b = stub.n_depth_readback;
++    engine_down();
++    rsx_draw_engine_set_backend(&g_stub_backend);
++}
++
++static void test_zeta_self_read(void)
++{
++    printf("-- a draw reads its own zeta through a snapshot (patch 8022)\n");
++    int sa, ra, sb, rb; u32 ba;
++    zeta_8022_self_read_run(&sa, &ra, &ba, &sb, &rb);
++    CHECK(sa == 1 && ra == 0 && ba && ba == g_8022_last_snap,
++          "depth test on, writes off: the bound zeta is sampled through a snapshot, no readback "
++          "(%d snapshots, %d readbacks)", sa, ra);
++    CHECK(sb == 1 && rb == 1,
++          "depth test and write on: a feedback loop, guest memory as before (%d snapshots, %d readbacks)",
++          sb, rb);
++    setenv("PS3RECOMP_ENG_ZSELF_SNAP", "0", 1);
++    zeta_8022_self_read_run(&sa, &ra, &ba, &sb, &rb);
++    unsetenv("PS3RECOMP_ENG_ZSELF_SNAP");
++    CHECK(sa == 0 && ra == 1,
++          "control PS3RECOMP_ENG_ZSELF_SNAP=0: read back through guest memory (%d snapshots, %d readbacks)",
++          sa, ra);
++}
++
++/* A 256x256 depth write, then a 128x128 one into the same zeta, then a read
++ * of a 200x200 A8R8G8B8 texture of the zeta's pitch, the zeta moved away. */
++static void zeta_8022_region_run(int with_hook, int* calls, u32* cw, int* readbacks,
++                                 u8* near_px, u8* far_px)
++{
++    engine_up();
++    rsx_draw_backend be = g_stub_backend;
++    if (with_hook) be.depth_as_color = stub_depth_as_color;
++    rsx_draw_engine_set_backend(&be);
++    g_argb_calls = 0; g_argb_fail = 0; g_argb_w = 0;
++    u8* z = vm_base + GUEST_LOCAL_EA + ZETA_OFFSET;
++    memset(z, 0x5A, 256u * 1024u);
++    zeta_8022_setup();
++    zeta_8022_write(256, 256);
++    zeta_8022_write(128, 128);
++    m(M_ZETA_OFFSET, ZETA_OFFSET + 0x100000u);
++    m(M_COLOR_MASK, 0x01010101u);
++    m(M_DEPTH_TEST, 0u);
++    m(M_DEPTH_WRITE, 0u);
++    bind_texture_unit(RSX_LOCATION_LOCAL, ZETA_OFFSET);
++    m(M_TEX_UNIT + 0x18, (200u << 16) | 200u);
++    m(0x1840 /* control3: pitch */, 256u * 4u);
++    draw_triangle();
++    *calls = g_argb_calls; *cw = g_argb_w; *readbacks = stub.n_depth_readback;
++    *near_px = z[0];
++    *far_px = z[150u * 1024u + 150u * 4u];
++    engine_down();
++    rsx_draw_engine_set_backend(&g_stub_backend);
++}
++
++static void test_zeta_written_region(void)
++{
++    printf("-- a zeta's written region is its largest clip (patch 8022)\n");
++    int calls, rb; u32 cw; u8 near_px, far_px;
++    zeta_8022_region_run(1, &calls, &cw, &rb, &near_px, &far_px);
++    CHECK(calls == 1 && cw == 200 && rb == 0,
++          "after a smaller write the 200x200 read is still converted by the backend "
++          "(%d calls, %u wide, %d readbacks)", calls, cw, rb);
++    zeta_8022_region_run(0, &calls, &cw, &rb, &near_px, &far_px);
++    CHECK(rb == 1 && near_px == 0x80 && far_px == 0x80,
++          "without the hook the store covers the 256x256 written region (%02X at 150,150)", far_px);
++    setenv("PS3RECOMP_ENG_ZUSED_GROW", "0", 1);
++    zeta_8022_region_run(1, &calls, &cw, &rb, &near_px, &far_px);
++    CHECK(calls == 0 && rb == 1 && near_px == 0x80 && far_px == 0x5A,
++          "control PS3RECOMP_ENG_ZUSED_GROW=0: refused, only the 128x128 corner stored "
++          "(%d calls, %02X at 150,150)", calls, far_px);
++    unsetenv("PS3RECOMP_ENG_ZUSED_GROW");
++}
++
++/* Patch 2044's rule, which the engine already had: a depth-only pass with
++ * colour A at the zeta's own address (mask 0) leaves the zeta as the newer
++ * write; a later real colour draw there makes the colour surface the newer. */
++static void test_zeta_order(void)
++{
++    printf("-- zeta or colour at one address: the newer write wins (patch 8022 check of 2044)\n");
++    engine_up();
++    m(M_CONTEXT_DMA_ZETA, DMA_LOCAL);
++    m(M_SURFACE_FORMAT, 8u | (2u << 5));
++    m(M_ZETA_PITCH, 256u * 4u);
++    m(M_COLOR_A_OFFSET, ZETA_OFFSET);
++    zeta_8022_write(256, 256);
++    const u32 surf = stub.last_created_color;
++    m(M_ZETA_OFFSET, ZETA_OFFSET + 0x100000u);
++    m(M_COLOR_MASK, 0x01010101u);
++    m(M_DEPTH_TEST, 0u);
++    m(M_DEPTH_WRITE, 0u);
++    m(M_COLOR_A_OFFSET, 0x90000u);
++    bind_texture_unit(RSX_LOCATION_LOCAL, ZETA_OFFSET);
++    draw_triangle();
++    CHECK(stub.n_depth_readback == 1 && stub.bound_tex[0] != surf,
++          "after the masked depth-only pass the read takes the zeta (%d readbacks)", stub.n_depth_readback);
++    m(M_TEX_UNIT + 0x0C, 0u);
++    m(M_COLOR_A_OFFSET, ZETA_OFFSET);
++    draw_triangle();                                  /* a real colour write into that address */
++    m(M_COLOR_A_OFFSET, 0x90000u);
++    bind_texture_unit(RSX_LOCATION_LOCAL, ZETA_OFFSET);
++    draw_triangle();
++    CHECK(surf && stub.bound_tex[0] == surf && stub.n_depth_readback == 1,
++          "after a colour draw there the same read takes the colour surface (bound %u, surface %u)",
++          stub.bound_tex[0], surf);
++    engine_down();
++}
++
++static void test_zeta_reads_8022(void)
++{
++    test_zeta_rules_pure();
++    test_zeta_fresh_snapshot();
++    test_zeta_self_read();
++    test_zeta_written_region();
++    test_zeta_order();
++}
++
++#endif
+ int main(void)
+ {
+     vm_base = (u8*)calloc(1, GUEST_BYTES);
+@@ -2909,6 +3147,9 @@ int main(void)
+     test_immediate_data2f_quads();
+     test_immediate_packed_zero_and_inline();
+     test_clear_rect();
++#ifdef __linux__
++    test_zeta_reads_8022();
++#endif
+
+     free(vm_base);
+     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n",

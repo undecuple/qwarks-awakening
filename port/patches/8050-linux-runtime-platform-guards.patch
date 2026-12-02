@@ -1,0 +1,115 @@
+Linux platform fixes for the existing R&C runtime patch series.
+
+Audio/event compatibility includes follow Killzone 3 vulkan-linux
+tools/build-kz3-linux.sh at db3f5dfeaf5016a558d41aadbdc3813223737754.
+Keep the SDL3 pad backend enabled on Linux. ASSUMPTION: the WinSock DSU input
+and the Killzone 3 guest-specific action menu are outside the Linux ToD pad
+path; the reference build omits both. The Windows paths are kept in place.
+
+Allow the Linux build to exclude two Windows-only host settings helpers from
+the guest NID table. The scanner otherwise mistakes their cellPad prefix for
+guest exports. The default scanner output and Windows invocation stay the same.
+
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index 7215a2d..0ac95bd 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -14,6 +14,9 @@
+
+ #include "../../runtime/memory/vm.h"   /* vm_commit */
+ #include "cellAudio.h"
++#ifdef __linux__
++#include "../../runtime/platform/win32_compat.h"  /* POSIX monotonic QPC for audio diagnostics */
++#endif
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
+ #include <stdio.h>
+ #include <string.h>
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index dd8154f..22ca6f6 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -1667,6 +1667,7 @@ const char* pad_remap_host_for(const char* game_input)
+  * cellPadGetData (port 0), so the profile is never written while the game reads it from another place in this
+  * thread. KZ3_PAD_ACTIONS=0 turns it off (the game's table is then never touched).
+  * -----------------------------------------------------------------------*/
++#ifdef _WIN32
+ static uint32_t pab_rd32(uint32_t ea) { return vm_read32(ea); }
+ static uint8_t  pab_rd8(uint32_t ea) { return vm_read8(ea); }
+ static void     pab_wr32(uint32_t ea, uint32_t v) { vm_write32(ea, v); }
+@@ -1800,6 +1801,8 @@ static void pad_actions_sync(void)
+     }
+ }
+
++#endif /* _WIN32: WinSock DSU and Killzone 3 action tables */
++
+ static void pad_poll_backend(void)
+ {
+     static unsigned long long s_last_ms = 0;
+@@ -1821,8 +1824,8 @@ static void pad_poll_backend(void)
+ #if PAD_BACKEND_XINPUT
+     /* KZ3 patch 2037: keys always polled (not only with no pad on port 0) and merged into port 0. */
+     pad_poll_keyboard();
+-#endif
+     pad_dsu_poll();          /* 4028: after the pad's own sensors, before the prompt tracker reads the motion flag */
++#endif
+     pad_map_edit_poll();     /* 4014: the Custom layout page's capture, on the raw reports */
+     pad_remap_apply_all();   /* 4013: the pad layout, on the pads only (not on the keys, merged below) */
+     pad_prompt_track();   /* 4011: before the keys are merged into port 0 */
+@@ -2179,7 +2182,9 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+
+     /* Poll fresh state */
+     pad_poll_backend();
++#ifdef _WIN32
+     if (port_no == 0) pad_actions_sync();   /* 4022 */
++#endif
+
+     /* YDKJ_INJECT_PAD: the game's wait loop polls the pad (cellPadSetActDirect /
+      * GetData) -- if it's parked on a "press button" prompt after loading, no
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 1a2bb2d..295ac07 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -28,6 +28,7 @@
+ #include "ps3emu/log_first.h"
+
+ #if !defined(_WIN32)
++#include <string.h>
+
+ /* Non-Windows: the whole path is a no-op (D3D12 is Windows-only). */
+ int rsx_live_draw_get_present_geometry(rsx_present_geometry* out)
+diff --git a/runtime/syscalls/sys_event.c b/runtime/syscalls/sys_event.c
+index 8e2ef8c..0c557cc 100644
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -3,6 +3,9 @@
+  */
+
+ #include "sys_event.h"
++#ifdef __linux__
++#include "../platform/win32_compat.h"  /* 32-bit LONG for the cancellation state */
++#endif
+ #include "../platform/kz3_waitstat.h"   /* KZ3 patch 1144 */
+ #ifdef _WIN32
+ #include "../platform/ps3_evcv.h"   /* KZ3 patch 1148 */
+diff --git a/tools/gen_hle_nids.py b/tools/gen_hle_nids.py
+index ac13929..28fdbe3 100644
+--- a/tools/gen_hle_nids.py
++++ b/tools/gen_hle_nids.py
+@@ -72,6 +72,8 @@ def main():
+                          "(the canonical invocation -- can't silently drop a "
+                          "library the way a hand-typed list can).")
+     ap.add_argument("--out", default="ppu_hle_nids.cpp")
++    ap.add_argument("--exclude", action="append", default=[], metavar="SYMBOL",
++                    help="Skip a matching host-only helper (may be repeated).")
+     args = ap.parse_args()
+
+     if args.all:
+@@ -86,7 +88,7 @@ def main():
+             missing.append(lib); continue
+         nlibs += 1
+         for nid, name in scan(cs[0]):
+-            if nid in seen:
++            if name in args.exclude or nid in seen:
+                 continue
+             seen.add(nid)
+             regs.append((nid, name))

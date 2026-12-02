@@ -1,0 +1,555 @@
+Subject: Vulkan RSX engine: render to X32 and RGBA32F colour targets
+
+Use native FP32 attachments and check the device's image, blend, filtering
+and blit capabilities. Preserve guest component order and byte order
+through transfers, and keep FP32 MRT blend and write masks per target.
+
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index fca0792e..10e5417d 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -574,4 +574,48 @@ static rsx_be_format eng_surface_format(u32 color_format)
+ }
+
++#ifdef __linux__
++static u32 eng_fp32_bpp(rsx_be_format fmt)
++{
++    return fmt == RSX_BE_FMT_R32F ? 4u : fmt == RSX_BE_FMT_R32G32B32A32F ? 16u : 0u;
++}
++
++/* X, then Y,Z,W for RGBA32F. Guest words are big-endian, host words little-endian. */
++static void eng_fp32_swap_words(u8* dst, const u8* src, u32 bytes)
++{
++    for (u32 i = 0; i < bytes; i += 4u) {
++        u32 word;
++        memcpy(&word, src + i, sizeof word);
++        word = __builtin_bswap32(word);
++        memcpy(dst + i, &word, sizeof word);
++    }
++}
++
++static const void* eng_fp32_seed(u32 location, u32 offset, u32 pitch, u32 row, u32 h,
++                                 u32* out_row_bytes)
++{
++    if (location != RSX_LOCATION_MAIN || pitch < row ||
++        (u64)offset + (u64)(h - 1u) * pitch + row > UINT32_MAX) return NULL;
++    const u32 bytes = row * h;
++    if (g.tex_staging_cap < bytes) {
++        u8* n = (u8*)realloc(g.tex_staging, bytes);
++        if (!n) return NULL;
++        g.tex_staging = n;
++        g.tex_staging_cap = bytes;
++    }
++    for (u32 y = 0; y < h; y++) {
++        const u32 addr = offset + y * pitch;
++        if (!s_guest_reader) {
++            const u32 ea = cellGcmResolveIO(addr);
++            if (!ea || (u64)ea + row - 1u != cellGcmResolveIO(addr + row - 1u)) return NULL;
++        }
++        const u8* src = eng_guest_ptr(NULL, location, addr, row);
++        if (!src) return NULL;
++        eng_fp32_swap_words(g.tex_staging + (size_t)y * row, src, row);
++    }
++    *out_row_bytes = row;
++    return g.tex_staging;
++}
++#endif
++
+ /* Decode the guest's own bytes behind a colour surface into host R,G,B,A rows
+  * so a freshly created target starts with what the title CPU-initialised it
+@@ -701,6 +745,13 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+
+     u32 seed_row = 0;
++#ifdef __linux__
++    const u32 fp32_bpp = eng_fp32_bpp(want_fmt);
++    const void* seed = fp32_bpp
++        ? eng_fp32_seed(location, offset, pitch, want_w * fp32_bpp, want_h, &seed_row)
++        : eng_surface_seed(location, offset, want_w, want_h, want_fmt, &seed_row);
++#else
+     const void* seed = eng_surface_seed(location, offset, want_w, want_h,
+                                         want_fmt, &seed_row);
++#endif
+     const u32 handle = g.be->color_target_create(g.be->user, want_fmt,
+                                                  want_w, want_h, seed, seed_row);
+@@ -764,4 +815,12 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+                                          g.surfaces[first].w, g.surfaces[first].h, fmt,
+                                          sf.color_pitch[i + 1], aa_grid);
++#ifdef __linux__
++        if (slot == ENG_INVALID && eng_fp32_bpp(fmt)) {
++            static u32 warned;
++            if (PS3_LOG_FIRST(warned, 1))
++                fprintf(stderr, "[rsx engine] FP32 MRT member %u unavailable; pass skipped\n", i + 1);
++            return 0;
++        }
++#endif
+         if (slot == ENG_INVALID) break;
+         g.surfaces[slot].pitch = sf.color_pitch[i + 1];
+@@ -786,5 +845,9 @@ static u32 eng_transfer_bpp(rsx_be_format fmt)
+     case RSX_BE_FMT_R8G8B8A8:      return 4u;
+     case RSX_BE_FMT_R16G16B16A16F: return 8u;
++#ifdef __linux__
++    default:                       return eng_fp32_bpp(fmt);
++#else
+     default:                       return 0u;
++#endif
+     }
+ }
+@@ -872,4 +935,71 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+ }
+
++#ifdef __linux__
++/* NV0039 counts four-byte words. With RGBA32F it can start or end inside a texel. */
++static int eng_fp32_guest_read(const eng_surface* s, u32 xb, u32 y, u32 words, u32 h)
++{
++    const u32 bpp = eng_fp32_bpp(s->fmt);
++    if (!g.be->readback_color_checked || s->pitch < s->w * bpp) return 0;
++    const u32 available = s->w * bpp - xb;
++    const u32 bytes = (u64)words * 4u > available ? available : words * 4u;
++    const u32 skip = xb % bpp;
++    const u32 n = (skip + bytes + bpp - 1u) / bpp;
++    if (h > s->h - y) h = s->h - y;
++    const u32 row = n * bpp;
++    u8* rows = eng_coherence_buffer(row * h);
++    if (!rows || (u64)s->offset + (u64)(y + h - 1u) * s->pitch + xb + bytes > UINT32_MAX)
++        return 0;
++    g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
++    if (!g.be->readback_color_checked(g.be->user, s->handle, xb / bpp, y, n, h, rows, row))
++        return 0;
++    for (u32 r = 0; r < h; r++) {
++        const u32 offset = s->offset + (y + r) * s->pitch + xb;
++        u8* dst = (u8*)eng_guest_ptr(NULL, s->location, offset, bytes);
++        if (!dst) return 0;
++        u8* src = rows + (size_t)r * row;
++        eng_fp32_swap_words(src, src, row);
++        memcpy(dst, src + skip, bytes);
++    }
++    return 1;
++}
++
++static void eng_fp32_guest_wrote(const eng_surface* s, u32 xb, u32 y, u32 words, u32 h)
++{
++    const u32 bpp = eng_fp32_bpp(s->fmt);
++    if (s->pitch < s->w * bpp) return;
++    const u32 available = s->w * bpp - xb;
++    const u32 bytes = (u64)words * 4u > available ? available : words * 4u;
++    const u32 skip = xb % bpp, x = xb / bpp;
++    const u32 n = (skip + bytes + bpp - 1u) / bpp;
++    if (h > s->h - y) h = s->h - y;
++    const u32 row = n * bpp;
++    u8* rows = eng_coherence_buffer(row * h);
++    if (!rows || (u64)s->offset + (u64)(y + h - 1u) * s->pitch + xb + bytes > UINT32_MAX)
++        return;
++    /* Preserve both edges if the transfer does not cover whole host texels. */
++    const int partial = skip || bytes != row;
++    if (partial) {
++        g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
++        if (!g.be->readback_color_checked ||
++            !g.be->readback_color_checked(g.be->user, s->handle, x, y, n, h, rows, row))
++            return;
++    }
++    for (u32 r = 0; r < h; r++) {
++        const u32 offset = s->offset + (y + r) * s->pitch + xb;
++        const u8* src = eng_guest_ptr(NULL, s->location, offset, bytes);
++        if (!src) return;
++        u8* dst = rows + (size_t)r * row;
++        if (partial) {
++            eng_fp32_swap_words(dst, dst, row);
++            memcpy(dst + skip, src, bytes);
++            eng_fp32_swap_words(dst, dst, row);
++        } else {
++            eng_fp32_swap_words(dst, src, row);
++        }
++    }
++    g.be->color_target_write(g.be->user, s->handle, x, y, n, h, rows, row);
++}
++#endif
++
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+ {
+@@ -884,4 +1014,10 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32
+     }
+     const eng_surface* s = &g.surfaces[slot];
++#ifdef __linux__
++    if (eng_fp32_bpp(s->fmt)) {
++        eng_fp32_guest_read(s, xb, y, w, h);
++        return;
++    }
++#endif
+     const u32 bpp = eng_transfer_bpp(s->fmt);
+     /* The transfer counts 32-bit pixels, so w * 4 bytes per row; an FP16
+@@ -924,4 +1060,10 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
+     u32 x = 0, y = 0;
+     const u32 slot = eng_surface_at(location, offset, pitch, &x, &y);
++#ifdef __linux__
++    if (slot != ENG_INVALID && eng_fp32_bpp(g.surfaces[slot].fmt)) {
++        eng_fp32_guest_wrote(&g.surfaces[slot], x, y, w, h);
++        return;
++    }
++#endif
+     /* color_target_write takes R,G,B,A bytes: an A8R8G8B8 surface only. */
+     if (slot == ENG_INVALID || g.surfaces[slot].fmt != RSX_BE_FMT_R8G8B8A8) {
+@@ -1651,5 +1793,10 @@ static int eng_surface_writeback(u32 slot)
+     const u32 bpp = eng_transfer_bpp(s->fmt);
+     if (!bpp || !s->pitch || s->pitch < s->w * bpp || !g.be->readback) return 0;
+-    rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w * bpp / 4u, s->h);
++#ifdef __linux__
++    if (eng_fp32_bpp(s->fmt)) {
++        if (!eng_fp32_guest_read(s, 0, 0, s->w * bpp / 4u, s->h)) return 0;
++    } else
++#endif
++        rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w * bpp / 4u, s->h);
+     s->guest_dirty = 0;
+     eng_textures_touch(s->location, s->offset, s->pitch * s->h);
+@@ -3414,4 +3561,12 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
+                indexed ? g.indices : NULL, indexed ? n_draw : 0);
++#ifdef __linux__
++    int fp32_writes = 0;
++    const int fp32 = eng_fp32_bpp(g.surfaces[target].fmt) && g.be->last_draw_color_writes;
++    if (fp32) {
++        fp32_writes = g.be->last_draw_color_writes(g.be->user);
++        if (fp32_writes < 0) return;
++    }
++#endif
+     /* Counted only when the draw ran the guest's OWN programs, which is what
+      * the test hook means: a draw through the built-in pair is a draw, not
+@@ -3419,5 +3574,11 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     if (!pipeline_is_fixed) g.guest_draws++;
+
+-    if (rs.color_mask) eng_surfaces_wrote(targets, n_targets);
++#ifdef __linux__
++    if (fp32) {
++        for (u32 i = 0; i < n_targets; i++)
++            if (fp32_writes & (1u << i)) eng_surfaces_wrote(&targets[i], 1);
++    } else
++#endif
++        if (rs.color_mask) eng_surfaces_wrote(targets, n_targets);
+     if (zslot != ENG_INVALID && rs.depth_test && rs.depth_write) {
+         g.zdepths[zslot].had_write = 1;
+@@ -3749,4 +3910,12 @@ u32 rsx_draw_engine_readback_center(void)
+                ((u32)pd_unit(pd_half(px[1])) << 8)  |  (u32)pd_unit(pd_half(px[2]));
+     }
++    const u32 fp32_bpp = eng_fp32_bpp(s->fmt);
++    if (s->handle && s->w && s->h && fp32_bpp && g.be->readback_color_checked) {
++        float px[4] = { 0, 0, 0, 1 };
++        if (!g.be->readback_color_checked(g.be->user, s->handle, s->w / 2u, s->h / 2u, 1, 1, px, fp32_bpp))
++            return 0;
++        return ((u32)pd_unit(px[3]) << 24) | ((u32)pd_unit(px[0]) << 16) |
++               ((u32)pd_unit(px[1]) << 8) | (u32)pd_unit(px[2]);
++    }
+ #endif
+     if (!s->handle || s->fmt != RSX_BE_FMT_R8G8B8A8 || !s->w || !s->h) return 0;
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 3ca7e037..d50c0350 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -162,4 +162,11 @@ typedef struct rsx_draw_backend {
+     void (*color_target_write)(void* user, u32 surface, u32 x, u32 y, u32 w,
+                                u32 h, const void* rows, u32 row_bytes);
++#ifdef __linux__
++    /* For guest FP32 transfers. Returns 1 only after CPU-visible native rows are copied. */
++    int (*readback_color_checked)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
++                                  void* out, u32 out_pitch);
++    /* FP32 draw result: -1 when rejected, otherwise one bit per written target. */
++    int (*last_draw_color_writes)(void* user);
++#endif
+     /* A texture handle for a colour target a texture unit names, wearing that
+      * unit's TEXTURE_CONTROL1 crossbar. An uploaded texture bakes the crossbar
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 49bffa45..f857562e 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -77,2 +77,3 @@
+     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFormatProperties) \
++    X(vkGetPhysicalDeviceImageFormatProperties) \
+     X(vkGetPhysicalDeviceFeatures) \
+@@ -2126,2 +2127,47 @@ static struct {
+
++#define VK_ENG_COLOR_USAGE (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | \
++                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
++static VkFormatFeatureFlags s_rt32_display_features;
++
++static struct {
++    VkFormatFeatureFlags features;
++    VkExtent3D extent;
++    unsigned warned;
++} s_rt32[2];   /* X32 then RGBA32F, refreshed whenever the device is picked */
++
++enum {
++    VK_RT32_IMAGE = 1u, VK_RT32_EXTENT = 2u, VK_RT32_BLEND = 4u,
++    VK_RT32_MRT = 8u, VK_RT32_FILTER = 16u, VK_RT32_BLIT = 32u,
++};
++
++static int vk_eng_rt32_index(VkFormat f)
++{
++    return f == VK_FORMAT_R32_SFLOAT ? 0 : f == VK_FORMAT_R32G32B32A32_SFLOAT ? 1 : -1;
++}
++
++static void vk_eng_rt32_warn(int index, unsigned reason, const char* message)
++{
++    if (s_rt32[index].warned & reason) return;
++    s_rt32[index].warned |= reason;
++    VK_LOG("engine: %s (backend format %d): %s\n", index ? "F_W32Z32Y32X32" : "F_X32",
++           index ? RSX_BE_FMT_R32G32B32A32F : RSX_BE_FMT_R32F, message);
++}
++
++static void vk_eng_query_rt32(void)
++{
++    static const VkFormat formats[] = { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT };
++    VkFormatProperties props;
++    pvkGetPhysicalDeviceFormatProperties(s_vk.phys, VK_FORMAT_R8G8B8A8_UNORM, &props);
++    s_rt32_display_features = props.optimalTilingFeatures;
++    memset(s_rt32, 0, sizeof s_rt32);
++    for (u32 i = 0; i < 2; i++) {
++        VkImageFormatProperties image;
++        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, formats[i], &props);
++        s_rt32[i].features = props.optimalTilingFeatures;
++        if (pvkGetPhysicalDeviceImageFormatProperties(s_vk.phys, formats[i], VK_IMAGE_TYPE_2D,
++                VK_IMAGE_TILING_OPTIMAL, VK_ENG_COLOR_USAGE, 0, &image) == VK_SUCCESS)
++            s_rt32[i].extent = image.maxExtent;
++    }
++}
++
+ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
+@@ -2151,2 +2197,6 @@ static int vk_eng_rt_index(VkFormat f)
+ {
++#if VK_ENG_RT_FORMATS < 4
++    const int fp32 = vk_eng_rt32_index(f);
++    if (fp32 >= 0) return 2 + fp32;
++#endif
+     switch (f) {
+@@ -2348,2 +2398,16 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32
+     }
++    const int fp32 = vk_eng_rt32_index(vf);
++    if (fp32 >= 0) {
++        const VkFormatFeatureFlags required =
++            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++        if ((s_rt32[fp32].features & required) != required || !s_rt32[fp32].extent.width) {
++            vk_eng_rt32_warn(fp32, VK_RT32_IMAGE,
++                            "device lacks optimal colour attachment, sampling or transfer image usage");
++            return 0;
++        }
++        if (w > s_rt32[fp32].extent.width || h > s_rt32[fp32].extent.height) {
++            vk_eng_rt32_warn(fp32, VK_RT32_EXTENT, "colour target exceeds the device's format extent");
++            return 0;
++        }
++    }
+     const u32 hd = vk_eng_alloc();
+@@ -2351,6 +2415,3 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32
+     vk_eng_obj* o = &s_eobj[hd];
+-    if (vk_create_image(&o->im, vf, w, h,
+-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+-                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+-                        VK_IMAGE_ASPECT_COLOR_BIT)) {
++    if (vk_create_image(&o->im, vf, w, h, VK_ENG_COLOR_USAGE, VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im); return 0;
+@@ -2453,2 +2514,14 @@ static void vk_eng_present(void* user, u32 surface)
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
++    const VkFilter filter = o && (o->w != s_vk.width || o->h != s_vk.height)
++                          ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
++    const int fp32 = o ? vk_eng_rt32_index(o->fmt) : -1;
++    if (fp32 >= 0) {
++        const VkFormatFeatureFlags src = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
++            (filter == VK_FILTER_LINEAR ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
++        if ((s_rt32[fp32].features & src) != src ||
++            !(s_rt32_display_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
++            vk_eng_rt32_warn(fp32, VK_RT32_BLIT, "device lacks the source or destination features for the display blit");
++            return;
++        }
++    }
+     pthread_mutex_lock(&s_vk.present_mu);
+@@ -2466,5 +2539,3 @@ static void vk_eng_present(void* user, u32 surface)
+             pvkCmdBlitImage(cb, o->im.img, VK_IMAGE_LAYOUT_GENERAL,
+-                            s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+-                            (o->w == s_vk.width && o->h == s_vk.height) ? VK_FILTER_NEAREST
+-                                                                        : VK_FILTER_LINEAR);
++                            s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, filter);
+         }
+@@ -2484,3 +2555,3 @@ static void vk_eng_color_target_write(void* user, u32 surface, u32 x, u32 y,
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (!o || o->fmt != VK_FORMAT_R8G8B8A8_UNORM) return;   /* rows are R,G,B,A */
++    if (!o || (o->fmt != VK_FORMAT_R8G8B8A8_UNORM && vk_eng_rt32_index(o->fmt) < 0)) return;
+     if (!rows || !w || !h || x + w > o->w || y + h > o->h) return;
+@@ -2489,4 +2560,4 @@ static void vk_eng_color_target_write(void* user, u32 surface, u32 x, u32 y,
+
+-static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+-                            void* out, u32 out_pitch)
++static int vk_eng_readback_color_checked(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
++                                          void* out, u32 out_pitch)
+ {
+@@ -2494,28 +2565,33 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (!o || !out || !out_pitch || !w || !h || x + w > o->w || y + h > o->h) return;
++    if (!o || !out || !out_pitch || !w || !h || x + w > o->w || y + h > o->h) return 0;
+     const size_t tight = (size_t)w * o->bpp;
+-    if (out_pitch < tight) return;
++    if (out_pitch < tight) return 0;
+     vk_buffer* const st = vk_stage_get(&s_rb_stage, (VkDeviceSize)tight * h, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+-    if (!st) return;
+-    if (!vk_begin()) {
+-        vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+-        VkBufferImageCopy region = {
+-            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-            .imageOffset = { (int32_t)x, (int32_t)y, 0 }, .imageExtent = { w, h, 1 },
+-        };
+-        pvkCmdCopyImageToBuffer(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, st->buf, 1, &region);
+-        VkBufferMemoryBarrier hb = {
+-            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-            .buffer = st->buf, .offset = 0, .size = VK_WHOLE_SIZE,
+-        };
+-        pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+-                              0, 0, NULL, 1, &hb, 0, NULL);
+-        if (!vk_submit_and_wait()) {
+-            vk_invalidate(st);
+-            for (u32 row = 0; row < h; row++)
+-                memcpy((u8*)out + (size_t)row * out_pitch, (const u8*)st->ptr + (size_t)row * tight, tight);
+-        }
+-    }
++    if (!st) return 0;
++    if (vk_begin()) return 0;
++    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    VkBufferImageCopy region = {
++        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .imageOffset = { (int32_t)x, (int32_t)y, 0 }, .imageExtent = { w, h, 1 },
++    };
++    pvkCmdCopyImageToBuffer(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, st->buf, 1, &region);
++    VkBufferMemoryBarrier hb = {
++        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .buffer = st->buf, .offset = 0, .size = VK_WHOLE_SIZE,
++    };
++    pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                          0, 0, NULL, 1, &hb, 0, NULL);
++    if (vk_submit_and_wait()) return 0;
++    vk_invalidate(st);
++    for (u32 row = 0; row < h; row++)
++        memcpy((u8*)out + (size_t)row * out_pitch, (const u8*)st->ptr + (size_t)row * tight, tight);
++    return 1;
++}
++
++static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
++                            void* out, u32 out_pitch)
++{
++    vk_eng_readback_color_checked(user, surface, x, y, w, h, out, out_pitch);
+ }
+@@ -2884,4 +2960,4 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+  * Known gaps, stated rather than guessed: vertex-texture units (their
+- * samplers s0..s3 would alias the pixel samplers' binding), colour targets
+- * other than RGBA8 and RGBA16F, depth-only passes, and stencil (the depth format
++ * samplers s0..s3 would alias the pixel samplers' binding), depth-only
++ * passes, and stencil (the depth format
+  * has no stencil aspect yet, so the test is inert). */
+@@ -2894,2 +2970,4 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+ #define VK_ENG_FB_CACHE   64
++/* Some carries already include FP32 in VK_ENG_RT_FORMATS. */
++#define VK_ENG_RT_CACHE_FORMATS (VK_ENG_RT_FORMATS < 4 ? 4 : VK_ENG_RT_FORMATS)
+
+@@ -2903,2 +2981,3 @@ typedef struct vk_eng_pipe {
+     u32                 vol_mask;        /* Texture3D units (patch 8007): the split set layout too */
++    u32                 color_writes;   /* attachment write mask for an FP32 draw */
+     VkPipeline          variant[VK_ENG_TOPOLOGIES];
+@@ -2909,3 +2988,3 @@ static vk_eng_pipe s_epipe[VK_ENG_MAX_PIPE];
+ static struct {
+-    VkRenderPass rp[VK_ENG_RT_FORMATS][RSX_BE_MAX_COLOR_TARGETS + 1]; /* by format, colour count */
++    VkRenderPass rp[VK_ENG_RT_CACHE_FORMATS][RSX_BE_MAX_COLOR_TARGETS + 1]; /* by format, colour count */
+     struct { u32 key[RSX_BE_MAX_COLOR_TARGETS + 1]; VkFramebuffer fb; } fb[VK_ENG_FB_CACHE];
+@@ -2920,2 +2999,3 @@ static struct {
+     u32          tex_mask;
++    int          last_draw_color_writes;
+     float        vp[4];
+@@ -3261,3 +3341,3 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+      * behaviour; 2 only a target masked off entirely is off, with per-target
+-     * blend. A device without independentBlend keeps A's state everywhere. */
++     * blend. FP32 passes require device support for any distinct MRT state. */
+     VkColorComponentFlags wm = 0;
+@@ -3269,2 +3349,11 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+     if (mrt_mode < 0) { const char* e = getenv("PS3RECOMP_VK_MRT_MASK"); mrt_mode = e ? atoi(e) : 1; }
++    const int fp32 = vk_eng_rt32_index(P->rt_fmt);
++    const u32 mrt_blend_mask = (1u << P->rt_count) - 2u;
++    if (fp32 >= 0 &&
++        (rs->blend_enable || (mrt_mode != 0 && (rs->blend_mrt & mrt_blend_mask))) &&
++        !(s_rt32[fp32].features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) {
++        vk_eng_rt32_warn(fp32, VK_RT32_BLEND,
++                        "draw enables blending but the device format lacks COLOR_ATTACHMENT_BLEND");
++        return VK_NULL_HANDLE;
++    }
+     VkPipelineColorBlendAttachmentState cba[RSX_BE_MAX_COLOR_TARGETS];
+@@ -3273,3 +3362,3 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+         int tblend = rs->blend_enable != 0;
+-        if (r > 0 && mrt_mode != 0 && s_vk.indep_blend_ok) {
++        if (r > 0 && mrt_mode != 0 && (s_vk.indep_blend_ok || fp32 >= 0)) {
+             const u32 nib = (rs->color_mask_mrt >> (r * 4u)) & 0xFu;
+@@ -3294,2 +3383,14 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+     }
++    if (fp32 >= 0) {
++        P->color_writes = 0;
++        for (u32 r = 0; r < P->rt_count; r++) {
++            if (P->rt_fmt == VK_FORMAT_R32_SFLOAT) cba[r].colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
++            if (r && !s_vk.indep_blend_ok &&
++                (cba[r].colorWriteMask != cba[0].colorWriteMask || cba[r].blendEnable != cba[0].blendEnable)) {
++                vk_eng_rt32_warn(fp32, VK_RT32_MRT, "draw requires independentBlend for distinct MRT state");
++                return VK_NULL_HANDLE;
++            }
++            if (cba[r].colorWriteMask) P->color_writes |= 1u << r;
++        }
++    }
+     VkPipelineColorBlendStateCreateInfo cb = {
+@@ -3323,3 +3424,3 @@ static void vk_eng2_shutdown(void* user)
+     vk_eng_drop_framebuffers();
+-    for (u32 f = 0; f < VK_ENG_RT_FORMATS; f++)
++    for (u32 f = 0; f < VK_ENG_RT_CACHE_FORMATS; f++)
+         for (u32 n = 0; n <= RSX_BE_MAX_COLOR_TARGETS; n++)
+@@ -3778,2 +3879,3 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     (void)user;
++    s_e2.last_draw_color_writes = -1;
+     if (!s_e2.pipeline || !vertices || !vertex_count || !stride) return;
+@@ -3799,2 +3901,14 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     }
++    for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
++        const u32 handle = s_e2.tex[u];
++        if (!(s_e2.tex_mask & (1u << u)) || !handle || handle >= VK_ENG_MAX_OBJ) continue;
++        const int fp32 = vk_eng_rt32_index(s_eobj[handle].fmt);
++        const rsx_be_sampler_desc* d = &s_e2.samp[u];
++        if (fp32 >= 0 && (d->min_linear || d->mag_linear || d->mip_linear ||
++                         (s_vk.aniso_ok && d->aniso > 1u)) &&
++            !(s_rt32[fp32].features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
++            vk_eng_rt32_warn(fp32, VK_RT32_FILTER, "draw requires linear filtering of an unsupported format");
++            return;
++        }
++    }
+     const u32 w = rt0->w, h = rt0->h;
+@@ -3911,3 +4025,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     pvkCmdEndRenderPass(s_vk.cmd);
+-    if (!batched) { vk_submit_and_wait(); return; }
++    if (!batched) {
++        if (!vk_submit_and_wait()) s_e2.last_draw_color_writes = (int)P->color_writes;
++        return;
++    }
++    s_e2.last_draw_color_writes = (int)P->color_writes;
+     s_eb.draws++;
+@@ -3916,2 +4034,10 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+
++#ifdef __linux__
++static int vk_eng_last_draw_color_writes(void* user)
++{
++    (void)user;
++    return s_e2.last_draw_color_writes;
++}
++#endif
++
+ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -3949,2 +4075,6 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .readback             = vk_eng_readback,
++#ifdef __linux__
++    .readback_color_checked = vk_eng_readback_color_checked,
++    .last_draw_color_writes = vk_eng_last_draw_color_writes,
++#endif
+     .depth_readback       = vk_eng_depth_readback,
+@@ -4022,2 +4152,4 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+
++    vk_eng_query_rt32();
++
+     float prio = 1.0f;
