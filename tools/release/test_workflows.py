@@ -463,7 +463,10 @@ def test_ci():
                 for n, body in {**fx, **extra}.items():
                     with open(os.path.join(d, "tools", "release", n), "w") as f:
                         f.write(body + "\n")
-                r = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=d, capture_output=True, text=True,
+                # shutil.which, as test_version_step does: on a Windows runner a bare "bash" makes CreateProcess take
+                # C:\Windows\System32\bash.exe (the WSL launcher, no distribution) before Git's bash on PATH.
+                r = subprocess.run([shutil.which("bash") or "bash", "-eo", "pipefail", "-c", script], cwd=d,
+                                   capture_output=True, text=True,
                                    env=dict(os.environ, RUNNER_TEMP=d))
                 return r.returncode, r.stdout + r.stderr
             rc, out = run_step({})
