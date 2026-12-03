@@ -29,8 +29,10 @@ cd qwarks-awakening-launcher-<version>
 | The menu entry and its icon | `$XDG_DATA_HOME/applications/qwarks-awakening.desktop`, `$XDG_DATA_HOME/icons/hicolor/256x256/apps/qwarks-awakening.png` |
 
 Start "Qwark's Awakening" from your applications menu. To update, run the `install.sh` of the newer download: it
-replaces the launcher folder. To remove the launcher, run
-`~/.local/share/qwarks-awakening/launcher/install.sh --uninstall`. It removes the files above and keeps your library,
+replaces the launcher folder. To remove the launcher, run the installed `install.sh --uninstall` under the same
+data home used for installation. With the default data home, run
+`~/.local/share/qwarks-awakening/launcher/install.sh --uninstall`. With a custom absolute `XDG_DATA_HOME`, use
+`"$XDG_DATA_HOME/qwarks-awakening/launcher/install.sh" --uninstall`. It removes the files above and keeps your library,
 built games, prefixes, Proton runtimes, build tools, saves and settings ([Folders](#folders)); delete those folders
 yourself to remove them too. Without installing, `./qwarks-awakening` also runs from the unpacked folder.
 
@@ -114,6 +116,7 @@ Settings > Proton > "Run games with":
 - Without it, the launcher starts Proton directly, the way Steam does: `proton waitforexitandrun` with the game's own
   prefix and an empty stand-in for the Steam folder. This needs the 64-bit Vulkan driver of your GPU. On NixOS, Proton
   needs `steam-run` (from `programs.steam.enable`) or umu-launcher; the launcher puts `steam-run` in front when it finds it.
+  Direct `--play ID` starts use the selected runner with the bundled `game-wait.exe` to collect the game’s exit code.
 
 Each game gets its own prefix in `~/.local/share/qwarks-awakening/prefixes/<game>/`. Saves stay outside it
 (`~/.local/share/qwarks-awakening/saves/<game>/` unless you chose a saves folder), so a prefix can be deleted without

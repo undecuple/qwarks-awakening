@@ -62,6 +62,8 @@ game is playable yet: how far each one gets is in the README and in [CHANGELOG.m
    tagged commit, never uploaded by hand, and started once on Windows or under Proton before the draft is published.
 7. **Tags are never moved**; a fix is a new tag (`launcher-v0.3.1`), a feature a new minor version
    (`launcher-v0.4.0`). A game's tag uses the version of the launcher release that builds it.
+   The `launcher-v0.4.2` tag was moved once, after its release workflow failed a test and before the release was
+   published; no published release changed.
 8. **Launcher releases are full releases**, marked Latest, at every version; their notes say no game is playable
    start to finish yet while that holds. **A game's release is a pre-release** until that game meets the v1.0.0 list
    below.

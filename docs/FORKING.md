@@ -19,7 +19,7 @@ affiliated with Sony Interactive Entertainment or Insomniac Games, as the README
 |---|---|
 | Title, tag line and prose | `README.md`, `docs/*.md`, `.github/CONTRIBUTING.md`, `.github/SECURITY.md` (written by hand, not generated) |
 | Banner and social preview | `assets/banner.png`, `assets/banner@2x.png`, `assets/banner.webp`, `assets/banner@2x.webp` (animated), `assets/social-preview.png` (images carrying the project name; the generator is not part of this tree, so replace them) |
-| Directory entry for recomp.fyi | `.recomp.json` |
+| Directory entries for recomp.fyi | `.recomp.json` and `.recomp-2.json` through `.recomp-8.json` |
 | Citation | `CITATION.cff` |
 | Game window title | `port/rc/main.cpp` reads the `PS3_TITLE` environment variable and falls back to `ps3recomp` |
 
@@ -34,7 +34,7 @@ This project's owner name and repository address appear as plain text in several
 NOTICE.md stay):
 
 - `README.md`, `docs/BUILDING.md` (clone command), `NOTICE.md`, `CITATION.cff` (`authors`, `repository-code`, `url`),
-  `.recomp.json` (`maintainers`, `links`).
+  the eight `.recomp*.json` cards (`maintainers`, `links`).
 - `.github/CODEOWNERS`, `.github/FUNDING.yml` (delete or replace it), `.github/ISSUE_TEMPLATE/config.yml`.
 
 Set your own git identity (`git config user.name`, `user.email`) before your first commit, and review your first
@@ -46,8 +46,9 @@ commits for personal paths and host names. A private address in a pushed commit 
   `<game id>-vMAJOR.MINOR.PATCH` for a game's notes-only release, with the launcher's version and no suffixes (no
   `-alpha`, `-rc`): a fix bumps the last number, a feature the middle one. Releases before 0.3.0 were tagged
   `vMAJOR.MINOR.PATCH`.
-- Every release stays a GitHub pre-release until version 1.0.0.
-- A tag is never moved or reused; if a release is wrong, publish the next version.
+- Launcher releases are full GitHub releases marked Latest. Notes-only game releases are prereleases.
+- A tag is never moved or reused. If a release is wrong, publish the next version.
+  The `launcher-v0.4.2` tag was moved once after its release workflow failed a test and before publication, without changing any published release.
 - Use the same version string everywhere it appears: the tag, the exe's version block (`tools/build-rc.sh` takes it
   from the tag through `RC_RELEASE_TAG`) and `CITATION.cff`.
 - Publish a SHA-256 checksum file next to every release asset.
@@ -57,7 +58,7 @@ commits for personal paths and host names. A private address in a pushed commit 
 | What | Notes |
 |---|---|
 | `.github/workflows/ci.yml` | every patch in `port/patches/` applies to the pinned ps3recomp, and a Gitleaks secret scan of the full history; needs no secrets. The program itself cannot be built in CI: its lifted code comes from the player's own EBOOT |
-| Action versions | actions are pinned by commit SHA and updated by hand, as are `flake.lock` and the ps3recomp submodule (no Dependabot version updates) |
+| Action versions | actions are pinned by full commit SHA. Dependabot proposes grouped weekly GitHub Actions updates. `flake.lock` and the ps3recomp submodule are updated by hand |
 | Issue forms | `.github/ISSUE_TEMPLATE/`; they assume labels you create yourself |
 
 For these workflows and your own:
@@ -77,8 +78,8 @@ For these workflows and your own:
 - This port's changes to it are the patches in `port/patches/NNNN-name.patch`. `tools/ps3recomp_patched.py` copies
   the pinned ps3recomp to a work folder (`RC_PATCHED_DIR`) and applies every patch in order; the shell wrapper calls
   the same implementation. The lift and the build use that copy.
-- Number blocks: `0xxx`-`5xxx`, `9633` and `9933` are carried from the Killzone 3 port's series; `6xxx` and `7xxx`
-  are this port's own.
+- Number blocks group patches. The series carries work from the Killzone 3 port, and this port has its own work
+  in the `2xxx`, `6xxx`, `7xxx` and `8xxx` blocks. Consult each patch header for its origin.
 - Each patch header names its source when the change comes from someone else (a ps3recomp pull request, a fork commit
   or another port). Keep those lines when you carry a patch, and keep the matching credit in NOTICE.md.
 - If you move to another ps3recomp release, update the pin, check that every patch still applies (CI does this), and

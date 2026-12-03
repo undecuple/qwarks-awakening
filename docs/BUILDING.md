@@ -2,17 +2,17 @@
 
 The port's program is generated from **your own copy** of the game. The game's code is lifted to C from your
 decrypted EBOOT and compiled on your machine. Nothing of the game is in this repository, and nothing is downloaded.
-The steps below are written for the first target, *Ratchet & Clank Future: Tools of Destruction*. How far each other
+The steps below are written for *Ratchet & Clank Future: Tools of Destruction* as a worked example. How far each other
 game gets is in the README's status table.
 
 Status: early work. The game starts and can be played by hand from its first level, with known bugs. It has not
-been played through and is not playable yet. Every test run so far was the Windows program under Proton on Linux.
+been played through and is not playable yet. The project tested the Windows program under Proton on Linux. A contributor reported a native Windows source build and *Tools of Destruction* boot ([README status](../README.md#status)).
 
 | Way to build | Who it is for | State |
 |---|---|---|
-| The launcher (installer or zip from the releases) | Players | Builds a game from your own copy since v0.3.0; checked on Linux only, not tried on Windows. See the README's Install part. |
+| The launcher (installer or zip from the releases) | Players | Builds a game from your own copy since v0.3.0. Checked on Linux. A Windows 11 launcher build attempt found missing kit files in 0.4.0, which 0.4.1 restored. A successful Windows launcher build of a game remains unverified. |
 | From source on native Windows, below | Developers | PowerShell entry point, pinned native tools; no WSL, Bash or Nix. A contributor reports that this path builds and boots the game natively on Windows (their own hardware); the project has not run it on Windows itself. |
-| From source with [Nix](https://nixos.org/), below | Developers | The way every game test build was made |
+| From source with [Nix](https://nixos.org/), below | Developers | The project used this route to build Windows game programs for Proton testing |
 
 The releases carry no game program.
 
@@ -27,7 +27,7 @@ You need two things from your own copy of the game.
 
 | To build on Windows | To build on Linux | To run |
 |---|---|---|
-| Windows 10 or 11 x64, PowerShell, Git for Windows, Python 3.10 or newer, 16 GB of memory or more, plenty of free disk | Linux with Nix (flakes enabled), 16 GB of memory or more, plenty of free disk | A GPU with Direct3D 12 support; game runs have only been tested under Proton on Linux |
+| Windows 10 or 11 x64, PowerShell, Git for Windows, Python 3.10 or newer, 16 GB of memory or more, plenty of free disk | Linux with Nix (flakes enabled), 16 GB of memory or more, plenty of free disk | A GPU with Direct3D 12 support |
 
 ## Toolchain
 
@@ -44,7 +44,8 @@ nix develop          # everything, plus Xvfb and steam-run for test runs under P
 ```
 
 `tools/sandbox.sh [--gpu] -- CMD` runs a command with the game and the repository read-only, only `work/` and
-`build/` writable, and no network. The steps below run inside it.
+`build/` writable, and no network. Use it for the Linux game-data steps below. The Proton test wrapper handles
+its own sandbox.
 
 ## Building on native Windows
 
@@ -100,8 +101,8 @@ nix develop .#win --command tools/sandbox.sh -- tools/build-rc.sh build/rc-tods-
 nix develop --command tools/proton-test.sh --seconds 60 --name boot work/stage/tods/tods.exe /path/to/PS3_GAME/USRDIR/EBOOT.elf
 ```
 
-The program takes the decrypted EBOOT as its only argument. It finds the game's files from that path, which must
-look like `<root>/PS3_GAME/USRDIR/EBOOT.elf`.
+Pass the decrypted EBOOT path to the program. By default it derives the game root from
+`<root>/PS3_GAME/USRDIR/EBOOT.elf`. The launcher can set `PS3_VFS_ROOT` to supply a different game root.
 
 The lift and the build are the slow parts. Each lifted source chunk can take 1 to 2 GB of memory to compile.
 `build-rc.sh` picks the number of compiler jobs from the free memory (override with `RC_BUILD_JOBS_MAX`). On the

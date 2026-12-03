@@ -474,7 +474,9 @@ static int test_np(void)
     EQ(sceNpBasicRecvMessageCustom(4, 1, 0), 0x8002a66d);
 
     /* Signaling */
-    EQ(sceNpSignalingDeactivateConnection(0, 1), 0x8002a801);
+    /* NP is initialised above (sceNpInit), so NOT_INITIALIZED cannot come back: RPCS3 sceNp.cpp returns it only while
+     * !is_NP_init, and the runtime's signaling_ready() counts NP init. An unknown context id is CTX_NOT_FOUND. */
+    EQ(sceNpSignalingDeactivateConnection(0, 1), 0x8002a805);
     EQ(sceNpSignalingInit(), 0);
     EQ(sceNpSignalingCreateCtx((void*)(uintptr_t)npid, NULL, NULL, (uint32_t*)(uintptr_t)0x9D00), 0);
     uint32_t sctx = rd32(0x9D00);

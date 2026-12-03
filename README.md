@@ -35,10 +35,13 @@
 affiliated with or endorsed by Sony Interactive Entertainment or Insomniac Games.
 
 **Status: early work, not playable yet.** Version <!-- version -->0.4.2<!-- /version -->: *All 4 One* runs faster and draws its
-fourth location without ghost frames, and the games' code moves to ps3recomp 0.19.0 ([CHANGELOG](CHANGELOG.md)). The launcher builds the games on your PC from your own copy. Every test so far ran the
-Windows programs under Proton on Linux; the project has not tested on Windows itself (a contributor's report of a
-native Windows build is in the [status table](#status)). The current focus is *Ratchet & Clank: All 4 One*: a scripted new game reaches its first level, luminopolis, and runs there to the end of a 600-second run (scripted runs, 2026-11-19 and 2026-11-20); it is not in the player's control yet. *Tools of Destruction*, the earlier focus, was played by hand from its first level, with known bugs; its work continues in another port effort and its results stay recorded here. Nobody
-has played either through. How far each other game gets in scripted runs is in the [status table](#status). No game is
+fourth location without ghost frames, and the games' code moves to ps3recomp 0.19.0 ([CHANGELOG](CHANGELOG.md)).
+The launcher builds the games on your PC from your own copy. The project tested the Windows programs under Proton
+on Linux. A contributor reported a native Windows source build and *Tools of Destruction* boot (see the
+[status table](#status)). The current focus is *Ratchet & Clank: All 4 One*. A scripted save run recorded movement
+in Luminopolis on 2026-11-24, and scripted save starts had reached locations 1–8 by 2026-11-30. *Tools of Destruction*,
+the earlier focus, was played by hand from its first level, with known bugs. Its work continues in another port effort
+and its results stay recorded here. Nobody has played either through. How far each other game gets in scripted runs is in the [status table](#status). No game is
 online yet ([ONLINE.md](docs/ONLINE.md)).
 
 <div align="center">
@@ -57,8 +60,9 @@ Contents: [Install](#install) · [Status](#status) · [Settings, controllers and
 
 ## Install
 
-The launcher lists the games, finds your files, builds a game from your own copy and starts it. Python and the
-compiler come with it; nothing else needs to be installed.
+The launcher lists the games, finds your files, builds a game from your own copy and starts it. The full Windows
+setup includes Python and the compiler. On Linux you need system Python and a Vulkan driver for games. The launcher
+can download the compiler tools and Proton with your confirmation.
 
 <p align="center"><img src="assets/launcher-library.png" width="720"
   alt="The launcher's library on its first start: eight game cards with drawn strips in each game's colour, all marked Not added"></p>
@@ -72,11 +76,11 @@ compiler come with it; nothing else needs to be installed.
 | **Your game** | Your own copy of each game, as a decrypted folder or ISO | Title IDs and updates per game: the table below |
 | **Decrypted EBOOT** | `EBOOT.elf`, made from your own copy | This project gives no decryption tools or instructions. [RPCS3](https://rpcs3.net) and its documentation are the place to start. |
 | **Collection programs** | One decrypted program per game: Ratchet & Clank 1, 2 and 3 | The *Ratchet & Clank Collection* needs one for each of its three games; the disc's own `EBOOT` is only the Collection's menu and builds nothing. |
-| **Windows** | Windows 10 or 11, 64-bit | Not tested on Windows itself; tested under Proton on Linux |
+| **Windows** | Windows 10 or 11, 64-bit | Project game tests ran under Proton on Linux. A contributor reported a native Windows source build and ToD boot (see [Status](#status)) |
 | **Linux** | x86-64 with glibc 2.34 or newer, Python 3.10 or newer and a 64-bit Vulkan driver | The launcher runs natively (Linux download, or built from source) and starts each game through Proton. The download was installed, started and removed in an Ubuntu 22.04 container (2026-11-16); on NixOS the download built *Tools of Destruction* and started it to its title screen (2026-11-17): [docs/LINUX.md](docs/LINUX.md) |
-| **GPU** | Direct3D 12 | Tested only on an NVIDIA GeForce RTX 4060 |
+| **GPU** | Direct3D 12 | Project runs include an NVIDIA GeForce RTX 4060. See the [changelog](CHANGELOG.md) for the laptop runs and [Status](#status) for the contributor's Windows smoke test |
 | **CPU and memory** | x86-64 with SSE4.1 for every game; 16 GB of memory to build | Tested only on an Intel Core i7-12700KF. If SSE4.1 is missing, the Windows program shows a processor warning and exits with code 3 before starting the game. |
-| **Disk** | The install, plus several GB for each game you build | The setup download is about 100 MB; the space a build needs is not measured yet |
+| **Disk** | The install, plus several GB for each game you build | The setup download is about 100 MB. One Linux launcher build of *Tools of Destruction* used about 0.7 GB ([Linux builds](docs/LINUX.md#building-games-on-linux)) |
 
 | Game | Title IDs whose program the launcher accepts (region) | Update |
 |---|---|---|
@@ -196,12 +200,12 @@ Not reached yet: a chapter played to its end, and the port's own save loaded aga
 |---|---|---|
 | Ratchet & Clank Future: Tools of Destruction | 2007 | earlier focus, work continues in another port effort; played by hand from its first level; a scripted new game from an empty install plays about 11 minutes in Metropolis without a crash; not playable through yet |
 | Ratchet & Clank Future: Quest for Booty | 2008 | builds; a scripted new game from a fresh install reaches the ship deck, with about 90 seconds of scripted play without errors (one run); not playable |
-| Ratchet & Clank Future: A Crack in Time | 2009 | builds (1.20 update); a scripted new game reaches its first level (great_clock_a) and plays its opening cutscenes, in 4 of 4 runs; player control there is not confirmed; not playable |
-| Ratchet & Clank: All 4 One | 2011 | first target: builds (1.03 update); a scripted new game reaches its first level, luminopolis, and runs there to the end of a 600-second run (scripted runs, 2026-11-19 and 2026-11-20); not in control yet; not playable |
-| Ratchet & Clank: Full Frontal Assault | 2012 | builds and installs its data (1.05 update); a scripted new game passes the title screen and reaches the level phoenix_ph1, and keeps drawing there to the end of a 420-second run, as does a run from a campaign save (scripted runs, 2026-11-24); not playable |
-| Ratchet & Clank: Into the Nexus | 2013 | builds (1.01 update); a scripted new game reaches its first level, prison_transport, where Ratchet stands to the end of a 600-second run (scripted run, 2026-11-20); the script does not leave the first room yet; not playable |
+| Ratchet & Clank Future: A Crack in Time | 2009 | builds (1.20 update); Clank moved in the first level, great_clock_a, in a scripted new game with ps3recomp 0.19.0 (2026-11-27); not playable yet |
+| Ratchet & Clank: All 4 One | 2011 | first target: builds (1.03 update); scripted input moved the character in Luminopolis (2026-11-24), and scripted save starts reached locations 1–8 by 2026-11-30; not playable yet |
+| Ratchet & Clank: Full Frontal Assault | 2012 | builds and installs its data (1.05 update); a scripted new game and a campaign save reached phoenix_ph1 and drew to the end of a 420-second run (2026-11-24); movement was not tested; not playable yet |
+| Ratchet & Clank: Into the Nexus | 2013 | builds (1.01 update); Ratchet stood and walked in prison_transport (scripted new game, 2026-11-20); leaving the first room is unverified; not playable yet |
 | Ratchet & Clank Collection: Ratchet & Clank 1, 2 and 3 (PS2 remasters) | 2012 | each game builds into its own program; a scripted new game reaches its first level with the player under scripted control; not playable |
-| Ratchet: Deadlocked HD (PS2 remaster) | 2013 | builds; a scripted new game plays its intro, then stops before the first level; not playable |
+| Ratchet: Deadlocked HD (PS2 remaster) | 2013 | builds; a scripted new game reached level 1 and drew to the end of the run (2026-11-24); movement was not tested; not playable yet |
 
 Scripted runs of the Collection, 2026-11-10, one build of each game, none played by hand:
 
@@ -214,11 +218,11 @@ Scripted runs of the Collection, 2026-11-10, one build of each game, none played
 Each game's console features and whether they work in the port: [docs/FEATURE-PARITY.md](docs/FEATURE-PARITY.md).
 What a release means: [docs/RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
 
-Coming soon, in this order, no dates ([ROADMAP](docs/ROADMAP.md)):
+Planned work ([ROADMAP](docs/ROADMAP.md)):
 
-- first, *All 4 One*: past the stall in its first level, then in control and playable through;
+- first, *All 4 One*: verify combat, complete levels and play through by hand;
 - an in-game settings menu;
-- the other games, one at a time;
+- fill the gaps in the other games;
 - a native Linux build with Vulkan;
 - online play through [re-psn](docs/ONLINE.md);
 - if it proves possible, an optional co-op mode in the style of *All 4 One* for the single-player games.
@@ -246,14 +250,17 @@ Known issues in *Tools of Destruction*:
 - Level loads stall while graphics pipelines are built; the game's own graphics-stall notice can show during them.
 - The quit entries of the pause menu (off unless `RC_PAUSE_QUIT=1`) are drawn below the menu's box, and QUIT TO MAIN
   MENU loads the last save again.
-- The game has not been played through, so later levels are untested.
+- All 19 level starts drew to the end in scripted direct-load checks with the SPU fix (2026-11-24 follow-up).
+  Campaign progression still needs a playthrough.
 
 All known issues, with how and when each was measured: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
 
-**Where your data goes.** The launcher keeps your library (`library.json`), built games, build files and logs in its
-install folder. Each game keeps its saves in `gamedata\` beside its program unless you choose a saves folder in
-Settings, Locations. The games' settings are in `%APPDATA%\Qwark's Awakening`. Each game writes its log, and a crash
-report if it crashes, to `logs/<game>/` beside its program. Your user name and home folder are removed from them.
+**Where your data goes.** The Windows setup keeps your library (`library.json`), built games, build files and logs
+in its install folder. Windows games keep their saves in `gamedata\` beside the program unless you choose a saves
+folder in Settings, Locations. Their settings are in `%APPDATA%\Qwark's Awakening`. The Linux launcher uses XDG data
+and config folders ([Linux folders](docs/LINUX.md#folders)). Each game writes its log and any crash report to
+`logs/<game>/` beside its program. The game logger redacts recognised user-folder and absolute-path patterns in
+game logs and text crash reports.
 
 **What goes online.** The port has no crash upload and no telemetry; crash reports stay on your PC. The launcher
 connects to nothing on its own, only when you choose:

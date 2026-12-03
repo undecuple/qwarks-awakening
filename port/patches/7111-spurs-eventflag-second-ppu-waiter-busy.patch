@@ -7,7 +7,7 @@ Problem: the event flag has one PPU wait slot (ctrl.ppuWaitMask / ppuWaitSlotAnd
 guest struct). Real SPURS answers a PPU wait on a flag another PPU thread is blocked on with CELL_SPURS_TASK_ERROR_BUSY
 at once, before it looks at the bits; a wait whose bits are already there never blocks and never takes the slot. RPCS3's
 _cellSpursEventFlagWait does the same (BUSY when ppuWaitMask or ppuPendingRecv is set; ppuWaitMask is set only on the
-blocking path; read 2026-11-19 for behaviour, nothing copied) [src:rpcs3-cellspurs]. Our HLE wait is poll-based and on
+blocking path; read 2026-11-19 for behaviour, nothing copied) [src:rpcs3-cellspurs-eventflag-wait]. Our HLE wait is poll-based and on
 purpose writes no PPU wait slot in the guest struct (so the lifted SPU Set code takes its "no PPU waiter" path), so it
 had no record of a blocked PPU waiter and a second one blocked too. Two completions landing before either waiter runs
 then set the bit once, one waiter consumes it (AUTO clear) and the other sleeps for good, where the title's own code

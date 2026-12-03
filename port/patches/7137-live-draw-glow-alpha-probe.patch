@@ -1,0 +1,78 @@
+R&C patch 7137 (2026-12-02): debug probe for the A4O location-1 prompt glow squares (DIAGNOSTIC, off unless set).
+
+Problem: at save-loc-1 the button prompts show a green/cyan square behind each triangle. Row 7b (2026-12-02, exe
+03d4b482): LD_SKIP_TEX=5121E00 removes the squares, LD_SKIP_TEX=4E97B00 removes the icons; RPCS3 shows a soft ring.
+The glow draw is DXT45 128x128 in main memory, additive SRC_ALPHA/ONE, alpha test GEQUAL 1, so its exported alpha is
+non-zero over the whole quad. Ranked causes: the CONTROL1 alpha
+remap first, then the fragment program's alpha source.
+Change (rsx_live_draw.c get_pso, after the key is computed): LD_GLOW_ALPHA=<file> logs once, for the first draw that
+matches the glow state, the texture's format, mips, wrap, filter, CONTROL0, remap word and the lane alpha maps to,
+the fragment program control and alpha ref, the BC3-decoded level-0 alpha counts (stored and remapped, whole texture and
+corner blocks), and writes that draw's translated pixel shader HLSL to <file>. Nothing changes without the env.
+Workaround: none (diagnostic only). Remove after the cause is fixed.
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -11486,6 +11486,62 @@
+     u64 kl_pre_rs = 0;
+     const u64 key_head = key;   /* R&C patch 7054: the tail's input, for the packed record of a GPU-fetch draw */
+     key = ld_pso_key_tail(key, &xi, packed_payload, &kl_pre_rs);   /* patch 2071: shared with the prewarm */
++
++    /* LD_GLOW_ALPHA=<private HLSL file>: one A4O glow draw, even on a PSO hit. */
++    {
++        static int init, done;
++        static const char* path;
++        if (!init) { path = getenv("LD_GLOW_ALPHA"); init = 1; }
++        if (path && *path && !done && !g_ld_ahead_active &&
++            rs.blend_enable && rs.sf_rgb == 0x302u && rs.df_rgb == 1u && rs.eq_rgb == 0x8006u &&
++            rs.alpha_test_enable && rs.alpha_func == 0x206u && rs.alpha_ref_raw == 1u && rs.alpha_ref_format == 8u) {
++            rsx_dsp_texture t;
++            rsx_dsp_surface sf;
++            rsx_dsp_get_texture(&g.rsx, 0, &t);
++            rsx_dsp_get_surface(&g.rsx, &sf);
++            if (sf.color_offset[0] == 0x880000u && t.enabled && t.location == 1u && t.offset == 0x5121E00u &&
++                t.format == TEX_FMT_DXT45 && t.dimension == 2u && !t.cubemap && t.width == 128u && t.height == 128u) {
++                done = 1;
++                static const u32 lanes[4] = {3, 0, 1, 2};
++                const u32 op = (t.remap >> 8) & 3u, sel = t.remap & 3u;
++                const u32 lane = op == 0 ? 4u : op == 1 ? 5u : lanes[sel];
++                const u8* src = guest_ptr(t.location, t.offset, 32u * 32u * 16u);
++                u32 nonzero[2] = {0}, corner_max[2] = {0};
++                if (src) {
++                    for (u32 by = 0; by < 32; by++) {
++                        for (u32 bx = 0; bx < 32; bx++) {
++                            u8 px[16][4];
++                            kc_bc3_decode(src + (by * 32u + bx) * 16u, px);
++                            const int corner = (bx == 0 || bx == 31) && (by == 0 || by == 31);
++                            for (u32 i = 0; i < 16; i++) {
++                                const u32 mapped = lane < 4 ? px[i][lane] : (lane == 5 ? 255u : 0u);
++                                nonzero[0] += px[i][3] != 0;
++                                nonzero[1] += mapped != 0;
++                                if (corner && px[i][3] > corner_max[0]) corner_max[0] = px[i][3];
++                                if (corner && mapped > corner_max[1]) corner_max[1] = mapped;
++                            }
++                        }
++                    }
++                }
++                fprintf(stderr, "[glow-alpha] f=%u key=%016llx fmt=%02X mips=%u wrap=%08X filter=%08X ctl0=%08X"
++                        " remap=%08X A=%u gamma0=%X used=%04X fpctl=%08X ref=%g"
++                        " resolved=%d L0-nonzero=%u/%u/16384 L0-corner-max=%u/%u\n",
++                        g_ld_frames, (unsigned long long)key, t.format, t.mipmaps, t.wrap, t.filter, t.control0,
++                        t.remap, lane, (u32)(gamma_mask & 15u), rsx_fp_texture_unit_mask(fp_uc, fp_size), fp_ctrl,
++                        (double)g.fp_alpha_ref, src != NULL, nonzero[0], nonzero[1], corner_max[0], corner_max[1]);
++                enum { cap = 256 * 1024 };
++                char* hlsl = (char*)malloc(2 * cap);
++                int vi, fi, saved = 0;
++                if (hlsl) {
++                    ld_xlate(&xi, hlsl, cap, hlsl + cap, cap, &vi, &fi);
++                    FILE* f = fi > 0 ? fopen(path, "wb") : NULL;
++                    if (f) { saved = fputs(hlsl + cap, f) >= 0; if (fclose(f) != 0) saved = 0; }
++                    free(hlsl);
++                }
++                fprintf(stderr, "[glow-alpha] fp-source=%s\n", saved ? "saved" : "unavailable");
++            }
++        }
++    }
+ #if defined(YZ_PERF_PROFILE)
+     ld_profile_note_fp_variants(
+         fp_uc, fp_size, fp_ctrl_key, cube_mask, &rs);

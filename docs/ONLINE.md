@@ -25,8 +25,7 @@ to use it as its online method.
 ### Quick start (for when a game connects)
 
 1. Get a re-psn server address: run your own server from the re-psn repository, or use one a friend runs.
-2. Put the address and an online name in the shared settings file (below), or in the launcher's Online settings once
-   they are there. The name is 3 to 16 letters, digits, `-` or `_`; one player has one name on a server.
+2. Put the address and an online name in the shared settings file (below), or use the launcher's Online settings. The name is 3 to 16 letters, digits, `-` or `_`; one player has one name on a server.
 3. Switch re-psn on. It is off until you do.
 
 Until a game's connection to re-psn is finished, switching it on changes nothing in that game. This page will say which
@@ -47,7 +46,7 @@ game is the first to work, with the date and how it was checked, when one does.
 Player-wide values go in one shared file for every game: `repsn.ini`, in the folder `PS3Recomp` of your Windows
 profile's application data, that is `%APPDATA%\PS3Recomp\repsn.ini`. (A portable install keeps it in a `shared` folder
 beside the program; on Linux it is `$XDG_CONFIG_HOME/ps3recomp/`, by default `.config/ps3recomp/` in the home folder.) It is plain text; the
-launcher and an in-game menu write the same file, and a hand edit works.
+launcher writes this file and you can also edit it by hand. An in-game settings menu is planned.
 
 | Section | Key | Meaning |
 |---|---|---|

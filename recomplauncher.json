@@ -5,7 +5,7 @@
   "inputs": [
     {
       "id": "a4o",
-      "label": "Your own copy of Ratchet & Clank: All 4 One for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "label": "Your own copy of Ratchet & Clank: All 4 One for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf from update 1.03 of your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
       "role": "game",
       "formats": [
         {
@@ -30,7 +30,7 @@
     },
     {
       "id": "ffa",
-      "label": "Your own copy of Ratchet & Clank: Full Frontal Assault for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "label": "Your own copy of Ratchet & Clank: Full Frontal Assault for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf from update 1.05 of your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
       "role": "game",
       "formats": [
         {
@@ -53,7 +53,7 @@
     },
     {
       "id": "nexus",
-      "label": "Your own copy of Ratchet & Clank: Into the Nexus for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "label": "Your own copy of Ratchet & Clank: Into the Nexus for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf from update 1.01 of your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
       "role": "game",
       "formats": [
         {
@@ -76,7 +76,7 @@
     },
     {
       "id": "acit",
-      "label": "Your own copy of Ratchet & Clank Future: A Crack in Time (the US release) for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "label": "Your own copy of Ratchet & Clank Future: A Crack in Time (the US release) for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf from update 1.20 of your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
       "role": "game",
       "formats": [
         {
@@ -112,7 +112,7 @@
     },
     {
       "id": "collection",
-      "label": "Your own copy of the Ratchet & Clank Collection (the US release, one disc for Ratchet & Clank 1, 2 and 3) for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs the decrypted EBOOT.elf made from your copy; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
+      "label": "Your own copy of the Ratchet & Clank Collection (the US release, one disc for Ratchet & Clank 1, 2 and 3) for the PS3: the game's PS3_GAME folder or its disc image (.iso). The port also needs each game's own decrypted program, made from your copy. The disc's EBOOT is the Collection menu; this download includes no game files and no tools for making it. The launcher builds the game on your PC.",
       "role": "game",
       "formats": [
         {

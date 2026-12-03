@@ -2,7 +2,7 @@
 
 | Component | Use | Licence |
 |---|---|---|
-| [ps3recomp](https://github.com/sp00nznet/ps3recomp) | PPU/SPU recompiler and PS3 runtime (submodule `third_party/ps3recomp`, pinned at v0.18.0, commit 4e8f3ca; our changes are the patches in `port/patches/`) | MIT |
+| [ps3recomp](https://github.com/sp00nznet/ps3recomp) | PPU/SPU recompiler and PS3 runtime (submodule `third_party/ps3recomp`, pinned at v0.19.0, commit ae92407b; our changes are the patches in `port/patches/`) | MIT |
 | [RPCS3](https://github.com/RPCS3/rpcs3) | reference for PS3 behaviour and data layouts, read only; no RPCS3 code is included | (GPL-2.0, not used as code) |
 | [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | the optional FSR 1 upscaler, off by default (`upscale = fsr1` in display.ini, or `RSX_UPSCALE=fsr1`): `ffx_a.h` and `ffx_fsr1.h` unmodified at commit a21ffb8, added to the renderer by patch 2145 (from the Killzone 3 series) under `libs/video/fsr1/` with their licence text; Copyright (c) 2021 Advanced Micro Devices, Inc. | MIT |
 | [Russo One](https://github.com/google/fonts/tree/main/ofl/russoone) (Jovanny Lemonad) | the wordmark in `assets/` (banner, social preview); the font itself is not included | SIL OFL 1.1 |
