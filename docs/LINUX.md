@@ -47,8 +47,9 @@ have. Start the launcher with `steam-run` (from `programs.steam.enable`):
 steam-run qwarks-awakening
 ```
 
-Without it the launcher stops at once with "No available video device" (it cannot find the X11 or Wayland
-libraries). The downloaded build tools (llvm-mingw, CMake, Ninja) need `steam-run` around the launcher or nix-ld
+`install.sh` writes the menu entry with `steam-run` in front when it finds `steam-run` on NixOS, so the menu starts
+it the same way. Without `steam-run` the launcher stops at once with "No available video device" (it cannot find the
+X11 or Wayland libraries). The downloaded build tools (llvm-mingw, CMake, Ninja) need `steam-run` around the launcher or nix-ld
 (`programs.nix-ld.enable = true`); when they cannot start, Build says so before it begins.
 
 ## The AppImage

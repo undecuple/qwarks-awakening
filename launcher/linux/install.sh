@@ -110,7 +110,13 @@ install() {
   cp -- "$APP/$APPNAME.png" "$ICON"
   {
     grep -v -e '^Exec=' -e '^Icon=' -e '^TryExec=' -e '^Path=' "$APP/$APPNAME.desktop"
-    printf 'Exec=%s\n' "$(desktop_exec "$APP/$PROGRAM")"
+    # NixOS has no usual Linux folder layout: the launcher starts there through steam-run (docs/LINUX.md), so the
+    # menu entry does the same when steam-run is installed
+    if [[ -e /etc/NIXOS ]] && command -v steam-run >/dev/null 2>&1; then
+      printf 'Exec=%s %s\n' "$(desktop_exec "$(command -v steam-run)")" "$(desktop_exec "$APP/$PROGRAM")"
+    else
+      printf 'Exec=%s\n' "$(desktop_exec "$APP/$PROGRAM")"
+    fi
     printf 'Icon=%s\n' "$APPNAME"
     printf 'X-Qwarks-Awakening-Install=%s\n' "$APP"
   } > "$DESKTOP.tmp"
