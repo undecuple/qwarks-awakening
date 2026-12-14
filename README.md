@@ -101,6 +101,9 @@ listed for one game share one program: their decrypted `EBOOT.elf` files are ide
 which is digital only; an `EBOOT.elf` the launcher does not know gets the warning "Unknown build, may still work". The
 port was tested with one copy of each game; the other regions listed share its program but were not run.
 
+Each game has its own install page in [docs/games](docs/games/README.md): the copies and update the launcher takes,
+which file each program is made from, how long the build took, and what each refusal means.
+
 ### Steps
 
 1. Download `Qwarks-Awakening-<version>-setup-windows-x64.exe` from the
