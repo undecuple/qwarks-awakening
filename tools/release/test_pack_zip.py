@@ -77,6 +77,7 @@ def tree(tmp):
     write(os.path.join(root, "third_party", "imgui", "LICENSE.txt"), "The MIT License (MIT)\n")
     write(os.path.join(root, "tools", "release", "catalog.py"), "print('engine')\n")
     write(os.path.join(root, "tools", "release", "kit.py"), "print('downloader')\n")
+    write(os.path.join(root, "tools", "release", "shortcuts.py"), "print('shortcuts')\n")
     write(os.path.join(root, "data", "titles", "catalog.json"), "{}\n")
     write(os.path.join(root, "data", "titles", "library.example.json"), "{}\n")
     write(os.path.join(root, "data", "titles", "unofficial.json"), "{}\n")
@@ -147,7 +148,7 @@ def main_args(*args):
 
 
 BARE = (names.LAUNCHER_EXE, "SDL3.dll", "README.txt", "fonts/AdwaitaSans-Regular.ttf", "fonts/RussoOne-Regular.ttf",
-        "tools/release/catalog.py", "tools/release/kit.py", "data/titles/catalog.json",
+        "tools/release/catalog.py", "tools/release/kit.py", "tools/release/shortcuts.py", "data/titles/catalog.json",
         "data/titles/library.example.json", "data/titles/unofficial.json", "recomplauncher.json", "licenses/LICENSE.txt", "licenses/SDL3-LICENSE.txt",
         "licenses/SDL3-hidapi-LICENSE.txt", "licenses/SDL3-yuv2rgb-LICENSE.txt",
         "licenses/imgui-LICENSE.txt", "licenses/OFL-adwaita.txt", "licenses/OFL-russo-one.txt",

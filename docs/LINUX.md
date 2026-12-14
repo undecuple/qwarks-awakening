@@ -27,9 +27,13 @@ cd qwarks-awakening-launcher-<version>
 | The launcher, its engine and the build files | `$XDG_DATA_HOME/qwarks-awakening/launcher/` (default `~/.local/share/qwarks-awakening/launcher/`) |
 | A link to start it from a terminal | `~/.local/bin/qwarks-awakening` |
 | The menu entry and its icon | `$XDG_DATA_HOME/applications/qwarks-awakening.desktop`, `$XDG_DATA_HOME/icons/hicolor/256x256/apps/qwarks-awakening.png` |
+| A game's own menu entry, when you add one | `$XDG_DATA_HOME/applications/qwarks-awakening-<game>.desktop` |
 
-Start "Qwark's Awakening" from your applications menu. To update, run the `install.sh` of the newer download: it
-replaces the launcher folder. To remove the launcher, run the installed `install.sh --uninstall` under the same
+Start "Qwark's Awakening" from your applications menu. Once a game is built, **Manage**, then **Add to applications
+menu** gives it an entry of its own that starts it with `--play` (for the Collection, one entry per built game);
+**Remove from applications menu** takes it away, and `install.sh --uninstall` removes the entries of this launcher.
+To update, run the `install.sh` of the newer download: it replaces the launcher folder. To remove the launcher, run
+the installed `install.sh --uninstall` under the same
 data home used for installation. With the default data home, run
 `~/.local/share/qwarks-awakening/launcher/install.sh --uninstall`. With a custom absolute `XDG_DATA_HOME`, use
 `"$XDG_DATA_HOME/qwarks-awakening/launcher/install.sh" --uninstall`. It removes the files above and keeps your library,
@@ -47,9 +51,10 @@ have. Start the launcher with `steam-run` (from `programs.steam.enable`):
 steam-run qwarks-awakening
 ```
 
-`install.sh` writes the menu entry with `steam-run` in front when it finds `steam-run` on NixOS, so the menu starts
-it the same way. Without `steam-run` the launcher stops at once with "No available video device" (it cannot find the
-X11 or Wayland libraries). The downloaded build tools (llvm-mingw, CMake, Ninja) need `steam-run` around the launcher or nix-ld
+`install.sh` writes the menu entry with `steam-run` in front when it finds `steam-run` on NixOS, and a game's own
+entry does the same (`appimage-run` for the AppImage), so the menu starts them the same way. Without `steam-run` the
+launcher stops at once with "No available video device" (it cannot find the X11 or Wayland libraries). The downloaded
+build tools (llvm-mingw, CMake, Ninja) need `steam-run` around the launcher or nix-ld
 (`programs.nix-ld.enable = true`); when they cannot start, Build says so before it begins.
 
 ## The AppImage
@@ -70,7 +75,9 @@ chmod +x qwarks-awakening-launcher-<version>-x86_64.AppImage
 - On NixOS, start it with `appimage-run` (nixpkgs), which runs it in the usual Linux folder layout:
   `appimage-run qwarks-awakening-launcher-<version>-x86_64.AppImage`. Building and playing from the AppImage on NixOS
   have not been tried yet.
-- To update, use the newer AppImage; to remove it, delete the file. There is no menu entry unless you add one.
+- To update, use the newer AppImage; to remove it, delete the file. It has no menu entry of its own; **Manage**, then
+  **Add to applications menu** adds a built game's entry, which starts that AppImage file where it is (remove the
+  entry from the same menu before you move or delete the file).
 - It needs Python 3.10 or newer as `python3`, like the tarball (the engine runs with the system's Python).
 
 *What was run (2026-11-17): the AppImage, made by the release scripts from the release workflow's launcher program,

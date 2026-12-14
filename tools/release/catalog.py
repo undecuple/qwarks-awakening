@@ -2652,12 +2652,15 @@ def _parse_bool(v):
 
 
 LINUX_TOOLS = {"proton": "proton.py", "linux-kit": "linux_kit.py"}   # Linux-only helpers, run as their own programs
+# Helpers for every platform, run as their own programs too (the embeddable Python cannot import them):
+# shortcut add|remove --library F --game ID: a Start-menu / applications-menu entry that plays one built game
+TOOLS = {"shortcut": "shortcuts.py"}
 
 
 def run_linux_tool(name, args):
-    script = os.path.join(HERE, LINUX_TOOLS[name])
+    script = os.path.join(HERE, LINUX_TOOLS.get(name) or TOOLS[name])
     if not os.path.isfile(script):
-        print(f"REASON The launcher is missing {LINUX_TOOLS[name]}. Unpack the download again.",
+        print(f"REASON The launcher is missing {LINUX_TOOLS.get(name) or TOOLS[name]}. Unpack the download again.",
               file=sys.stderr, flush=True)
         return STARTUP_FAILURE
     sys.stdout.flush()
@@ -2672,6 +2675,8 @@ def main(argv=None):
             return BAD_OPTIONS
         rc = run_linux_tool(argv[0], argv[1:])
         return tool_status(rc) if argv[0] == "linux-kit" else rc
+    if argv and argv[0] in TOOLS:
+        return run_linux_tool(argv[0], argv[1:])
     ap = LauncherArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan")

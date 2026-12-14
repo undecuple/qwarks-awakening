@@ -990,6 +990,21 @@ static void PumpJob() {
                                 : std::make_pair(reason.empty() ? std::string("The debug information could not be fetched.") : reason, T->destructive);
     }
 }
+// Per-game menu entries: the engine's `shortcut add|remove` (tools/release/shortcuts.py) writes a Start-menu shortcut
+// (Windows) or an applications-menu entry (Linux) that starts `<launcher> --play <id>`; a Collection gets one per built
+// game inside it. Nothing of a game is read or copied.
+#ifdef _WIN32
+static const char* kShortcutAdd = "Add to Start menu";
+static const char* kShortcutRemove = "Remove from Start menu";
+static const char* kShortcutAdded = "Added to the Start menu";
+#else
+static const char* kShortcutAdd = "Add to applications menu";
+static const char* kShortcutRemove = "Remove from applications menu";
+static const char* kShortcutAdded = "Added to the applications menu";
+#endif
+static bool AnyBuilt(const Game& g) {
+    return g.hasBuild || std::any_of(g.children.begin(), g.children.end(), [](const Game& c) { return c.hasBuild; });
+}
 static bool EngineBusy() { return A.eng.busy.load(); }
 static void RunEngine(const std::string& key, const std::vector<std::string>& args) {
     if (A.eng.busy.exchange(true)) { Say("The engine is still working on the last change"); return; }
@@ -1140,6 +1155,14 @@ static void PumpEngine() {
     }
     if (key.compare(0, 3, "lk|") == 0) {  // Linux: the build tools
         if (!(rc == 0 && ParseTools(out))) { A.lx.toolsLoaded = true; A.lx.toolsError = "The build tools' state could not be read."; }
+        return;
+    }
+    if (key.compare(0, 4, "sca|") == 0 || key.compare(0, 4, "scr|") == 0) {   // Manage > per-game menu entry (shortcuts.py)
+        bool added = key[2] == 'a';
+        std::string r = LastLine(out, "REASON ");
+        if (rc != 0) Say(r.empty() ? EngineError(rc, std::move(out)) : r);
+        else if (LastLine(out, "OK ") == "none") Say("There was no menu entry to remove");
+        else Say(added ? kShortcutAdded : "Removed from the menu");
         return;
     }
     bool addKey = !A.addGame.empty() && key.compare(0, 2 + A.addGame.size() + 1, "g|" + A.addGame + "|") == 0;
@@ -1644,6 +1667,10 @@ static void ManageMenu(Game& g, int idx) {
         ImGui::BeginDisabled(); item("Open saves (not available)"); ImGui::EndDisabled();
         if (item("Change game files")) { if (g.state == State::NotPorted) Say("Not ported yet: nothing to change"); else { A.sel = idx; GoPage(App::ScFiles); } }
         if (item("Build log")) { A.sel = idx; GoPage(App::ScDetails); }
+        ImGui::BeginDisabled(!AnyBuilt(g));
+        if (item(kShortcutAdd)) RunEngine("sca|" + g.id, {"shortcut", "add", "--library", A.libPath, "--game", g.id});
+        ImGui::EndDisabled();
+        if (item(kShortcutRemove)) RunEngine("scr|" + g.id, {"shortcut", "remove", "--library", A.libPath, "--game", g.id});
         ImGui::BeginDisabled(); item("Remove build (not available)"); ImGui::EndDisabled();
         ImGui::PopFont();
         ImGui::EndPopup();

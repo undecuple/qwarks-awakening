@@ -184,6 +184,9 @@ Type: files; Name: "{app}\launcher.exe.debug"
 Type: files; Name: "{app}\.build.lock"
 Type: filesandordirs; Name: "{app}\.kit-staging"
 Type: filesandordirs; Name: "{app}\.kit-download"
+; the per-game Start-menu entries the launcher adds on request (Manage > Add to Start menu, tools/release/shortcuts.py):
+; they start this launcher, so they go with it; Inno then removes the emptied folder
+Type: files; Name: "{group}\*.lnk"
 
 [Code]
 // Install folder rules, adapted from kz3.iss. The uninstaller removes whole payload folders ({app}\tools, ...), so the

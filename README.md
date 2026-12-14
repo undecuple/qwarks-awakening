@@ -113,7 +113,8 @@ port was tested with one copy of each game; the other regions listed share its p
 4. Click Finish with "Start Qwark's Awakening" ticked. The launcher opens. On its first start it looks for your
    games in RPCS3's usual folders, reading only, and writes `library.json` in the install folder.
 5. Pick a game and click Build. If a game is missing, add its folder under Settings, Locations. The build takes
-   a while. When it ends, the launcher says "Finished: ... is built and ready to play." Click **Play**.
+   a while. When it ends, the launcher says "Finished: ... is built and ready to play." Click **Play**. To start a
+   built game from the Start menu next time, choose **Manage**, then **Add to Start menu**.
 
 Portable (no install): each launcher release also has two zips. The full build zip holds the same files as the
 setup. The launcher zip holds only the launcher; it asks before it downloads the build kit on your first Build. Unpack
@@ -121,7 +122,8 @@ the whole folder, then start `Qwarks-Awakening-launcher.exe`. `SHA256SUMS` on th
 every file.
 
 Linux: download `qwarks-awakening-launcher-<version>-linux-x86_64.tar.gz` from the same release, unpack it and run
-`./install.sh` in its folder. It installs the launcher for your user (no administrator rights) with a menu entry;
+`./install.sh` in its folder. It installs the launcher for your user (no administrator rights) with a menu entry
+(**Manage**, then **Add to applications menu** adds a built game's own entry);
 `install.sh --uninstall` removes it again. Or take `qwarks-awakening-launcher-<version>-x86_64.AppImage`, the same
 launcher in one file that runs where you keep it: `chmod +x` it and start it (on NixOS: `appimage-run`).
 [docs/LINUX.md](docs/LINUX.md) has the details and the Proton choice.

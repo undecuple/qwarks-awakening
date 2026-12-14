@@ -14,7 +14,7 @@ The tarball (names.linux_tar_name(version), every entry under names.linux_tar_to
   qwarks-awakening.desktop, .png      the menu entry template (launcher/) and its icon (the 256 px image of
                                       installer/art/rc-launcher.ico)
   fonts/*.ttf                         launcher/fonts
-  tools/release/catalog.py, kit.py, proton.py, linux_kit.py, fetch_toolchain.py, toolchain.json
+  tools/release/catalog.py, kit.py, proton.py, linux_kit.py, fetch_toolchain.py, toolchain.json, shortcuts.py
   tools/release/game-wait.exe         observes a Windows game process during direct play
                                       the engine: library and settings, the opt-in release check, Play through Proton,
                                       the Linux build tools; run with the system's python3
@@ -64,7 +64,7 @@ INTERP = b"/lib64/ld-linux-x86-64.so.2"
 # The C library's own parts (glibc 2.34+ merged libpthread, libdl and librt into libc; older names stay allowed)
 ALLOWED_NEEDED = {"libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1", "ld-linux-x86-64.so.2"}
 GLIBC_MAX = "2.35"
-ENGINE = ("catalog.py", "kit.py", "proton.py", "linux_kit.py", "fetch_toolchain.py", "toolchain.json")
+ENGINE = ("catalog.py", "kit.py", "proton.py", "linux_kit.py", "fetch_toolchain.py", "toolchain.json", "shortcuts.py")
 ICON_SIZE = 256
 # --sdl3-licenses DIR (build_launcher_linux.sh OUTDIR/licenses): SDL's own text and the parts of its source it links in
 SDL3_LICENSES = {"SDL3-LICENSE.txt": ("Sam Lantinga", "provided 'as-is'"),

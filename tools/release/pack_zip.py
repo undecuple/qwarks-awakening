@@ -23,6 +23,7 @@ The bare launcher zip (names.launcher_zip_name(version), every entry under names
   python/                                 the Python embeddable package (--python, as python.org ships it); the
                                           launcher runs <exe dir>/python/pythonw.exe <exe dir>/tools/release/catalog.py
   tools/release/catalog.py, kit.py        the setup engine (offline) and the one module that downloads (on request)
+  tools/release/shortcuts.py              per-game Start-menu entries (Manage > Add to Start menu; nothing downloaded)
   data/titles/catalog.json                the games list catalog.py reads (../../data/titles from it)
   data/titles/library.example.json        a made-up library to look at the screens
   data/titles/unofficial.json             the other projects' games the opt-in Unofficial group lists (launch only)
@@ -200,7 +201,7 @@ SHA-256 sums of the release files are in SHA256SUMS on the release page.
 
 # The tracked repo files the launcher zip carries at the same path (the setup engine and the data it reads).
 # test_kit_inputs.py checks that the public export takes each one (0.4.1's first candidate left out unofficial.json).
-REPO_FILES = ("tools/release/catalog.py", "tools/release/kit.py", "data/titles/catalog.json",
+REPO_FILES = ("tools/release/catalog.py", "tools/release/kit.py", "tools/release/shortcuts.py", "data/titles/catalog.json",
               "data/titles/library.example.json", "data/titles/unofficial.json")
 
 

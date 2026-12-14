@@ -12,6 +12,8 @@
 #   ~/.local/bin/qwarks-awakening                                 a link to the launcher, to start it from a terminal
 #   $XDG_DATA_HOME/applications/qwarks-awakening.desktop          the menu entry
 #   $XDG_DATA_HOME/icons/hicolor/256x256/apps/qwarks-awakening.png  its icon
+#   $XDG_DATA_HOME/applications/qwarks-awakening-<game>.desktop   per-game entries the launcher adds on request
+#                                                                 (removed by --uninstall when they start this launcher)
 # The launcher keeps your library and games in $XDG_DATA_HOME/qwarks-awakening/ and its settings in
 # $XDG_CONFIG_HOME/qwarks-awakening/; neither is touched by this script.
 #
@@ -65,6 +67,15 @@ uninstall() {
   if [[ -f "$DESKTOP" ]] && grep -qxF "X-Qwarks-Awakening-Install=$APP" "$DESKTOP"; then
     rm -f "$DESKTOP"; say "Removed $DESKTOP"
   fi
+  # the per-game entries the launcher made (Manage > Add to applications menu, tools/release/shortcuts.py) that start
+  # this launcher: they would start nothing once it is gone
+  local entry
+  for entry in "$DATA/applications/$APPNAME"-*.desktop; do
+    [[ -f "$entry" ]] || continue
+    if grep -q '^X-Qwarks-Awakening-Game=' "$entry" && grep -qxF "X-Qwarks-Awakening-Install=$APP" "$entry"; then
+      rm -f "$entry"; say "Removed $entry"
+    fi
+  done
   if [[ -f "$ICON" && -f "$APP/$APPNAME.png" ]] && cmp -s "$ICON" "$APP/$APPNAME.png"; then
     rm -f "$ICON"; say "Removed $ICON"
   fi
