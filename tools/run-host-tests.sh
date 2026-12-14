@@ -8,7 +8,7 @@
 # Needs work/ps3recomp-patched (a missing tree is a FAIL for every test that links it, never a silent pass).
 # -v prints the output of failed tests. RC_HOST_TESTS_LOGDIR=DIR keeps every test's full output there.
 # SKIP = the test printed SKIP and exited 0 with no PASS line (a test that cannot run here). With RC_HOST_TESTS_STRICT=1
-# (CI) ANY line starting with SKIP (also indented / [SKIP]) is a FAIL, so a green CI run never means "tested nothing", except
+# (CI) ANY line starting with SKIP (also indented / [SKIP] / after a [tag] prefix) is a FAIL, so a green CI run never means "tested nothing", except
 # for tests named in a `#:allow-skip PATH reason` line of the list (a known partial skip, with its reason; the ok line
 # then names the SKIP), and a test that exits 0 without a pass line (PASS_RE below) is a FAIL too. A partial SKIP
 # (SKIP lines next to a PASS line) is shown on the ok line in every mode. tools/test_run_host_tests.py tests these rules.
@@ -66,7 +66,9 @@ while IFS= read -r t; do
   dt=$((SECONDS - t0))
   note=""; why=""
   if (( rc == 0 )); then
-    skipl="$(grep -m1 -E '^[[:space:]]*\[?SKIP' "$log" | sed 's/^[[:space:]]*//' | cut -c1-110)"
+    # a SKIP line: "SKIP ...", "[SKIP] ...", indented, or after one "[tag] " prefix ("[test_gcm_r137] SKIP: ...", which the
+    # old pattern missed, so that test was ok while it tested nothing; tools review 2026-12-07)
+    skipl="$(grep -m1 -E '^[[:space:]]*(\[[^]]*\][[:space:]]+)?\[?SKIP' "$log" | sed 's/^[[:space:]]*//' | cut -c1-110)"
     if [[ -n "$skipl" ]]; then
       # the tests' own pass lines: "PASS", "[PASS] x", "[run_x_test] PASS", "test_x: PASS" (at line start only), "ok", "[ok]"
       if grep -qE '^(PASS|ok|\[ok\]|\[PASS\]|\[[A-Za-z0-9_]+\] PASS|[A-Za-z0-9_]+: PASS)' "$log"; then st=ok; note="; partial SKIP: $skipl"; else st=SKIP; fi

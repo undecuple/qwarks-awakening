@@ -1,0 +1,455 @@
+R&C patch 7146 (2026-12-09, diagnostic, default off): name the writer of a vertex span 7145 reuses after it changed
+(LD_VG_SPAN_DIAG=1, effective only with LD_VG_SPAN_REUSE=2).
+
+Problem: 7145's verify run (rc2-span2-1209, exe 668098cc) found 137 reused spans whose ring bytes differed from the guest
+bytes in the first RC2 level0 flyover window (frame 16274), although no method 7144/7145 forget on (ld_vgr_method) came
+between the upload and the reuse, and the walker pass did not change. Which writer rewrites them is not known.
+Change: live draw's ld_td_mark is the one sink of every tracked guest write (SPU DMA puts through spu_dma.h's guest write
+hook, host file reads, PPU stores into pages with the store NOTE bit, NV0039, NV3089, NV308A, surface write-backs). With
+the diagnostic on it also records each write in a ring of the last 4096 (rsx_vg_span_diag.h: location, offset, size,
+writer kind = the 2081 tag, host thread, SPURS SPU number, the walker's span-reuse draw counter; a thread's adjacent
+writes extend its last record, so byte-wise PPU stores of one array take one record). Per index way the walker keeps a
+host copy of the guest bytes a fresh span took (right after the ring copy), the write-ring head before that copy, the
+draw counter and g_gcm_get_publish (new, cellGcmSys.c: JUMPs taken inside a pass, where the walker publishes `get` to the
+guest without a method). On each verify mismatch it compares guest now, ring now and that copy and scans the write ring
+for writes since the upload that overlap the changed bytes; verdict ring-changed (guest unchanged: a renderer bug),
+tracked-writer, unknown-writer (no tracked write; the ring kept every record) or ring-lapped. Fresh spans' pages get the
+PPU store NOTE bit (new cellGcm_ppu_note_ea_span), so PPU stores into IO-mapped main memory are tracked in the
+diagnostic run (local memory has it since 2082); the PPU notes are tagged ppu-store when LD_VG_SPAN_DIAG is set.
+Untracked writers (no record possible): _sys_memcpy/_sys_memset HLE (RC2 imports neither), raw-SPU DMA (spu_raw.c),
+SPU SDCRZ, PPU stores into IO pages before the span's upload set their bit. A lifted store's note tests only its first
+byte's page.
+Lines: [vg-span-diag] #N frame=F span ea=0x.. bytes=B in entry ea=0x..+0x.. (B) diff=+0x..+0x.. (n B)
+draws-since-index=D get-publishes-since=G frames-since=F guest-changed=yes|no ring-changed=yes|no verdict=V writes=W,
+then up to 4 "  write KIND locL off=0x.. ea=0x..+0x.. (n merged) draws +a..+b from the index, thread T, spu S" (the first 64
+mismatches, then every 1000th); every 60 frames a summary (mismatches per verdict, mismatch writers per kind, fresh
+spans in local/main memory, NOTE pages set, tracked writes per frame per kind, ring head).
+Cost off: one load and a not-taken branch in ld_td_mark and the span-reuse draw path; on: a ring record per tracked
+write, a host copy per fresh span (mode 2 already reads the upload heap back).
+Host test: port/rc/tests/run_vg_span_diag_test.sh. Not run in the game.
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -4217,10 +4217,36 @@
+     return on;
+ }
+ 
++/* R&C patch 7146 (diagnostic, default off): LD_VG_SPAN_DIAG=1 with LD_VG_SPAN_REUSE=2 records every tracked guest write
++ * (this function is the one sink of all of them: SPU DMA puts, host file reads, PPU stores into NOTE pages, NV0039,
++ * NV3089, NV308A, surface write-backs) in a ring of the last RSX_VGSD_RING, with the writer kind (t_ld_ws), the thread,
++ * the SPURS SPU number and the walker's span-reuse draw counter, so a 7145 verify mismatch can name the write that
++ * changed the span (rsx_vg_span_diag.h; the analysis is ld_vgsd_mismatch). g_vgsd_on is set once by ld_vgs_mode on the
++ * walker; 0 = one load and a not-taken branch here. */
++#include "rsx_vg_span_diag.h"
++static volatile int g_vgsd_on;
++static rsx_vgsd_ring g_vgsd_ring;
++static volatile u32 g_vgsd_draw;                     /* walker: span-reuse draws committed (ld_vgs_commit) */
++static volatile long long g_vgsd_wr_n[RSX_VGSD_KINDS], g_vgsd_wr_b[RSX_VGSD_KINDS];   /* writes per kind since the line */
++static __thread u32 t_vgsd_last, t_vgsd_tid;
++static volatile LONG g_vgsd_tids;
++extern int spu_gcmwin_spurs_spu(void) __attribute__((weak));   /* spu_coherency.c (R&C 7128): -1 outside a SPURS run */
++static void ld_vgsd_note_write(u32 location, u32 offset, u32 size)
++{
++    if (!t_vgsd_tid) t_vgsd_tid = (u32)InterlockedIncrement(&g_vgsd_tids);
++    const u32 k = t_ld_ws < RSX_VGSD_KINDS ? t_ld_ws : 0u;
++    __atomic_add_fetch(&g_vgsd_wr_n[k], 1, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&g_vgsd_wr_b[k], (long long)size, __ATOMIC_RELAXED);
++    rsx_vgsd_record(&g_vgsd_ring, &t_vgsd_last, location, offset, size, k,
++                    spu_gcmwin_spurs_spu ? spu_gcmwin_spurs_spu() : -1, t_vgsd_tid,
++                    __atomic_load_n(&g_vgsd_draw, __ATOMIC_RELAXED));
++}
++
+ /* Any thread. Marks the 64 KB pages of [offset, offset+size) in `location`. */
+ static void ld_td_mark(u32 location, u32 offset, u32 size)
+ {
+     if (location > 1u || !size) return;
++    if (g_vgsd_on) ld_vgsd_note_write(location, offset, size);   /* R&C patch 7146 diagnostic */
+     const u64 end = (u64)offset + size - 1u;
+     const u32 p0 = offset >> 16, p1 = (u32)(end > 0xFFFFFFFFull ? 0xFFFFFFFFull : end) >> 16;
+     if (ld_sf_mode()) ld_sf_stamp(g_ld_sf_pg[location], offset, size, (u32)InterlockedIncrement(&g_ld_sf_seq));   /* patch 2137 */
+@@ -12085,8 +12111,145 @@
+             fprintf(stderr, "[vg-span] LD_VG_SPAN_REUSE=%s: %s\n", e,
+                     g_vgs.mode == 1 ? "on" : g_vgs.mode == 2 ? "on, verify every reused span" :
+                     g_vgs.mode == 3 ? "count only (blocks as before)" : "off (1, 2 or 3)");
++        const char* d = getenv("LD_VG_SPAN_DIAG");   /* R&C patch 7146 */
++        if (d && *d && *d != '0') {
++            if (g_vgs.mode == 2) __atomic_store_n(&g_vgsd_on, 1, __ATOMIC_RELEASE);
++            fprintf(stderr, "[vg-span-diag] LD_VG_SPAN_DIAG=%s: %s\n", d, g_vgs.mode == 2
++                    ? "on: tracked guest writes go into a ring of 4096, every verify mismatch is analysed (patch 7146)"
++                    : "ignored (needs LD_VG_SPAN_REUSE=2)");
++        }
+     }
+     return g_vgs.mode;
++}
++/* R&C patch 7146 (diagnostic, LD_VG_SPAN_DIAG=1 with LD_VG_SPAN_REUSE=2): per index way, a host copy of the guest bytes
++ * a fresh span took at its upload (taken right after the ring copy, from the same guest bytes), the write-ring head
++ * before that copy, the span-reuse draw counter and the walker's mid-pass GET publications (g_gcm_get_publish) at the
++ * index. On a verify mismatch ld_vgsd_mismatch compares guest now, ring now and that copy and scans the write ring.
++ * Each fresh span's pages get the PPU store NOTE bit (cellGcm_ppu_note_ea_span), so PPU stores into IO-mapped main
++ * memory reach ld_td_mark too (local memory has it already, patch 2082). Side effect, diagnostic runs only: PPU stores
++ * into those pages also mark the texture page bitmap (patch 2033), which only re-hashes more. */
++extern volatile unsigned g_gcm_get_publish;   /* cellGcmSys.c (R&C 7146) */
++extern int cellGcm_ppu_note_ea_span(u32 ea, u32 size) __attribute__((weak));   /* cellGcmSys.c (R&C 7146) */
++extern uint8_t* vm_base;
++typedef struct ld_vgsd_snap { u8* b; u32 cap, bytes, head, draw, getpub, frame; uintptr_t src; } ld_vgsd_snap;
++static struct {
++    ld_vgsd_snap way[RSX_VGS_WAYS];
++    ld_vgsd_snap stage[RSX_DSP_NUM_VERTEX_ATTR];   /* this draw's fresh spans (ld_vgs_write), moved to ways at commit */
++    unsigned long long mism, mism_total, verdict[RSX_VGSD_V_N], writer[RSX_VGSD_KINDS], note_pages, ea_local, ea_main;
++} g_vgsd;
++static void ld_vgsd_take(ld_vgsd_snap* s, const u8* src, u32 bytes)
++{
++    if (s->cap < bytes) {
++        u8* n = (u8*)realloc(s->b, bytes);
++        if (!n) { s->bytes = 0; return; }
++        s->b = n; s->cap = bytes;
++    }
++    memcpy(s->b, src, bytes);
++    s->bytes = bytes; s->src = (uintptr_t)src;
++}
++static const uint8_t* ld_vgsd_host(void* user, uint32_t loc, uint32_t off) { (void)user; return guest_ptr(loc, off, 1u); }
++static u32 ld_vgsd_ea(const void* p) { return vm_base ? (u32)((const u8*)p - vm_base) : 0u; }
++/* Walker, from ld_vgs_plan: the draw's spans that failed the verify (contained in index way w, ring bytes != guest). */
++static void ld_vgsd_mismatch(void)
++{
++    const rsx_vgs_index* x = &g_vgs.x;
++    for (u32 i = 0; i < dc.vg_d.n_span; i++) {
++        const rsx_vg_span* sp = &dc.vg_d.span[i];
++        if (!g_vgs.l.fresh[i]) continue;   /* reused: its ring bytes matched */
++        const uintptr_t s = (uintptr_t)sp->src;
++        u32 w = RSX_VGS_WAYS;
++        for (u32 k = 0; k < x->n; k++) {   /* rsx_vgs_find's first match */
++            const rsx_vgs_entry* en = &x->e[k];
++            if (s >= en->src && s - en->src <= en->bytes && sp->bytes <= en->bytes - (u32)(s - en->src)) { w = k; break; }
++        }
++        if (w == RSX_VGS_WAYS) continue;   /* not contained: fresh anyway */
++        const rsx_vgs_entry* en = &x->e[w];
++        const u32 in = (u32)(s - en->src);
++        const u8* ring = g.vb_mapped + en->off + in;
++        u32 f = 0, l = 0;
++        const u32 nd = rsx_vgsd_diff(ring, sp->src, sp->bytes, &f, &l);
++        if (!nd) continue;   /* the bytes match (a later span of the draw was the bad one) */
++        const ld_vgsd_snap* sn = &g_vgsd.way[w];
++        const int have = sn->bytes == en->bytes && sn->src == en->src;
++        u32 gf = 0, gl = 0, rf = 0, rl = 0;
++        const u32 gd = have ? rsx_vgsd_diff(sn->b + in, sp->src, sp->bytes, &gf, &gl) : 1u;
++        const u32 rd = have ? rsx_vgsd_diff(sn->b + in, ring, sp->bytes, &rf, &rl) : 0u;
++        if (have && !gd) { gf = f; gl = l; }
++        else if (!have) { gf = f; gl = l; }
++        rsx_vgsd_rec rec[4];
++        int lost = 0;
++        const u32 nw = have ? rsx_vgsd_scan(&g_vgsd_ring, sn->head, sp->src + gf, sp->src + gl + 1u, ld_vgsd_host, NULL,
++                                            rec, 4u, &lost) : 0u;
++        const int v = have ? rsx_vgsd_verdict(gd != 0, nw, lost) : RSX_VGSD_V_LOST;
++        g_vgsd.mism++; g_vgsd.mism_total++; g_vgsd.verdict[v]++;
++        for (u32 j = 0, seen = 0; j < (nw < 4u ? nw : 4u); j++)
++            if (!(seen & (1u << rec[j].kind))) { seen |= 1u << rec[j].kind; g_vgsd.writer[rec[j].kind]++; }
++        if (g_vgsd.mism_total > 64u && g_vgsd.mism_total % 1000u) continue;   /* the first 64, then every 1000th */
++        fprintf(stderr, "[vg-span-diag] #%llu frame=%u span ea=0x%08X bytes=%u in entry ea=0x%08X+0x%X (%u B) diff=+0x%X..+0x%X"
++                        " (%u B) draws-since-index=%u get-publishes-since=%u frames-since=%u guest-changed=%s ring-changed=%s"
++                        " verdict=%s writes=%u%s\n",
++                g_vgsd.mism_total, g_ld_frames, ld_vgsd_ea(sp->src), sp->bytes, ld_vgsd_ea((const u8*)en->src), in, en->bytes, f, l,
++                nd, have ? g_vgsd_draw - sn->draw : 0u, have ? g_gcm_get_publish - sn->getpub : 0u,
++                have ? g_ld_frames - sn->frame : 0u, !have ? "?" : gd ? "yes" : "no",
++                !have ? "?" : rd ? "yes" : "no", rsx_vgsd_verdict_name[v], nw,
++                lost ? " (ring lapped since the upload)" : "");
++        for (u32 j = 0; j < (nw < 4u ? nw : 4u); j++) {
++            const u8* a = ld_vgsd_host(NULL, rec[j].loc, rec[j].off);
++            fprintf(stderr, "[vg-span-diag]   write %s loc%u off=0x%08X ea=0x%08X+0x%X (%u merged) draws %+d..%+d from"
++                            " the index, thread %u, spu %d\n",
++                    g_ld_ws_name[rec[j].kind < LD_WS_N ? rec[j].kind : 0u], rec[j].loc, rec[j].off,
++                    a ? ld_vgsd_ea(a) : 0u, rec[j].size, rec[j].n, (int)(rec[j].draw0 - sn->draw),
++                    (int)(rec[j].draw1 - sn->draw), rec[j].tid, rec[j].spu);
++        }
++    }
++}
++/* Walker, from ld_vgs_write: copy this draw's fresh spans' guest bytes (right after the ring copy). */
++static void ld_vgsd_stage(u32 head)
++{
++    for (u32 i = 0; i < dc.vg_d.n_span; i++) {
++        if (!g_vgs.l.fresh[i]) continue;
++        ld_vgsd_snap* s = &g_vgsd.stage[i];
++        ld_vgsd_take(s, dc.vg_d.span[i].src, dc.vg_d.span[i].bytes);
++        s->head = head; s->draw = g_vgsd_draw; s->getpub = g_gcm_get_publish; s->frame = g_ld_frames;
++    }
++}
++/* Walker, from ld_vgs_commit before rsx_vgs_commit: the staged copies move to the ways rsx_vgs_add will use. */
++static void ld_vgsd_commit(void)
++{
++    u32 n = g_vgs.x.n, nx = g_vgs.x.next;
++    for (u32 i = 0; i < dc.vg_d.n_span; i++) {
++        if (!g_vgs.l.fresh[i]) continue;
++        u32 w;
++        if (n < RSX_VGS_WAYS) w = n++;
++        else { w = nx; nx = (nx + 1u) % RSX_VGS_WAYS; }
++        const ld_vgsd_snap t = g_vgsd.way[w];
++        g_vgsd.way[w] = g_vgsd.stage[i];
++        g_vgsd.stage[i] = t;   /* keep the buffer for reuse */
++        g_vgsd.stage[i].bytes = 0;
++        const u32 ea = ld_vgsd_ea(dc.vg_d.span[i].src);
++        if (ea >= 0xC0000000u) g_vgsd.ea_local++; else g_vgsd.ea_main++;   /* ASSUMPTION: local memory is mapped at 0xC0000000 */
++        if (cellGcm_ppu_note_ea_span) g_vgsd.note_pages += (u32)cellGcm_ppu_note_ea_span(ea, dc.vg_d.span[i].bytes);
++    }
++}
++static void ld_vgsd_frame(double n)
++{
++    char wr[512]; int o = 0;
++    for (u32 k = 0; k < LD_WS_N && o < (int)sizeof wr - 64; k++) {
++        const long long c = __atomic_exchange_n(&g_vgsd_wr_n[k], 0, __ATOMIC_RELAXED);
++        const long long b = __atomic_exchange_n(&g_vgsd_wr_b[k], 0, __ATOMIC_RELAXED);
++        if (c) o += snprintf(wr + o, sizeof wr - (size_t)o, " %s=%.0f/%.1fKB", g_ld_ws_name[k], c / n, b / n / 1024.0);
++    }
++    char mw[256]; int m = 0;
++    for (u32 k = 0; k < LD_WS_N && m < (int)sizeof mw - 32; k++)
++        if (g_vgsd.writer[k]) m += snprintf(mw + m, sizeof mw - (size_t)m, " %s=%llu", g_ld_ws_name[k], g_vgsd.writer[k]);
++    fprintf(stderr, "[vg-span-diag] frame=%u last %.0f frames: mismatches=%llu ring-changed=%llu tracked-writer=%llu"
++                    " unknown-writer=%llu ring-lapped=%llu; mismatch writers:%s; fresh spans local=%llu main=%llu, PPU note"
++                    " pages set=%llu; tracked writes per frame:%s; write ring head=%u\n",
++            g_ld_frames, n, g_vgsd.mism, g_vgsd.verdict[RSX_VGSD_V_RING], g_vgsd.verdict[RSX_VGSD_V_TRACKED],
++            g_vgsd.verdict[RSX_VGSD_V_UNKNOWN], g_vgsd.verdict[RSX_VGSD_V_LOST], m ? mw : " none", g_vgsd.ea_local,
++            g_vgsd.ea_main, g_vgsd.note_pages, o ? wr : " none", rsx_vgsd_head(&g_vgsd_ring));
++    g_vgsd.mism = 0; g_vgsd.ea_local = g_vgsd.ea_main = g_vgsd.note_pages = 0;
++    memset(g_vgsd.verdict, 0, sizeof g_vgsd.verdict); memset(g_vgsd.writer, 0, sizeof g_vgsd.writer);
+ }
+ static int ld_vgr_mode(void)
+ {
+@@ -12185,6 +12348,7 @@
+                        g_vgs.slab_used < LD_VGS_SLAB_SLOTS);
+     /* a new slab lies above every indexed span, so its tables cannot reach them: nothing reused (cleared at commit) */
+     rsx_vgs_place(&dc.vg_d, g_vgs.new_slab ? NULL : &g_vgs.x, mode == 2 ? g.vb_mapped : NULL, &g_vgs.l);
++    if (g_vgsd_on && mode == 2 && g_vgs.l.verify_bad && !g_vgs.new_slab) ld_vgsd_mismatch();   /* R&C 7146 diagnostic */
+     if (mode == 3) return dc.vg_d.block_bytes;
+     return (g_vgs.new_slab ? (u64)LD_VGS_SLAB_BYTES : 0u) + g_vgs.l.fresh_bytes;
+ }
+@@ -12194,7 +12358,9 @@
+ {
+     if (g_vgs.new_slab) { g_vgs.slab_at = at; g_vgs.tab = at; g_vgs.fresh_off = at + LD_VGS_SLAB_BYTES; }
+     else { g_vgs.tab = g_vgs.slab_off + g_vgs.slab_used * RSX_VG_TABLE_BYTES; g_vgs.fresh_off = at; }
++    const u32 vgsd_head = g_vgsd_on ? rsx_vgsd_head(&g_vgsd_ring) : 0u;   /* R&C 7146: writes from here on */
+     rsx_vgs_write(&dc.vg_d, &g_vgs.l, g.vb_mapped, g_vgs.tab, g_vgs.fresh_off);
++    if (g_vgsd_on) ld_vgsd_stage(vgsd_head);   /* R&C 7146: the guest bytes the fresh spans just took */
+     return g.vb_mapped + g_vgs.tab;
+ }
+ /* After the draw committed its ring bytes: take the slot (open the slab) and index the fresh spans. */
+@@ -12211,7 +12377,9 @@
+         fprintf(stderr, "[vg-span] verify: frame %u %u reused span(s) differ from the guest bytes: copied fresh\n",
+                 g_ld_frames, g_vgs.l.verify_bad);
+     g_vgs.slab_used++;
++    if (g_vgsd_on && mode == 2) ld_vgsd_commit();   /* R&C 7146: the staged copies follow their spans into the index */
+     rsx_vgs_commit(&g_vgs.x, &dc.vg_d, &g_vgs.l, mode == 3 ? 0u : g_vgs.fresh_off);
++    if (g_vgsd_on) __atomic_store_n(&g_vgsd_draw, g_vgsd_draw + 1u, __ATOMIC_RELAXED);   /* R&C 7146 */
+     g_vgs.draws++; g_vgs.spans += dc.vg_d.n_span; g_vgs.contained += g_vgs.l.n_reused;
+     g_vgs.contained_bytes += g_vgs.l.reused_bytes; g_vgs.verify_bad += g_vgs.l.verify_bad;
+     g_vgs.block_bytes += dc.vg_d.block_bytes;
+@@ -12222,6 +12390,7 @@
+     if (g_vgs.mode <= 0) return;
+     if (++g_vgs.frames < 60) return;
+     const double n = (double)g_vgs.frames;
++    if (g_vgsd_on) ld_vgsd_frame(n);   /* R&C patch 7146 */
+     fprintf(stderr, "[vg-span] frame=%u mode=%d per-frame: block draws=%.1f spans=%.1f contained=%.1f (%.1fKB)"
+                     " copied-without=%.1fKB copied-with=%.1fKB (%s) slabs=%.2f forget-by-method=%.1f"
+                     " forget-lap-pass-slot-slab=%.1f verify-bad=%llu\n",
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2307,6 +2307,10 @@
+  * threads may have written guest memory the walk reads; live draw forgets kept GPU-fetch blocks when it moves
+  * (LD_VG_REUSE). Walker thread only. */
+ volatile unsigned g_gcm_walk_pass;
++/* R&C patch 7146 (diagnostic counter): JUMPs taken inside a pass, where the walker publishes `get` to the guest without
++ * a method (gcm_rsx_process_fifo_unlocked). Live draw's LD_VG_SPAN_DIAG logs how many came between a vertex span's
++ * upload and a reuse that found it rewritten. Walker thread only. */
++volatile unsigned g_gcm_get_publish;
+ static int gcm_park_wake_wait(u32 park_io)
+ {
+     static int s_ms = -1;
+@@ -3958,7 +3962,10 @@
+                * The end of the pass, where get is otherwise published, can
+                * come tens of milliseconds later. GCM_GET_EQ_PUT keeps its
+                * own value. */
+-              if (!gcm_get_eq_put()) vm_write32(GCM_CONTROL_GUEST_ADDR + 4, tgt); }
++              if (!gcm_get_eq_put()) {
++                  vm_write32(GCM_CONTROL_GUEST_ADDR + 4, tgt);
++                  g_gcm_get_publish++;   /* R&C patch 7146: a guest polling get may reuse what the walker left */
++              } }
+             continue;
+         }
+         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
+@@ -5549,7 +5556,7 @@
+  * (the old behaviour: PPU stores into local memory note nothing). */
+ extern void ppu_set_store_note_hook(void (*hook)(uint32_t ea, uint32_t size)) __attribute__((weak));
+ extern int ppu_store_note_pages(uint32_t ea, uint32_t size, int on) __attribute__((weak));
+-static int s_ppu_note_tag;   /* LD_TEX_WRITER on: tag the notes "ppu-store" */
++static int s_ppu_note_tag;   /* LD_TEX_WRITER or LD_VG_SPAN_DIAG (R&C 7146) on: tag the notes "ppu-store" */
+ static void gcm_ppu_note_pages_ea(uint32_t ea, uint32_t size)
+ {
+     if (s_ppu_note_tag) rsx_live_draw_set_write_source(8u);
+@@ -5582,12 +5589,21 @@
+     const char* e = getenv("LD_PPU_STORE_NOTE");
+     if ((e && e[0] == '0') || !ppu_set_store_note_hook || !ppu_store_note_pages || !s_config.localAddress) return;
+     const char* w = getenv("LD_TEX_WRITER");
+-    s_ppu_note_tag = (w && w[0] && w[0] != '0') ? 1 : 0;
++    const char* vd = getenv("LD_VG_SPAN_DIAG");   /* R&C patch 7146: the span diagnostic names the writer kind too */
++    s_ppu_note_tag = ((w && w[0] && w[0] != '0') || (vd && vd[0] && vd[0] != '0')) ? 1 : 0;
+     ppu_set_store_note_hook(gcm_ppu_note_pages_ea);
+     ppu_store_note_pages(s_config.localAddress, GCM_LOCAL_APERTURE_SIZE, 1);
+     s_ppu_note_on = 1;   /* patch 2083 */
+     printf("[cellGcmSys] PPU stores into local memory 0x%08X+0x%X mark texture pages (patch 2082)\n",
+            s_config.localAddress, GCM_LOCAL_APERTURE_SIZE);
++}
++/* R&C patch 7146 (LD_VG_SPAN_DIAG): set the PPU store NOTE bit on the pages of a vertex span live draw uploaded, so
++ * PPU stores into IO-mapped main memory reach the renderer's write ring too (local memory has the bit from the install).
++ * Returns the pages whose bit was set now; 0 without the hook (LD_PPU_STORE_NOTE=0). */
++int cellGcm_ppu_note_ea_span(u32 ea, u32 size)
++{
++    if (!s_ppu_note_on || !size || gcm_ea_is_local(ea)) return 0;
++    return ppu_store_note_pages(ea, size, 1);
+ }
+ void cellGcm_note_guest_write_ea(u32 ea, u32 size)
+ {
+diff --git a/libs/video/rsx_vg_span_diag.h b/libs/video/rsx_vg_span_diag.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_vg_span_diag.h
+@@ -0,0 +1,141 @@
++/*
++ * R&C patch 7146 (diagnostic, default off): who rewrites a vertex span that patch 7145 reuses (LD_VG_SPAN_DIAG=1 with
++ * LD_VG_SPAN_REUSE=2).
++ *
++ * 7145's verify mode found reused spans whose ring bytes differ from the guest bytes (RC2 level0 flyover, 137 in one
++ * window) although no RSX method 7145 forgets on came between the upload and the reuse. This header keeps the pure
++ * parts of the diagnostic, so the host test can check them:
++ *   - a ring of the last RSX_VGSD_RING tracked guest writes (live draw's ld_td_mark: SPU DMA puts, host file reads,
++ *     PPU stores into pages with the store NOTE bit, NV0039/NV3089/NV308A, surface write-backs). Any thread records;
++ *     a thread's write that continues its own previous record (same kind and location, within RSX_VGSD_GAP bytes of
++ *     it, record not yet overtaken by half a ring) extends that record instead of taking a slot, so the byte-wise PPU
++ *     stores of one array fill one record. Each record keeps the ring head at its last update (upd), so a scan
++ *     "since head h" finds every record written or extended after h, as long as the ring did not lap it;
++ *   - the byte compare (first/last differing offset and the differing byte count);
++ *   - the verdict of a mismatch from the three byte sets (guest now, ring now, the guest bytes copied at upload).
++ * The live-draw side (rsx_live_draw.c) takes the snapshots, resolves record locations to host addresses and logs.
++ * Host test: port/rc/tests/run_vg_span_diag_test.sh.
++ */
++#ifndef PS3RECOMP_RSX_VG_SPAN_DIAG_H
++#define PS3RECOMP_RSX_VG_SPAN_DIAG_H
++
++#include <stdint.h>
++#include <string.h>
++
++#define RSX_VGSD_RING 4096u    /* records kept; a power of two */
++#define RSX_VGSD_GAP 256u      /* a write this close past a thread's previous record extends it */
++#define RSX_VGSD_KINDS 10u     /* writer kinds (live draw's LD_WS_*, 9 used) */
++
++typedef struct rsx_vgsd_rec {
++    volatile uint32_t seq;     /* 1 + the claim number once the fields are written; 0 while being written */
++    volatile uint32_t upd;     /* the ring head at the last update (claim or extension) */
++    uint32_t loc, off;         /* location (0 local memory, 1 IO-mapped main memory) and offset of the first byte */
++    volatile uint32_t size;    /* bytes covered (grows when extended) */
++    uint32_t draw0;            /* the walker's draw counter at the claim */
++    volatile uint32_t draw1;   /* and at the last extension */
++    volatile uint32_t n;       /* writes merged into the record */
++    uint16_t kind;             /* writer kind */
++    int16_t spu;               /* SPURS SPU number of the writing thread, -1 = none / not a SPURS run */
++    uint32_t tid;              /* small id of the writing host thread */
++} rsx_vgsd_rec;
++
++typedef struct rsx_vgsd_ring {
++    rsx_vgsd_rec r[RSX_VGSD_RING];
++    volatile uint32_t head;    /* claims so far */
++} rsx_vgsd_ring;
++
++static inline uint32_t rsx_vgsd_head(const rsx_vgsd_ring* R) { return __atomic_load_n(&R->head, __ATOMIC_ACQUIRE); }
++
++/* Any thread. *t_last: this thread's last claim + 1 (0 = none), kept by the caller in thread-local storage. */
++static inline void rsx_vgsd_record(rsx_vgsd_ring* R, uint32_t* t_last, uint32_t loc, uint32_t off, uint32_t size,
++                                   uint32_t kind, int spu, uint32_t tid, uint32_t draw)
++{
++    if (!size) return;
++    const uint32_t h = rsx_vgsd_head(R);
++    if (*t_last) {
++        const uint32_t c = *t_last - 1u;
++        rsx_vgsd_rec* e = &R->r[c & (RSX_VGSD_RING - 1u)];
++        if (h - c < RSX_VGSD_RING / 2u && __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) == c + 1u &&
++            e->kind == kind && e->loc == loc && e->tid == tid && off >= e->off &&
++            (uint64_t)off - e->off <= (uint64_t)e->size + RSX_VGSD_GAP) {
++            const uint64_t end = (uint64_t)off + size - e->off;
++            if (end > e->size) e->size = end > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)end;
++            e->draw1 = draw;
++            e->n = e->n + 1u;
++            __atomic_store_n(&e->upd, h, __ATOMIC_RELEASE);
++            return;
++        }
++    }
++    const uint32_t c = __atomic_fetch_add(&R->head, 1u, __ATOMIC_ACQ_REL);
++    rsx_vgsd_rec* e = &R->r[c & (RSX_VGSD_RING - 1u)];
++    __atomic_store_n(&e->seq, 0u, __ATOMIC_RELEASE);
++    e->loc = loc; e->off = off; e->size = size; e->draw0 = draw; e->draw1 = draw; e->n = 1u;
++    e->kind = (uint16_t)kind; e->spu = (int16_t)spu; e->tid = tid;
++    __atomic_store_n(&e->upd, c, __ATOMIC_RELEASE);
++    __atomic_store_n(&e->seq, c + 1u, __ATOMIC_RELEASE);
++    *t_last = c + 1u;
++}
++
++/* Host address of a record's first byte (live draw: the guest resolver), NULL when unmapped. */
++typedef const uint8_t* (*rsx_vgsd_host_fn)(void* user, uint32_t loc, uint32_t off);
++
++/* Records written or extended at or after ring head `since` whose host range overlaps [lo, hi), newest claim first;
++ * up to max_out copied to out. Returns the overlapping count; *lost = 1 when the ring lapped records from that time
++ * (claims older than head - RSX_VGSD_RING, or slots being rewritten), so a writer may be missing. */
++static inline uint32_t rsx_vgsd_scan(const rsx_vgsd_ring* R, uint32_t since, const uint8_t* lo, const uint8_t* hi,
++                                     rsx_vgsd_host_fn host, void* user, rsx_vgsd_rec* out, uint32_t max_out, int* lost)
++{
++    const uint32_t h = rsx_vgsd_head(R);
++    uint32_t found = 0;
++    *lost = 0;
++    /* extended records keep their claim slot, so a record claimed before `since` can carry a later upd: scan the
++     * whole ring and filter by upd (claims within the last RSX_VGSD_RING) */
++    const uint32_t back = h < RSX_VGSD_RING ? h : RSX_VGSD_RING;
++    if (h - since > RSX_VGSD_RING) *lost = 1;
++    for (uint32_t k = 1; k <= back; k++) {
++        const uint32_t c = h - k;
++        const rsx_vgsd_rec* e = &R->r[c & (RSX_VGSD_RING - 1u)];
++        if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) != c + 1u) { if ((int32_t)(c - since) >= 0) *lost = 1; continue; }
++        if ((int32_t)(__atomic_load_n(&e->upd, __ATOMIC_ACQUIRE) - since) < 0) continue;
++        const uint8_t* a = host(user, e->loc, e->off);
++        if (!a) continue;
++        const uint8_t* b = a + e->size;
++        if (b <= lo || a >= hi) continue;
++        if (found < max_out) out[found] = *e;
++        found++;
++    }
++    return found;
++}
++
++/* First and last differing byte offsets of a and b (n bytes) and the number of differing bytes; returns 0 when equal
++ * (first/last untouched). */
++static inline uint32_t rsx_vgsd_diff(const uint8_t* a, const uint8_t* b, uint32_t n, uint32_t* first, uint32_t* last)
++{
++    uint32_t cnt = 0;
++    for (uint32_t i = 0; i < n; i++) {
++        if (a[i] == b[i]) continue;
++        if (!cnt) *first = i;
++        *last = i;
++        cnt++;
++    }
++    return cnt;
++}
++
++/* The verdict of one mismatch (ring bytes != guest bytes on reuse). guest_changed: guest now != the snapshot taken
++ * at the upload; ring_changed: ring now != that snapshot; writes: tracked writes overlapping the changed bytes since
++ * the upload; lost: the write ring lapped. */
++enum { RSX_VGSD_V_RING = 0,      /* the guest did not change: the ring bytes did (a renderer bug, not a writer) */
++       RSX_VGSD_V_TRACKED,       /* the guest changed and a tracked write overlaps the change */
++       RSX_VGSD_V_UNKNOWN,       /* the guest changed, no tracked write overlaps, the ring kept every record */
++       RSX_VGSD_V_LOST,          /* the guest changed, no tracked write found, but the ring lapped */
++       RSX_VGSD_V_N };
++static const char* const rsx_vgsd_verdict_name[RSX_VGSD_V_N] = { "ring-changed", "tracked-writer", "unknown-writer",
++                                                                  "ring-lapped" };
++static inline int rsx_vgsd_verdict(int guest_changed, uint32_t writes, int lost)
++{
++    if (!guest_changed) return RSX_VGSD_V_RING;
++    if (writes) return RSX_VGSD_V_TRACKED;
++    return lost ? RSX_VGSD_V_LOST : RSX_VGSD_V_UNKNOWN;
++}
++
++#endif /* PS3RECOMP_RSX_VG_SPAN_DIAG_H */

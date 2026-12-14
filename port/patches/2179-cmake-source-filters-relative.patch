@@ -1,0 +1,59 @@
+R&C patch 2179 (2026-12-02): CMakeLists.txt source filters work on paths relative to the source dir.
+
+Problem: the HLE and runtime globs return absolute paths and are filtered with EXCLUDE REGEX "/tests/" (and
+"/runtime/ppu/", "/runtime/host/"). When the ps3recomp tree sits under any folder named "tests" (a checkout, or a
+player's install whose first-run build compiles the runtime inside the install folder), the regex matches the folder's
+own path and drops EVERY HLE and runtime source: the library links from the sources appended after the filter only
+(AT3, MSL) and the game fails at link with undefined lv2_init_syscalls, edat_set_cache_dir, rsx_live_draw_* and more,
+with no warning. Seen 2026-12-02 on a second test machine, with the released 0.4.2 Windows kit unpacked under a folder named "tests"
+(firstrun.log: libps3recomp_runtime.a from 11 objects, 20 undefined symbols; with the install bound outside "tests"
+the same kit built and reached the first level).
+Change: both globs take RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}", the filters are anchored ("(^|/)tests/",
+"^runtime/ppu/", "^runtime/host/"; the dot of spu_dispatch_mt\\.c escaped properly), and the lists are made absolute
+again with list(TRANSFORM ... PREPEND) right after, so everything downstream sees the same absolute paths as before.
+Test: the two source-collection blocks run in cmake -P script mode from the normal tree and from a path under
+".../tests/": before 124 HLE + 37 runtime sources vs 0 + 0; after 124 + 37 from both (two throwaway cmake -P scripts).
+General fix, also needed by Killzone 3 (same lines); an upstream candidate.
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,7 +26,7 @@
+ # ---------------------------------------------------------------------------
+ 
+ # HLE library sources
+-file(GLOB_RECURSE HLE_SOURCES
++file(GLOB_RECURSE HLE_SOURCES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+     "libs/system/*.c"
+     "libs/filesystem/*.c"
+     "libs/input/*.c"
+@@ -42,7 +42,11 @@
+     "runtime/diag/*.c"      # yz_frontier_trace, used by the live draw engine
+ )
+ # Exclude test harnesses (e.g. libs/video/tests/*): they define their own main().
+-list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
++# R&C patch 2179: the globs are RELATIVE and the filters anchored to the start, so a checkout or install under a folder
++# named "tests" (or "runtime/ppu", ...) keeps its sources; the absolute paths matched the checkout's own path and dropped
++# every source there. The list is made absolute again right after.
++list(FILTER HLE_SOURCES EXCLUDE REGEX "(^|/)tests/")
++list(TRANSFORM HLE_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+ 
+ # The Vulkan RSX backend is opt-in while it grows (stage V0: clear + present).
+ # It loads libvulkan at run time, so building needs only the Vulkan headers --
+@@ -88,7 +92,7 @@
+ endif()
+ 
+ # Runtime core (syscalls, PPU, SPU, memory)
+-file(GLOB_RECURSE RUNTIME_SOURCES
++file(GLOB_RECURSE RUNTIME_SOURCES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+     "runtime/*.c"
+     "runtime/*.cpp"
+ )
+@@ -104,7 +108,8 @@
+ #    *inside the game build* by clang so the tail call is guaranteed -- a plain
+ #    call leaks one resolver frame per guest loop iteration. A port adds it to
+ #    its own target; see templates/project/CMakeLists.txt.
+-list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/tests/|/runtime/ppu/|/runtime/host/|/spu_dispatch_mt\.c$")
++list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "(^|/)tests/|^runtime/ppu/|^runtime/host/|/spu_dispatch_mt\\.c$")
++list(TRANSFORM RUNTIME_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")   # R&C patch 2179
+ 
+ # ---------------------------------------------------------------------------
+ # Static library

@@ -1,0 +1,369 @@
+R&C patch 8061 (2026-12-07): the draw engine reads a texture inside a live colour surface from that surface (colour
+windows: R&C 7005 with the window half of 7129).
+
+Problem: sink_bind_textures matches colour surfaces by base offset only. A texture whose rows start inside a live
+surface (not at its base) goes to eng_texture_slot and reads guest bytes, which hold a local surface's pixels only
+after a store (writeback_range, NV0039, a semaphore). On the RSX such a texture reads the rows the surface's draws
+wrote. ToD's post chain reads its display buffer (0:0x0 / 0:0x438000, 1280x704, pitch 5120) as an A8R8G8B8 texture
+from row 8 (0xA000 / 0x442000) for its bloom downsample and screen-space sprites (7005, tods-ng-b1 draws.csv), and
+A4O's post-fx pool reads 240x176 windows of a 960x704 surface (7129).
+Change:
+- rsx_colour_window.h: the window rule as a pure function. A8R8G8B8 linear (format & 0xBF == 0xA5) with a pitch equal
+  to the surface's guest pitch (0 = w * 4), base inside the surface on a texel. 7129's checks are always on (the
+  engine had no windows, so there is no older behaviour to keep): the surface's host row fits its pitch (w * 4 <=
+  pitch), the window does not wrap past the pitch or the host row, and it does not run past the last row.
+- Engine: for a texture with no surface or zeta at its base and no own-target read, eng_colour_window takes the
+  matching RGBA8 single-sample surface with the newest colour (as 7005), and binds a copy of the rectangle made by
+  the new optional backend hook color_window (ordered like color_snapshot), through surface_view for the unit's
+  crossbar. Eight windows are kept (LRU; one this bind already handed out is never evicted) and copied again when
+  the surface's color_serial changed (draws, clears) or a guest write went into it (rsx_draw_engine_guest_wrote and
+  the FP32 write, eng_cwin_forget); a surface never drawn (serial 0) is copied at every use, as 7005. Released at
+  shutdown.
+- rsx_draw_engine.h: rsx_draw_backend.color_window (optional; NULL = guest bytes as before; Metal and the D3D12
+  engine backend leave it NULL).
+- Vulkan: vk_eng_color_snapshot becomes vk_eng_color_copy of a rectangle (the snapshot is the whole target, a window
+  a sub-rectangle: vkCmdCopyImage with a source offset, same synchronous submission, same snapshot pool by size).
+Log: "[rsx engine] colour windows: on|off (PS3RECOMP_ENG_CWIN)" once, the first 16 new windows ("cwin: texture ...
+-> surface ... at (x,y) (window k)"), the first 8 failed copies.
+Default: on. PS3RECOMP_ENG_CWIN=0 = old (guest bytes).
+Note (read in code and in the logs quoted by 7005/7129): both windows those patches name are refused by 7129's rules,
+on the D3D12 live draw since 7129 and here. ToD's 1280x704 read from row 8 of a 1280x704 surface runs 8 rows past it;
+A4O location 4's 240x176 window of surface 0x01AD3180 (960 px host row, guest pitch 960 bytes) has a host row wider
+than its pitch. Both keep the guest bytes. 7005 did not change ToD's cyan right half either (porting log 2026-10-21:
+the cause was elsewhere), so no known screen shows this patch yet.
+ASSUMPTION (as 7005): a window of a target the same draw writes gets the target's state before the draw (an ordered
+copy, as a feedback snapshot).
+ASSUMPTION: an antialiased surface (aa_grid other than 1x1) never serves a window: its host texels are not guest
+pixels.
+Mirrors: R&C 7005 + 7129 (window part) (D3D12 live draw). RPCS3's surface store (a texture inside a
+pitch-compatible surface reads that region of it) read on GitHub, no code copied. Engine-side, general.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_cwin.c: the pure rule incl. the ToD shapes, and the
+engine against the toolkit's stub backend: copy rect, cache, re-copy after a clear and a guest write, LRU of eight,
+shutdown release, the refused shapes, no hook). The Vulkan copy is read in code and compiled only; not run on a GPU
+or in a game (GPU held by KZ3 until 2026-12-08 23:56).
+
+--- /dev/null
++++ b/libs/video/rsx_colour_window.h
+@@ -0,0 +1,43 @@
++/* R&C patch 8061: a colour texture whose rows start INSIDE a live colour surface (not at its base) reads that
++ * rectangle of the surface (the draw engine's side of R&C 7005, with 7129's window checks).
++ *
++ * On the RSX a linear texture simply reads guest rows at its own pitch, so an A8R8G8B8 texture whose base lies in a
++ * render surface of the same pitch reads the rows that surface's draws wrote. The engine matched surfaces by base
++ * offset only, so such a texture read guest bytes, which hold a local surface's pixels only after a store. A window
++ * is accepted only where host texel (x, y) of the surface is guest byte y * pitch + x * 4 of it and the whole texture
++ * lies inside it (7129: the host row fits the pitch, no wrap past the pitch, nothing past the surface's last row);
++ * anything else keeps the old path (guest bytes). Pure function so a host test can check it. */
++#ifndef RSX_COLOUR_WINDOW_H
++#define RSX_COLOUR_WINDOW_H
++
++#include <stdint.h>
++
++/* 1 and the window's top-left texel (*dx, *dy) when a texture of SET_TEXTURE_FORMAT byte `tex_format` at guest
++ * offset `tex_offset` (pitch `tex_pitch`, `tw` x `th`) lies inside an RGBA8, single-sample colour surface at
++ * `s_offset` (guest pitch `s_pitch`, 0 = unknown, then w * 4; host size `s_w` x `s_h`), same location (the caller
++ * checks it), not at its base. */
++static inline int rsx_colour_window_fit(uint32_t tex_format, uint32_t tex_offset, uint32_t tex_pitch,
++                                        uint32_t tw, uint32_t th,
++                                        uint32_t s_offset, uint32_t s_pitch, uint32_t s_w, uint32_t s_h,
++                                        uint32_t* dx, uint32_t* dy)
++{
++    /* A8R8G8B8 (0x85) laid out linearly (LN, 0x20): the RGBA8 surface's own bytes, row by row. The UN bit (0x40)
++     * changes only the coordinates. */
++    if ((tex_format & 0xBFu) != 0xA5u || !tw || !th || !tex_pitch || !s_w || !s_h) return 0;
++    const uint32_t gp = s_pitch ? s_pitch : s_w * 4u;
++    if (gp != tex_pitch || tex_offset <= s_offset) return 0;
++    const uint32_t d = tex_offset - s_offset;
++    if ((d % gp) % 4u) return 0;                       /* not on a texel */
++    const uint32_t y = d / gp, x = (d % gp) / 4u;
++    if (y >= s_h || x >= s_w) return 0;                /* starts outside the surface */
++    /* 7129: host texel x of a row is guest byte x * 4 only when the host row fits the guest pitch; a window running
++     * past the pitch would wrap into the next guest row, one past the last row would leave the surface. */
++    if ((uint64_t)s_w * 4u > gp || (uint64_t)x + tw > gp / 4u || (uint64_t)x + tw > s_w ||
++        (uint64_t)y + th > s_h)
++        return 0;
++    *dx = x;
++    *dy = y;
++    return 1;
++}
++
++#endif
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -284,6 +284,14 @@
+      * engine owns the returned handle and releases it with texture_release.
+      * 0 rejects the consuming draw; NULL retains the legacy guest-upload route. */
+     u32 (*color_snapshot)(void* user, u32 surface);
++    /* Optional (R&C patch 8061). A fresh, immutable w x h texture holding the
++     * rectangle (x, y, w, h) of colour target `surface`, which lies inside it,
++     * in the target's storage format and ordered like color_snapshot (after
++     * the draws before it, before the next one). The engine takes crossbar
++     * views of it with surface_view and releases it with texture_release.
++     * Used for a texture whose rows start inside a live surface (a colour
++     * window). 0 when the backend cannot; NULL keeps the guest-bytes read. */
++    u32 (*color_window)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h);
+ 
+     /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
+      * a volume of `depth` slices per level, each slice one upload of decoded
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -25,6 +25,7 @@
+ #include "rsx_surf_pitch.h"   /* R&C patch 8054 */
+ #include "rsx_sampler_filter.h" /* R&C patch 8056 */
+ #include "rsx_border_color.h"  /* R&C patch 8060 */
++#include "rsx_colour_window.h" /* R&C patch 8061 */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -231,6 +232,8 @@
+     rsx_fp_constant_block fp_constants;
+ } g;
+ 
++static void eng_cwin_forget(u32 slot);   /* R&C patch 8061: colour windows (before sink_bind_textures) */
++
+ /* The decompilers' HLSL. The VP decompiler builds bodies up to 192 KB. */
+ static char s_vs_hlsl[256 * 1024];
+ static char s_ps_hlsl[256 * 1024];
+@@ -1132,6 +1135,7 @@
+         }
+     }
+     g.be->color_target_write(g.be->user, s->handle, x, y, n, h, rows, row);
++    eng_cwin_forget((u32)(s - g.surfaces));   /* R&C patch 8061 */
+ }
+ #endif
+ 
+@@ -1224,6 +1228,7 @@
+                         " %u non-zero pixels\n", location, offset, w, h, s->offset, x, y,
+                 eng_nonzero_pixels(rows, w * h, 4u));
+     g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
++    eng_cwin_forget((u32)(s - g.surfaces));   /* R&C patch 8061 */
+ }
+ 
+ static u32 eng_current_surface(void)
+@@ -3067,6 +3072,118 @@
+     return on;
+ }
+ 
++/* R&C patch 8061 (R&C 7005 + the window half of 7129): an A8R8G8B8 linear
++ * texture whose rows start inside a live RGBA8 colour surface, not at its
++ * base, samples that rectangle of the surface (rsx_colour_window.h) through a
++ * GPU copy (rsx_draw_backend.color_window) instead of the guest bytes, which
++ * hold a local surface's pixels only after a store. ToD's post chain reads
++ * its display buffer from row 8 that way (7005). Up to ENG_CWIN_N windows are
++ * kept and re-copied when their surface's colour changed (color_serial, or a
++ * guest write into it: eng_cwin_forget). PS3RECOMP_ENG_CWIN=0 = old path. */
++#define ENG_CWIN_N 8
++static struct {
++    u32 src, src_handle, dx, dy, w, h;
++    u32 tex;                /* the backend's copy, engine-owned; 0 = free */
++    u64 serial;             /* the surface's color_serial when copied     */
++    u32 used, stamp;        /* LRU clock; the bind call that last used it */
++} s_cwin[ENG_CWIN_N];
++static u32 s_cwin_clock, s_cwin_stamp;
++
++static int eng_cwin_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_CWIN");
++        on = !(e && *e && atoi(e) == 0);
++        fprintf(stderr, "[rsx engine] colour windows: %s (PS3RECOMP_ENG_CWIN)\n", on ? "on" : "off");
++    }
++    return on;
++}
++
++/* The surface's pixels changed outside a draw or clear: copy again. */
++static void eng_cwin_forget(u32 slot)
++{
++    for (u32 k = 0; k < ENG_CWIN_N; k++)
++        if (s_cwin[k].tex && s_cwin[k].src == slot) s_cwin[k].serial = 0;
++}
++
++static void eng_cwin_release_all(void)
++{
++    for (u32 k = 0; k < ENG_CWIN_N; k++)
++        if (s_cwin[k].tex && g.be && g.be->texture_release) g.be->texture_release(g.be->user, s_cwin[k].tex);
++    memset(s_cwin, 0, sizeof s_cwin);
++}
++
++/* The texture handle for `t` read as a window of a live colour surface, or 0
++ * (no such surface, no free window, or the backend cannot): the caller then
++ * reads the guest bytes as before. */
++static u32 eng_colour_window(const rsx_dsp_texture* t)
++{
++    if (!g.be->color_window || !eng_cwin_on()) return 0;
++    int src = -1;
++    u32 dx = 0, dy = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        u32 x, y;
++        if (!s->handle || s->location != t->location || s->fmt != RSX_BE_FMT_R8G8B8A8 ||
++            (s->aa_grid != 0x101u && s->aa_grid != 0u))   /* host texel = guest pixel only without AA */
++            continue;
++        if (!rsx_colour_window_fit(t->format, t->offset, t->pitch, t->width, t->height,
++                                   s->offset, s->pitch, s->w, s->h, &x, &y))
++            continue;
++        if (src < 0 || s->color_serial > g.surfaces[src].color_serial) { src = (int)i; dx = x; dy = y; }
++    }
++    if (src < 0) return 0;
++    eng_surface* s = &g.surfaces[src];
++    s->last_use = g.frames;
++    u32 k = ENG_CWIN_N;
++    for (u32 j = 0; j < ENG_CWIN_N; j++)
++        if (s_cwin[j].tex && s_cwin[j].src == (u32)src && s_cwin[j].src_handle == s->handle &&
++            s_cwin[j].dx == dx && s_cwin[j].dy == dy && s_cwin[j].w == t->width && s_cwin[j].h == t->height) {
++            k = j;
++            break;
++        }
++    const int fresh = k < ENG_CWIN_N && s->color_serial && s_cwin[k].serial == s->color_serial;
++    if (!fresh) {
++        if (k == ENG_CWIN_N) {
++            /* A free window, else the least recently used one this bind has
++             * not handed out (it may sit on another unit of this draw). */
++            for (u32 j = 0; j < ENG_CWIN_N; j++) {
++                if (s_cwin[j].tex && s_cwin[j].stamp == s_cwin_stamp) continue;
++                if (k == ENG_CWIN_N || !s_cwin[j].tex ||
++                    (s_cwin[k].tex && s_cwin[j].used < s_cwin[k].used)) k = j;
++                if (!s_cwin[k].tex) break;
++            }
++            if (k == ENG_CWIN_N) return 0;
++        }
++        const u32 copy = g.be->color_window(g.be->user, s->handle, dx, dy, t->width, t->height);
++        if (!copy) {
++            static u32 fails;
++            if (PS3_LOG_FIRST(fails, 8))
++                fprintf(stderr, "[rsx engine] cwin: copy of surface %u %ux%u at (%u,%u) failed: guest bytes read\n",
++                        (u32)src, t->width, t->height, dx, dy);
++            return 0;
++        }
++        if (s_cwin[k].tex) g.be->texture_release(g.be->user, s_cwin[k].tex);
++        const int is_new = s_cwin[k].src != (u32)src || s_cwin[k].src_handle != s->handle ||
++                           s_cwin[k].dx != dx || s_cwin[k].dy != dy ||
++                           s_cwin[k].w != t->width || s_cwin[k].h != t->height || !s_cwin[k].tex;
++        s_cwin[k].src = (u32)src; s_cwin[k].src_handle = s->handle;
++        s_cwin[k].dx = dx; s_cwin[k].dy = dy; s_cwin[k].w = t->width; s_cwin[k].h = t->height;
++        s_cwin[k].tex = copy;
++        s_cwin[k].serial = s->color_serial;
++        static u32 logs;
++        if (is_new && PS3_LOG_FIRST(logs, 16))
++            fprintf(stderr, "[rsx engine] cwin: texture %u:0x%08X %ux%u pitch %u -> surface %u 0x%08X %ux%u"
++                    " pitch %u at (%u,%u) (window %u)\n", t->location, t->offset, t->width, t->height, t->pitch,
++                    (u32)src, s->offset, s->w, s->h, s->pitch, dx, dy, k);
++    }
++    s_cwin[k].used = ++s_cwin_clock;
++    s_cwin[k].stamp = s_cwin_stamp;
++    if (g.be->surface_view) return g.be->surface_view(g.be->user, s_cwin[k].tex, t->remap & 0xFFFFu, t->format);
++    return (t->remap & 0xFFFFu) == 0xAAE4u ? s_cwin[k].tex : 0u;
++}
++
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+ #ifdef __linux__
+                               u32 current_zslot, int self_snap_ok, u32 tex_used,
+@@ -3078,6 +3195,7 @@
+ {
+     u32 mask = 0;
+     u32 feedback[RSX_BE_MAX_COLOR_TARGETS] = {0};
++    if (++s_cwin_stamp == 0) s_cwin_stamp = 1;   /* R&C patch 8061: this bind's windows stay put */
+     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+         rsx_dsp_texture t;
+         eng_get_texture(u, &t);
+@@ -3238,6 +3356,12 @@
+                 }
+             if (textures[u]) continue;
+         }
++        /* R&C patch 8061: a texture whose rows start inside a live colour
++         * surface (not at its base) reads that rectangle of it. */
++        if (sampled < 0 && !own && zsrc < 0 && !compressed) {
++            const u32 win = eng_colour_window(&t);
++            if (win) { textures[u] = win; continue; }
++        }
+         /* R&C patch 8054: the texture reads the bytes a surface of another
+          * pitch left there; store its newest content first, as the RGBA8
+          * reinterpreting read above does (RGBA8 only; a bound target is left
+@@ -4181,6 +4305,7 @@
+         if (g.textures[i].handle) g.be->texture_release(g.be->user, g.textures[i].handle);
+     for (u32 i = 0; i < g.n_pipelines; i++)
+         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
++    eng_cwin_release_all();   /* R&C patch 8061 */
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
+         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2898,23 +2898,26 @@
+     vk_destroy_buffer(&s_snap_st);
+ }
+ 
+-static u32 vk_eng_color_snapshot(void* user, u32 surface)
++/* R&C patch 8061: the copy is of a rectangle (x, y, w, h) of the target, the
++ * whole of it for a feedback snapshot, a sub-rectangle for a colour window
++ * (rsx_draw_backend.color_window); both are the same kind of object. */
++static u32 vk_eng_color_copy(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h)
+ {
+     (void)user;
+     const vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (!t || t->snapshot) return 0;
++    if (!t || t->snapshot || !w || !h || x >= t->w || y >= t->h || w > t->w - x || h > t->h - y) return 0;
+     const u32 hd = vk_eng_alloc();
+     if (!hd) return 0;
+     vk_eng_obj* o = &s_eobj[hd];
+     int reused = 0;
+     for (u32 i = 0; i < s_snap_pool_n; i++)
+-        if (s_snap_pool[i].fmt == t->fmt && s_snap_pool[i].w == t->w && s_snap_pool[i].h == t->h) {
++        if (s_snap_pool[i].fmt == t->fmt && s_snap_pool[i].w == w && s_snap_pool[i].h == h) {
+             o->im = s_snap_pool[i].im;
+             s_snap_pool[i] = s_snap_pool[--s_snap_pool_n];
+             reused = 1;
+             break;
+         }
+-    if (!reused && vk_create_image(&o->im, t->fmt, t->w, t->h,
++    if (!reused && vk_create_image(&o->im, t->fmt, w, h,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                    VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im);
+@@ -2922,15 +2925,16 @@
+         return 0;
+     }
+     o->kind = VK_ENG_COLOR; o->snapshot = 1;
+-    o->fmt = t->fmt; o->bpp = t->bpp; o->w = t->w; o->h = t->h;
++    o->fmt = t->fmt; o->bpp = t->bpp; o->w = w; o->h = h;
+     if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                      reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
+     vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkImageCopy c = {
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .srcOffset = { (int32_t)x, (int32_t)y, 0 },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-        .extent = { t->w, t->h, 1 },
++        .extent = { w, h, 1 },
+     };
+     pvkCmdCopyImage(s_vk.cmd, t->im.img, VK_IMAGE_LAYOUT_GENERAL,
+                     o->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+@@ -2940,6 +2944,18 @@
+     return hd;
+ }
+ 
++static u32 vk_eng_color_snapshot(void* user, u32 surface)
++{
++    const vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
++    return t ? vk_eng_color_copy(user, surface, 0, 0, t->w, t->h) : 0;
++}
++
++/* R&C patch 8061: a colour window, the rectangle a texture inside the target reads. */
++static u32 vk_eng_color_window(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h)
++{
++    return vk_eng_color_copy(user, surface, x, y, w, h);
++}
++
+ /* ---- E4: depth snapshots --------------------------------------------------
+  * A depth target read as a texture, which the engine asks for only after a
+  * depth-writing draw. Metal resolves it with a fullscreen pass into R32Float;
+@@ -4244,6 +4260,7 @@
+     .depth_target_release = vk_eng_depth_target_release,
+     .depth_snapshot       = vk_eng_depth_snapshot,
+     .color_snapshot       = vk_eng_color_snapshot,
++    .color_window         = vk_eng_color_window,   /* R&C patch 8061 */
+     .pipeline_create      = vk_eng_pipeline_create,
+     .pipeline_release     = vk_eng_pipeline_release,
+     .bind_targets         = vk_eng_bind_targets,

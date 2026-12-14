@@ -1,0 +1,274 @@
+R&C patch 8091 (2026-12-08): an object's set-up recorded into the open batch (KZ2 patch 8012, with R&C's own colour
+copy and scratch depth).
+
+Problem: with draw batching on, creating a colour or depth target or a 2D / 3D texture (its first layout move and
+clear), a colour snapshot or window copy (vk_eng_color_copy), the depth snapshot's texture set-up and the scratch
+depth target each flushed the open batch and submitted and waited on a command buffer of their own. With frames in
+flight (8090) each of those was still a full stop of the walker.
+Change: vk_op_begin / vk_op_end. With batching on, the set-up is recorded into the open batch (vk_begin only when
+nothing is recorded yet) and counts as one more batched operation; the draws that use the object come after it in
+queue order, and every batched draw starts with a full memory barrier. The scratch depth target records a barrier
+before its draw when batched. Without batching each is a buffer of its own, submitted and waited on as before.
+A failed submission (3B refuter ): the batch is dropped, so the first layout moves (from UNDEFINED) recorded
+into it are noted while a set-up is open (vk_eb_setup_note) and redone on the failed batch's own buffer, waited
+for (vk_eb_setup_redo); the images stay usable in GENERAL with undefined contents, like what the batch drew.
+Default: on wherever draw batching is on (as 8090). ENHANCEMENT: (host-side only).
+Mirrors: KZ2 patch 8012 (vulkan branch); its colour-copy hunk applied by hand (R&C's vk_eng_color_copy differs).
+Host test: the lavapipe RGBA16F, FP32 and frames-in-flight fixtures pass with batching off and on (2026-12-08); the
+engine parity tests pass. Not run in a game (GPU held by KZ3 until 2026-12-08 23:56).
+
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -484,6 +484,11 @@
+  * results flushes them first, so everything else keeps the invariant that
+  * all earlier work has completed. */
+ static u32 s_eb_pending;
++/* R&C 8091: an object's set-up is being recorded into the open batch
++ * (vk_op_begin..vk_op_end); its first layout moves are noted so a failed
++ * submission can redo them (vk_eb_setup_note). */
++static int s_eb_setup_open;
++static void vk_eb_setup_note(VkImage img, VkImageAspectFlags aspect);
+ static void vk_zp_before_end(void);   /* ZPASS segments (see vk_eng_zpass_begin) */
+ static void vk_zp_after_wait(void);
+ static void vk_zp_discard(void);
+@@ -507,6 +512,8 @@
+ static int vk_eb_active(void);       /* batching decided on and on */
+ static u32 vk_eb_max(void);
+ static void vk_eb_recorded(void);   /* one more command in the open batch */
++static int vk_op_begin(void);       /* 1 into the open batch, 0 a buffer of its own, -1 failed */
++static int vk_op_end(int batched);
+ static void vk_eb_release(void);    /* engine shutdown: rings and pool */
+ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
+                         u32 rows, u32 row_bytes);   /* -2: not batched, do it the old way */
+@@ -702,6 +709,7 @@
+ static void vk_barrier_image(VkImage img, VkImageAspectFlags aspect, VkImageLayout old_layout)
+ {
+     vk_barrier_image_on(s_vk.cmd, img, aspect, old_layout);
++    if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED && s_eb_setup_open) vk_eb_setup_note(img, aspect);   /* R&C 8091 */
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -2736,12 +2744,14 @@
+     o->kind = VK_ENG_COLOR; o->fmt = vf; o->bpp = bpp; o->w = w; o->h = h;
+     /* UNDEFINED -> GENERAL, then the guest's own bytes when the engine could
+      * resolve them, else transparent black so the contents are defined. */
+-    if (vk_begin()) { vk_eng_release(user, hd); return 0; }
++    const int op = vk_op_begin();
++    if (op < 0) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+     VkClearColorValue zero = { .float32 = { 0.0f, 0.0f, 0.0f, 0.0f } };
+     VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+     pvkCmdClearColorImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &r);
+-    if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
++    if (op) vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);   /* before the seed */
++    if (vk_op_end(op)) { vk_eng_release(user, hd); return 0; }
+     if (seed && seed_row_bytes)
+         vk_eng_upload(o->im.img, 0, 0, w, h, bpp, seed, seed_row_bytes);
+     return hd;
+@@ -2762,12 +2772,13 @@
+     }
+     o->kind = VK_ENG_DEPTH; o->fmt = s_vk.depth_format; o->w = w; o->h = h;
+     /* Far plane, for the reason the display depth starts there. */
+-    if (vk_begin()) { vk_eng_release(user, hd); return 0; }
++    const int op = vk_op_begin();
++    if (op < 0) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_UNDEFINED);
+     VkClearDepthStencilValue far_plane = { 1.0f, 0 };
+     VkImageSubresourceRange r = { s_vk.depth_aspect, 0, 1, 0, 1 };
+     pvkCmdClearDepthStencilImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, &far_plane, 1, &r);
+-    if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
++    if (vk_op_end(op)) { vk_eng_release(user, hd); return 0; }
+     return hd;
+ }
+ 
+@@ -2960,9 +2971,12 @@
+     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
+     o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
+     /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
+-    if (vk_begin()) goto fail;
+-    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+-    if (vk_submit_and_wait()) goto fail;
++    {
++        const int op = vk_op_begin();
++        if (op < 0) goto fail;
++        vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++        if (vk_op_end(op)) goto fail;
++    }
+     return hd;
+ fail:
+     vk_destroy_image(&o->im);
+@@ -3017,9 +3031,12 @@
+         goto fail;
+     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->vol = 1; o->depth = depth; o->mips = mips;
+     o->bpp = bpp;
+-    if (vk_begin()) goto fail;
+-    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+-    if (vk_submit_and_wait()) goto fail;
++    {   /* R&C patch 8091: into the open batch, as a 2D texture's */
++        const int op = vk_op_begin();
++        if (op < 0) goto fail;
++        vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++        if (vk_op_end(op)) goto fail;
++    }
+     return hd;
+ fail:
+     vk_destroy_image(&o->im);
+@@ -3125,7 +3142,8 @@
+     }
+     o->kind = VK_ENG_COLOR; o->snapshot = 1;
+     o->fmt = t->fmt; o->bpp = t->bpp; o->w = w; o->h = h;
+-    if (vk_begin()) { vk_eng_release(user, hd); return 0; }
++    const int op = vk_op_begin();
++    if (op < 0) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                      reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
+     vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+@@ -3139,7 +3157,7 @@
+                     o->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+     /* The copy, made visible to whatever samples it next. */
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+-    if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
++    if (vk_op_end(op)) { vk_eng_release(user, hd); return 0; }
+     return hd;
+ }
+ 
+@@ -3196,9 +3214,10 @@
+         t->kind = VK_ENG_TEXTURE; t->fmt = VK_FORMAT_R32_SFLOAT; t->bpp = 4; t->w = w; t->h = h;
+         z = vk_eng_get(depth, VK_ENG_DEPTH);          /* same slot; reload for clarity */
+         z->surface = snap;
+-        if (vk_begin()) return 0;
++        const int op = vk_op_begin();   /* R&C patch 8091 */
++        if (op < 0) return 0;
+         vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+-        if (vk_submit_and_wait()) return 0;
++        if (vk_op_end(op)) return 0;
+     }
+ 
+     /* The bounce buffer stays (device-local when the device has it, grown as
+@@ -3948,13 +3967,16 @@
+     vk_destroy_image(&s_e2.scratch_depth);
+     if (vk_create_image(&s_e2.scratch_depth, s_vk.depth_format, w, h,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+-                        s_vk.depth_aspect) || vk_begin())
++                        s_vk.depth_aspect))
+         return VK_NULL_HANDLE;
++    const int op = vk_op_begin();   /* R&C patch 8091 */
++    if (op < 0) return VK_NULL_HANDLE;
+     vk_barrier_image(s_e2.scratch_depth.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_UNDEFINED);
+     VkClearDepthStencilValue far_plane = { 1.0f, 0 };
+     VkImageSubresourceRange r = { s_vk.depth_aspect, 0, 1, 0, 1 };
+     pvkCmdClearDepthStencilImage(s_vk.cmd, s_e2.scratch_depth.img, VK_IMAGE_LAYOUT_GENERAL, &far_plane, 1, &r);
+-    if (vk_submit_and_wait()) return VK_NULL_HANDLE;
++    if (op) vk_barrier_image(s_e2.scratch_depth.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_GENERAL);   /* before the draw */
++    if (vk_op_end(op)) return VK_NULL_HANDLE;
+     s_e2.scratch_w = w; s_e2.scratch_h = h;
+     return s_e2.scratch_depth.view;
+ }
+@@ -4150,6 +4172,9 @@
+     rsx_vkif         fl;            /* which slots are in flight (rsx_vk_inflight.h) */
+     VkCommandBuffer  base_cmd;      /* s_vk's own, back when batching goes off */
+     VkFence          base_fence;
++    struct { VkImage img; VkImageAspectFlags aspect; }* setup;   /* first layout moves in the open batch (8091) */
++    u32              nsetup, setup_cap;
++    unsigned long long setup_redone;
+     unsigned long long present_ends;   /* frames ended by a present */
+     unsigned long long early_ends;     /* slot rotations before a present: a ring, pool, buffer list or query
+                                         * range full (with frames in flight of the 3B refuter) */
+@@ -4200,6 +4225,43 @@
+     memset(sl, 0, sizeof *sl);
+ }
+ 
++/* R&C 8091 (of the 3B refuter): an image whose first layout move (from
++ * UNDEFINED) is recorded into the open batch. */
++static void vk_eb_setup_note(VkImage img, VkImageAspectFlags aspect)
++{
++    if (s_eb.nsetup == s_eb.setup_cap) {
++        const u32 cap = s_eb.setup_cap ? s_eb.setup_cap * 2u : 64u;
++        void* p = realloc(s_eb.setup, (size_t)cap * sizeof *s_eb.setup);
++        if (!p) { VK_LOG("draw batching: no memory to note a set-up\n"); return; }
++        s_eb.setup = p; s_eb.setup_cap = cap;
++    }
++    s_eb.setup[s_eb.nsetup].img = img;
++    s_eb.setup[s_eb.nsetup].aspect = aspect;
++    s_eb.nsetup++;
++}
++
++/* The open batch's submission failed and it is dropped: the images it set up
++ * are held as created (GENERAL) by everything after, so their first layout
++ * move is redone on their own buffer, waited for. Their contents are
++ * undefined, like what the dropped batch drew. */
++static void vk_eb_setup_redo(VkCommandBuffer cb, VkFence fence)
++{
++    const u32 n = s_eb.nsetup;
++    s_eb.nsetup = 0;
++    if (!n) return;
++    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
++    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
++    int ok = pvkResetCommandBuffer(cb, 0) == VK_SUCCESS && pvkBeginCommandBuffer(cb, &bi) == VK_SUCCESS;
++    for (u32 j = 0; ok && j < n; j++)
++        vk_barrier_image_on(cb, s_eb.setup[j].img, s_eb.setup[j].aspect, VK_IMAGE_LAYOUT_UNDEFINED);
++    ok = ok && pvkEndCommandBuffer(cb) == VK_SUCCESS && pvkResetFences(s_vk.device, 1, &fence) == VK_SUCCESS &&
++         vk_queue_submit(&si, fence) == VK_SUCCESS &&
++         pvkWaitForFences(s_vk.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
++    if (ok) s_eb.setup_redone += n;
++    else VK_LOG("draw batching: the first layout move of %u images could not be redone\n", n);
++}
++
+ /* ---- the Vulkan side of rsx_vk_inflight.h's slot protocol ---- */
+ 
+ /* Record into slot i from empty from now on: its first command buffer and
+@@ -4234,6 +4296,7 @@
+         VK_LOG("draw batching: submission failed, waiting for the device\n");
+         vk_device_idle();
+         vk_zp_discard();
++        if (k < VK_EB_CBS) vk_eb_setup_redo(sl->cmd[k], sl->fence[k]);   /* R&C 8091 */
+         if (!sl->ncb) {
+             if (sl->sets) { pvkResetDescriptorPool(s_vk.device, sl->pool, 0); sl->sets = 0; }
+             vk_eb_record_into(user, i);
+@@ -4241,6 +4304,7 @@
+         return -1;
+     }
+     vk_zp_hand_over(i);
++    s_eb.nsetup = 0;   /* R&C 8091: the set-ups went with it */
+     sl->ncb = k + 1u;
+     if (sl->ncb < VK_EB_CBS) { s_vk.cmd = sl->cmd[sl->ncb]; s_vk.fence = sl->fence[sl->ncb]; }
+     return 0;
+@@ -4370,6 +4434,7 @@
+         for (u32 i = 0; i < s_eb.nslots; i++) vk_eb_slot_free(&s_eb.slot[i]);
+         vk_zp_switch(0);
+     }
++    free(s_eb.setup);
+     memset(&s_eb, 0, sizeof s_eb);
+     s_eb.on = -1;
+ }
+@@ -4378,6 +4443,29 @@
+ static u32 vk_eb_max(void) { return s_eb.max_draws; }
+ static void vk_eb_recorded(void) { if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush(); }
+ 
++/* An object's set-up (a new texture's or target's first layout and clear, a
++ * colour snapshot's copy) as one more batched operation: recorded into the
++ * open batch with batching on, so it neither flushes the batch nor waits;
++ * the draws that use the object come after it in the same queue order, and
++ * every batched draw starts with a full memory barrier. Without batching it
++ * is a buffer of its own, submitted and waited on as before. */
++static int vk_op_begin(void)
++{
++    if (vk_eb_active()) {
++        if (!s_eb_pending && vk_begin()) return -1;
++        s_eb_setup_open = 1;   /* its first layout moves are noted (vk_eb_setup_note) */
++        return 1;
++    }
++    return vk_begin() ? -1 : 0;
++}
++
++static int vk_op_end(int batched)
++{
++    s_eb_setup_open = 0;
++    if (batched) { vk_eb_recorded(); return 0; }
++    return vk_submit_and_wait();
++}
++
+ static VkDeviceSize vk_eb_take(VkDeviceSize* head, VkDeviceSize cap, VkDeviceSize bytes, VkDeviceSize align);
+ 
+ /* A texture upload as one more batched operation: rows staged in the ring, the

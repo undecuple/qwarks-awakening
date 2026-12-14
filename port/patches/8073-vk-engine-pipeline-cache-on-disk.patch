@@ -1,0 +1,455 @@
+R&C patch 8073 (2026-12-07): every Vulkan pipeline is created through one VkPipelineCache, kept on disk per title and
+device between runs (the Vulkan side of KZ3 patch 2031).
+
+Problem: the Vulkan backend passed VK_NULL_HANDLE as the pipeline cache to all three vkCreateGraphicsPipelines sites
+(fixed-function, guest programs, draw engine), so every run compiled every pipeline again in the driver. On Windows
+FFA's load stall is pipeline compiles (native-1124); the D3D12 path keeps a pipeline library on disk (KZ3 2031) and the
+Linux path had nothing (vulkan-families.md row 2031; shared vulkan-engine-parity.md "VkPipelineCache" row).
+Change:
+1. libs/video/rsx_vk_pipeline_cache.h (new, pure C, no Vulkan types): the file format (56-byte header: magic "RVPC",
+   format 1, vendorID, deviceID, driverVersion, pipelineCacheUUID, blob size, FNV-1a 64 of the blob; then the
+   driver's blob), rsx_vkpc_check (the file is used only when every field matches the loading device, the size is
+   the file's, the hash is the blob's, and the blob's own VkPipelineCacheHeaderVersionOne agrees: header size,
+   version 1, vendor, device, UUID) and the per-title, per-device file name.
+2. rsx_vulkan_backend.c: vk_pc_open (after the render pass, before the first pipeline) reads
+   <dir>/vk_pipeline_cache_<title id>_<vendor>_<device>.bin and seeds vkCreatePipelineCache with it when the check
+   passes (else, or when the driver refuses the data, an empty cache, logged with the reason). All three creation
+   sites use s_vk.pcache. vk_pc_save writes vkGetPipelineCacheData under a temporary name, fflush + fsync, then
+   rename (never half a file), only when pipelines were created since the last save: at most every 60 s from the
+   engine's present, and at shutdown (vk_pc_close, before the device goes). <dir>: PS3RECOMP_VK_PIPELINE_CACHE_DIR,
+   else PS3RECOMP_SPIRV_CACHE (the SPIR-V cache's folder), else "scratch" in the working directory (live draw's shader
+   cache parent; tools/run-rc-linux.sh runs each title in its own work/linux-run/<game>). The title id comes from
+   cellGame_get_title_id (weak: a host without cellGame uses the window title). Data the load check would refuse is
+   never written: lavapipe (Mesa 26.2) sizes its cache data at 32 bytes and then returns 20, a cut Vulkan header
+   (measured with a standalone probe and the RGBA16F/FP32 host fixtures, 2026-12-07); it caches no pipelines, so on
+   lavapipe this patch keeps no file and logs why once.
+Default: on. PS3RECOMP_VK_PIPELINE_CACHE=0: no file (the cache still dedupes within the run).
+ENHANCEMENT: (host-side only, no guest-visible change) a load or room that compiled its pipelines before does not
+compile them again.
+Not done: KZ3 2031's preload of recorded pipeline keys at start (the D3D12 pso_keys.bin + prewarm thread). With a
+warm VkPipelineCache each first-use create is a cache hit in the driver; a key-record prewarm on Vulkan would need the
+engine's pipeline key and template format (see 2165's not-a-gap note in vulkan-families.md).
+Mirrors: KZ3 patch 2031 (D3D12 ID3D12PipelineLibrary on disk, Project Helghast, undecuple, MIT); the SPIR-V cache's
+atomic write (rsx_shader_spirv.cpp cache_store).
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_vk_pcache.c: round trip, vendor/device/driver/UUID
+mismatches, torn file, changed byte, other format, blob Vulkan header mismatches, file names; a mutation of the size
+rule fails it). The Vulkan calls ran in the lavapipe host fixtures (run_rsx_rgba16f_test.sh, run_rsx_float32_test.sh:
+cache created, data refused as above, fixtures pass); a load of a real driver's file is untested here. Not
+run in a game (GPU held by KZ3 until 2026-12-08 23:56); first to check: FFA's load on a real Vulkan driver (RADV or NVIDIA), second run vs first.
+
+--- /dev/null
++++ b/libs/video/rsx_vk_pipeline_cache.h
+@@ -0,0 +1,165 @@
++/*
++ * ps3recomp - the Vulkan backend's pipeline cache file, apart from any host API
++ * (R&C patch 8073)
++ *
++ * The Vulkan backend creates every pipeline through one VkPipelineCache. Its
++ * data (vkGetPipelineCacheData) is saved to a file and given back to
++ * vkCreatePipelineCache at the next start, so pipelines a title built before
++ * are not compiled again (a load or a first room that compiles hundreds of
++ * pipelines stalls for seconds without it).
++ *
++ * The file is this header followed by the driver's blob:
++ *   u32 magic 'RVPC', u32 format, u32 vendorID, u32 deviceID,
++ *   u32 driverVersion, u32 reserved 0, u8 pipelineCacheUUID[16],
++ *   u64 blob bytes, u64 FNV-1a 64 of the blob             (56 bytes, LE)
++ * A file is used only when every field matches the device that loads it,
++ * the size is the file's and the hash is the blob's; the blob's own Vulkan
++ * header (VkPipelineCacheHeaderVersionOne: header size, version 1, vendor,
++ * device, UUID) must match as well. Anything else is ignored and the cache
++ * starts empty; the next save replaces the file. Drivers must reject a
++ * foreign blob themselves, but a mismatched or torn blob has crashed
++ * drivers, so it never reaches one. The file is written under a temporary
++ * name and renamed (never half a file).
++ */
++#ifndef PS3RECOMP_RSX_VK_PIPELINE_CACHE_H
++#define PS3RECOMP_RSX_VK_PIPELINE_CACHE_H
++
++#include <stddef.h>
++#include <string.h>
++#include "ps3emu/ps3types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_VKPC_MAGIC      0x43505652u   /* "RVPC" little-endian */
++#define RSX_VKPC_FORMAT     1u
++#define RSX_VKPC_HDR_BYTES  56u
++#define RSX_VKPC_MAX_BLOB   (512ull << 20)
++#define RSX_VKPC_VK_HDR_MIN 32u           /* VkPipelineCacheHeaderVersionOne */
++
++typedef struct rsx_vkpc_ident {
++    u32 vendor, device, driver;
++    u8  uuid[16];
++} rsx_vkpc_ident;
++
++enum {
++    RSX_VKPC_OK = 0,
++    RSX_VKPC_SHORT = -1,     /* smaller than the header                    */
++    RSX_VKPC_MAGIC_BAD = -2, /* not this format                            */
++    RSX_VKPC_DEVICE = -3,    /* another vendor, device or driver version   */
++    RSX_VKPC_UUID = -4,      /* another pipelineCacheUUID                  */
++    RSX_VKPC_SIZE = -5,      /* blob size not the file's, or < 32 bytes     */
++    RSX_VKPC_HASH = -6,      /* blob bytes changed                         */
++    RSX_VKPC_VK_HDR = -7     /* the blob's own Vulkan header disagrees     */
++};
++
++static inline u64 rsx_vkpc_fnv(const void* p, u64 n)
++{
++    const u8* b = (const u8*)p;
++    u64 h = 0xcbf29ce484222325ull;
++    for (u64 i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
++    return h;
++}
++
++static inline void rsx_vkpc_put32(u8* p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
++static inline u32  rsx_vkpc_get32(const u8* p) { return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24); }
++static inline void rsx_vkpc_put64(u8* p, u64 v) { rsx_vkpc_put32(p, (u32)v); rsx_vkpc_put32(p + 4, (u32)(v >> 32)); }
++static inline u64  rsx_vkpc_get64(const u8* p) { return (u64)rsx_vkpc_get32(p) | ((u64)rsx_vkpc_get32(p + 4) << 32); }
++
++/* The file header for `blob` (size bytes) saved by device `id`. */
++static inline void rsx_vkpc_header(u8 out[RSX_VKPC_HDR_BYTES], const rsx_vkpc_ident* id,
++                                   const void* blob, u64 size)
++{
++    rsx_vkpc_put32(out + 0, RSX_VKPC_MAGIC);
++    rsx_vkpc_put32(out + 4, RSX_VKPC_FORMAT);
++    rsx_vkpc_put32(out + 8, id->vendor);
++    rsx_vkpc_put32(out + 12, id->device);
++    rsx_vkpc_put32(out + 16, id->driver);
++    rsx_vkpc_put32(out + 20, 0u);
++    memcpy(out + 24, id->uuid, 16);
++    rsx_vkpc_put64(out + 40, size);
++    rsx_vkpc_put64(out + 48, rsx_vkpc_fnv(blob, size));
++}
++
++/* Checks a whole file read into memory against the loading device. On
++ * RSX_VKPC_OK, *blob and *blob_size name the driver's data inside it. */
++static inline int rsx_vkpc_check(const u8* file, u64 file_size, const rsx_vkpc_ident* id,
++                                 const u8** blob, u64* blob_size)
++{
++    *blob = NULL; *blob_size = 0;
++    if (!file || file_size < RSX_VKPC_HDR_BYTES) return RSX_VKPC_SHORT;
++    if (rsx_vkpc_get32(file) != RSX_VKPC_MAGIC || rsx_vkpc_get32(file + 4) != RSX_VKPC_FORMAT)
++        return RSX_VKPC_MAGIC_BAD;
++    if (rsx_vkpc_get32(file + 8) != id->vendor || rsx_vkpc_get32(file + 12) != id->device ||
++        rsx_vkpc_get32(file + 16) != id->driver)
++        return RSX_VKPC_DEVICE;
++    if (memcmp(file + 24, id->uuid, 16) != 0) return RSX_VKPC_UUID;
++    const u64 n = rsx_vkpc_get64(file + 40);
++    if (n != file_size - RSX_VKPC_HDR_BYTES || n > RSX_VKPC_MAX_BLOB || n < RSX_VKPC_VK_HDR_MIN)
++        return RSX_VKPC_SIZE;
++    const u8* b = file + RSX_VKPC_HDR_BYTES;
++    if (rsx_vkpc_fnv(b, n) != rsx_vkpc_get64(file + 48)) return RSX_VKPC_HASH;
++    /* VkPipelineCacheHeaderVersionOne, in the device's (little-endian) order. */
++    const u32 hsz = rsx_vkpc_get32(b);
++    if (hsz < RSX_VKPC_VK_HDR_MIN || hsz > n || rsx_vkpc_get32(b + 4) != 1u ||
++        rsx_vkpc_get32(b + 8) != id->vendor || rsx_vkpc_get32(b + 12) != id->device ||
++        memcmp(b + 16, id->uuid, 16) != 0)
++        return RSX_VKPC_VK_HDR;
++    *blob = b; *blob_size = n;
++    return RSX_VKPC_OK;
++}
++
++static inline const char* rsx_vkpc_reason(int r)
++{
++    switch (r) {
++    case RSX_VKPC_OK: return "ok";
++    case RSX_VKPC_SHORT: return "too short";
++    case RSX_VKPC_MAGIC_BAD: return "not a pipeline cache file of this format";
++    case RSX_VKPC_DEVICE: return "another vendor, device or driver version";
++    case RSX_VKPC_UUID: return "another pipelineCacheUUID";
++    case RSX_VKPC_SIZE: return "blob size does not match the file, or is below a Vulkan cache header";
++    case RSX_VKPC_HASH: return "blob hash mismatch";
++    case RSX_VKPC_VK_HDR: return "the blob's Vulkan header does not match the device";
++    default: return "?";
++    }
++}
++
++/* "<dir>/vk_pipeline_cache_<title>_<vendor>_<device>.bin": one file per title
++ * and device, the title reduced to [A-Za-z0-9_-] (empty: "default"). 0 when
++ * it does not fit. */
++static inline int rsx_vkpc_path(char* out, size_t cap, const char* dir, const char* title,
++                                const rsx_vkpc_ident* id)
++{
++    char t[64];
++    size_t k = 0;
++    for (const char* s = title ? title : ""; *s && k + 1 < sizeof t; s++) {
++        const char c = *s;
++        t[k++] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
++                 ? c : '_';
++    }
++    t[k] = '\0';
++    if (!k) memcpy(t, "default", 8);
++    static const char hex[] = "0123456789abcdef";
++    char v[9], d[9];
++    for (int i = 0; i < 8; i++) {
++        v[i] = hex[(id->vendor >> (28 - 4 * i)) & 15u];
++        d[i] = hex[(id->device >> (28 - 4 * i)) & 15u];
++    }
++    v[8] = d[8] = '\0';
++    if (!dir) return 0;
++    const size_t need = strlen(dir) + 1 + strlen("vk_pipeline_cache_") + strlen(t) + 1 + 8 + 1 + 8 + 4 + 1;
++    if (need > cap) return 0;
++    size_t o = 0;
++    #define RSX_VKPC_CAT(s_) do { const char* q_ = (s_); size_t l_ = strlen(q_); memcpy(out + o, q_, l_); o += l_; } while (0)
++    RSX_VKPC_CAT(dir); RSX_VKPC_CAT("/vk_pipeline_cache_"); RSX_VKPC_CAT(t); RSX_VKPC_CAT("_");
++    RSX_VKPC_CAT(v); RSX_VKPC_CAT("_"); RSX_VKPC_CAT(d); RSX_VKPC_CAT(".bin");
++    #undef RSX_VKPC_CAT
++    out[o] = '\0';
++    return 1;
++}
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* PS3RECOMP_RSX_VK_PIPELINE_CACHE_H */
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -53,6 +53,7 @@
+ #include "rsx_first_frame.h"    /* patch 8021 (2199's first-frame line) */
+ #include "rsx_vk_depth_bias.h"  /* R&C patch 8052 */
+ #include "rsx_border_color.h"   /* R&C patch 8060 */
++#include "rsx_vk_pipeline_cache.h"   /* R&C patch 8073 */
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+ #include "vulkan/rsx_vk_fallback_frag.spv.h"
+ 
+@@ -62,7 +63,11 @@
+ #include <SDL2/SDL_vulkan.h>
+ 
+ #include <dlfcn.h>
++#include <errno.h>      /* R&C patch 8073 */
+ #include <pthread.h>
++#include <sys/stat.h>   /* R&C patch 8073 */
++#include <time.h>       /* R&C patch 8073 */
++#include <unistd.h>     /* R&C patch 8073 */
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -97,6 +102,7 @@
+     X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkResetDescriptorPool) \
+     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+     X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
++    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) /* R&C 8073 */ \
+     X(vkCreateSampler) X(vkDestroySampler) \
+     X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
+     X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) \
+@@ -250,6 +256,13 @@
+     u32              presented;
+     const char*      dump_path;
+     u32              dump_every;       /* write every nth presented frame */
++    /* R&C patch 8073: the pipeline cache every pipeline is created through,
++     * and its file (vk_pc_open). */
++    VkPipelineCache  pcache;
++    char             pc_path[1024];
++    rsx_vkpc_ident   pc_id;
++    u32              pc_new;           /* pipelines created since the last save */
++    double           pc_saved_at;      /* monotonic seconds of the last save    */
+ } vk_state;
+ 
+ static vk_state s_vk;
+@@ -944,6 +957,144 @@
+     return 0;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Pipeline cache on disk (R&C patch 8073; the Vulkan side of KZ3 patch 2031's
++ * D3D12 pipeline library). Every pipeline (fixed, guest and engine) is
++ * created through s_vk.pcache. At start it is seeded from
++ * <dir>/vk_pipeline_cache_<title>_<vendor>_<device>.bin when that file's
++ * header matches this device (rsx_vk_pipeline_cache.h); it is saved when
++ * pipelines were created since the last save, at most every 60 s from the
++ * engine's present and at shutdown. <dir>: PS3RECOMP_VK_PIPELINE_CACHE_DIR,
++ * else the SPIR-V cache's PS3RECOMP_SPIRV_CACHE, else "scratch" in the
++ * working directory (the live-draw shader cache's default parent; a title's
++ * own run folder). PS3RECOMP_VK_PIPELINE_CACHE=0: no file (the cache still
++ * dedupes within the run). The save runs on the thread that presents; it
++ * costs one vkGetPipelineCacheData and one file write, only after new
++ * pipelines.
++ * -------------------------------------------------------------------------*/
++extern const char* cellGame_get_title_id(void) __attribute__((weak));
++
++static double vk_pc_now(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++}
++
++static void vk_pc_open(const char* title)
++{
++    s_vk.pc_path[0] = '\0';
++    const u8* seed = NULL;
++    u64 seed_size = 0;
++    u8* file = NULL;
++    const char* off = getenv("PS3RECOMP_VK_PIPELINE_CACHE");
++    if (!(off && off[0] == '0')) {
++        VkPhysicalDeviceProperties p;
++        pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
++        s_vk.pc_id.vendor = p.vendorID; s_vk.pc_id.device = p.deviceID; s_vk.pc_id.driver = p.driverVersion;
++        memcpy(s_vk.pc_id.uuid, p.pipelineCacheUUID, 16);
++        const char* dir = getenv("PS3RECOMP_VK_PIPELINE_CACHE_DIR");
++        if (!dir || !*dir) dir = getenv("PS3RECOMP_SPIRV_CACHE");
++        if (!dir || !*dir) { dir = "scratch"; mkdir(dir, 0755); }
++        const char* tid = cellGame_get_title_id ? cellGame_get_title_id() : NULL;
++        if (!rsx_vkpc_path(s_vk.pc_path, sizeof s_vk.pc_path, dir, tid && *tid ? tid : title, &s_vk.pc_id)) {
++            VK_LOG("pipeline cache: path too long under '%s', not kept on disk\n", dir);
++            s_vk.pc_path[0] = '\0';
++        }
++    }
++    if (s_vk.pc_path[0]) {
++        FILE* f = fopen(s_vk.pc_path, "rb");
++        if (f) {
++            long n = -1;
++            if (fseek(f, 0, SEEK_END) == 0) n = ftell(f);
++            if (n > 0 && (u64)n <= RSX_VKPC_MAX_BLOB + RSX_VKPC_HDR_BYTES && fseek(f, 0, SEEK_SET) == 0 &&
++                (file = (u8*)malloc((size_t)n)) != NULL && fread(file, 1, (size_t)n, f) == (size_t)n) {
++                const int r = rsx_vkpc_check(file, (u64)n, &s_vk.pc_id, &seed, &seed_size);
++                if (r != RSX_VKPC_OK) {
++                    VK_LOG("pipeline cache: '%s' not used (%s), starting empty\n", s_vk.pc_path, rsx_vkpc_reason(r));
++                    seed = NULL; seed_size = 0;
++                }
++            }
++            fclose(f);
++        }
++    }
++    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++                                     .initialDataSize = (size_t)seed_size, .pInitialData = seed };
++    VkResult r = pvkCreatePipelineCache(s_vk.device, &ci, NULL, &s_vk.pcache);
++    if (r != VK_SUCCESS && seed) {   /* the driver refused the data: start empty */
++        VK_LOG("pipeline cache: the driver refused '%s' (%d), starting empty\n", s_vk.pc_path, (int)r);
++        ci.initialDataSize = 0; ci.pInitialData = NULL; seed_size = 0;
++        r = pvkCreatePipelineCache(s_vk.device, &ci, NULL, &s_vk.pcache);
++    }
++    free(file);
++    if (r != VK_SUCCESS) {
++        s_vk.pcache = VK_NULL_HANDLE;   /* pipelines are created without one, as before */
++        VK_LOG("pipeline cache: vkCreatePipelineCache failed (%d), none\n", (int)r);
++        return;
++    }
++    s_vk.pc_new = 0;
++    s_vk.pc_saved_at = vk_pc_now();
++    if (s_vk.pc_path[0])
++        VK_LOG("pipeline cache: '%s' (%llu bytes loaded)\n", s_vk.pc_path, (unsigned long long)seed_size);
++}
++
++/* Saves when pipelines were created since the last save (force: at shutdown,
++ * whatever the time). Atomic: a temporary file, flushed, then renamed. */
++static void vk_pc_save(int force)
++{
++    if (!s_vk.pcache || !s_vk.pc_path[0] || !s_vk.pc_new) return;
++    const double now = vk_pc_now();
++    if (!force && now - s_vk.pc_saved_at < 60.0) return;
++    size_t n = 0;
++    if (pvkGetPipelineCacheData(s_vk.device, s_vk.pcache, &n, NULL) != VK_SUCCESS || !n ||
++        (u64)n > RSX_VKPC_MAX_BLOB) return;
++    u8* buf = (u8*)malloc(RSX_VKPC_HDR_BYTES + n);
++    if (!buf) return;
++    VkResult r = pvkGetPipelineCacheData(s_vk.device, s_vk.pcache, &n, buf + RSX_VKPC_HDR_BYTES);
++    if (r != VK_SUCCESS) { free(buf); return; }   /* VK_INCOMPLETE: grew meanwhile, next time */
++    rsx_vkpc_header(buf, &s_vk.pc_id, buf + RSX_VKPC_HDR_BYTES, (u64)n);
++    {   /* Never write what the load would refuse. lavapipe (Mesa 26.2) sizes
++         * its data at 32 bytes and then writes 20, a cut Vulkan header: no
++         * file, and no retry this run. */
++        const u8* chk_blob; u64 chk_n;
++        const int c = rsx_vkpc_check(buf, RSX_VKPC_HDR_BYTES + (u64)n, &s_vk.pc_id, &chk_blob, &chk_n);
++        if (c != RSX_VKPC_OK) {
++            VK_LOG("pipeline cache: the driver's data (%zu bytes) fails the file check (%s), not kept on disk\n",
++                   n, rsx_vkpc_reason(c));
++            s_vk.pc_path[0] = '\0';
++            free(buf);
++            return;
++        }
++    }
++    char tmp[sizeof s_vk.pc_path + 32];
++    snprintf(tmp, sizeof tmp, "%s.%ld.tmp", s_vk.pc_path, (long)getpid());
++    FILE* f = fopen(tmp, "wb");
++    int ok = f != NULL;
++    if (ok) {
++        ok = fwrite(buf, 1, RSX_VKPC_HDR_BYTES + n, f) == RSX_VKPC_HDR_BYTES + n;
++        ok = fflush(f) == 0 && ok;
++        ok = fsync(fileno(f)) == 0 && ok;
++        ok = fclose(f) == 0 && ok;
++    }
++    if (ok && rename(tmp, s_vk.pc_path) == 0) {
++        VK_LOG("pipeline cache: saved %zu bytes (%u new pipelines) to '%s'\n", n, s_vk.pc_new, s_vk.pc_path);
++        s_vk.pc_new = 0;
++    } else {
++        VK_LOG("pipeline cache: could not write '%s' (%s)\n", s_vk.pc_path, strerror(errno));
++        if (f) remove(tmp);
++    }
++    s_vk.pc_saved_at = now;   /* a failing disk is not retried every present */
++    free(buf);
++}
++
++static void vk_pc_close(void)
++{
++    if (!s_vk.pcache) return;
++    vk_pc_save(1);
++    pvkDestroyPipelineCache(s_vk.device, s_vk.pcache, NULL);
++    s_vk.pcache = VK_NULL_HANDLE;
++}
++
+ static int vk_create_pipeline_objects(void)
+ {
+     if (vk_create_shader(rsx_vk_fallback_vert_spv, sizeof rsx_vk_fallback_vert_spv, &s_vk.vs) ||
+@@ -1058,8 +1209,9 @@
+         .pDynamicState = &dy, .layout = s_vk.pipe_layout, .renderPass = s_vk.render_pass,
+         .subpass = 0 };
+     VkPipeline p = VK_NULL_HANDLE;
+-    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &p);
++    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gci, NULL, &p);   /* R&C 8073 */
+     if (r != VK_SUCCESS) { VK_LOG("vkCreateGraphicsPipelines failed (%d)\n", (int)r); return VK_NULL_HANDLE; }
++    s_vk.pc_new++;
+     s_vk.pipelines[slot] = p;
+     return p;
+ }
+@@ -1399,7 +1551,8 @@
+         .pDynamicState = &dy, .layout = s_g.pipe_layout, .renderPass = s_vk.render_pass,
+         .subpass = 0 };
+     VkPipeline p = VK_NULL_HANDLE;
+-    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &p);
++    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gci, NULL, &p);   /* R&C 8073 */
++    if (r == VK_SUCCESS) s_vk.pc_new++;
+     if (r != VK_SUCCESS) {
+         VK_LOG("guest pipeline: vkCreateGraphicsPipelines failed (%d)\n", (int)r);
+         return VK_NULL_HANDLE;
+@@ -2676,6 +2829,7 @@
+     s_g.last_draws = s_g.draws;
+     s_g.draws = 0;
+     vk_zp_log();
++    vk_pc_save(0);   /* R&C patch 8073: at most every 60 s, only after new pipelines */
+ }
+ 
+ /* Pixels a 2D transfer put into guest memory, pushed into the colour target
+@@ -3575,11 +3729,11 @@
+         .pViewportState = &vps, .pRasterizationState = &ras, .pMultisampleState = &ms,
+         .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
+         .layout = layout, .renderPass = rp, .subpass = 0 };
+-    if (pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL,
++    if (pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gci, NULL,   /* R&C 8073 */
+                                    &P->variant[topo_idx]) != VK_SUCCESS) {
+         VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
+         P->variant[topo_idx] = VK_NULL_HANDLE;
+-    }
++    } else s_vk.pc_new++;
+     return P->variant[topo_idx];
+ }
+ 
+@@ -4824,6 +4978,7 @@
+     if (vk_create_host_buffer(&s_vk.readback, (VkDeviceSize)s_vk.width * s_vk.height * 4u,
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return -1;
+     if (vk_create_render_pass()) return -1;
++    vk_pc_open(title);   /* R&C patch 8073: before the first pipeline */
+     if (vk_create_pipeline_objects()) return -1;
+     if (vk_guest_init()) {
+         VK_LOG("guest programs: setup failed, fixed-function path only\n");
+@@ -4901,6 +5056,7 @@
+     if (s_vk.windowed || s_vk.window) vk_window_drop(NULL);
+     if (s_vk.device) {
+         vk_device_idle();
++        vk_pc_close();   /* R&C patch 8073: saved while the device is alive */
+         vk_guest_shutdown();
+         for (int i = 0; i < VK_PIPELINE_SLOTS; i++)
+             if (s_vk.pipelines[i]) pvkDestroyPipeline(s_vk.device, s_vk.pipelines[i], NULL);

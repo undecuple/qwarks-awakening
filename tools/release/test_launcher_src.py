@@ -292,7 +292,62 @@ def test_interface_scale():
         sys.path.remove(HERE)
 
 
+def test_linked_rpcs3():
+    """public 0.4.3 rule (2026-12-14): the shipped launcher and engine carry no route for making the program and
+    no dormant hook for one: no button, dialog, task kind or text for it in main.cpp / model.h, no verb, location or
+    helper loading in catalog.py, no RPCS3 option anywhere, and no shipped file names the private helpers. The names
+    checked here are built in parts so that this shipped test does not spell them either."""
+    opt = "--" + "decrypt"
+    private = ("rpcs3_" + "decrypt", "rpcs3_" + "proc")
+    route = ("make" + "_helper", "make" + "-eboot", "Make" + " with", "Make" + "Dialog", "eboot" + "_make",
+             "make" + "Offer", "load_make" + "_helper", "run" + "_make", "spec_from_file" + "_location")
+    with open(os.path.join(ROOT, "launcher", "src", "main.cpp"), encoding="utf-8") as f:
+        raw = f.read()
+    code = re.sub(r"//[^\n]*", "", raw)
+    with open(os.path.join(ROOT, "launcher", "src", "model.h"), encoding="utf-8") as f:
+        model = f.read()
+    check(opt not in raw.lower() and opt not in model.lower() and re.search(r'"decrypt"', code) is None,
+          "main.cpp/model.h: no RPCS3 option and no decrypt command")
+    check(re.search(r'"make"', code) is None and "makeAsk" not in code,
+          "main.cpp: no make task kind and no make dialog state")
+    check(re.search(r'"rpcs3\.exe"|"rpcs3"\s*[,}]|net\.rpcs3', code) is None and "flatpak" not in code.lower()
+          and code.count("SDL_CreateProcessWithProperties(") == 2,
+          "main.cpp: never names an RPCS3 program; processes start only in its two engine/helper runners")
+    src = open(os.path.join(HERE, "catalog.py"), encoding="utf-8").read()
+    check(opt not in src.lower() and "make_with" not in src, "catalog.py: no RPCS3 option and no make_with rows read")
+    check("def make_target(" in src and "def program_name(" in src,
+          "catalog.py: keeps make_target / program_name (the per-game program file names)")
+    for rel_path in ("tools/release/catalog.py", "tools/release/pack_zip.py", "tools/release/pack_linux.py",
+                     "launcher/src/main.cpp", "launcher/src/model.h", "data/titles/catalog.json", "installer/rc.iss"):
+        with open(os.path.join(ROOT, rel_path), encoding="utf-8") as f:
+            text = f.read()
+        hits = [w for w in private + route if w in text]
+        check(not hits, f"{rel_path}: no private helper name and no make route or hook", hits)
+
+
+def test_program_names_and_scan_problems():
+    """Issues #58/#59 (0.4.3): the launcher names each game's own program file (library.json `program`: EBOOT.elf,
+    RC1.ppu.elf ...) in the Add drawer, the details and the Files page, and shows the scan's skipped files."""
+    with open(os.path.join(ROOT, "launcher", "src", "main.cpp"), encoding="utf-8") as f:
+        code = re.sub(r"//[^\n]*", "", f.read())
+    with open(os.path.join(ROOT, "launcher", "src", "model.h"), encoding="utf-8") as f:
+        m = f.read()
+    check('g.program = j["program"].str()' in m and 'root["scan_problems"]' in m,
+          "model.h: reads each game's `program` and the library's `scan_problems`")
+    check('"EBOOT.elf (decrypted)"' not in code and 'PropRow("EBOOT.elf"' not in code
+          and "The decrypted EBOOT.elf, made" not in code,
+          "main.cpp: no fixed EBOOT.elf label in the Files slot, the details or the Add drawer")
+    check("RowX(SlotLabel(g, i).c_str()" in code and 'g.program + " (decrypted)"' in code
+          and code.count("PropRow(g.program.c_str()") == 2,
+          "main.cpp: the Files slot and the details name the game's program")
+    check('"The decrypted " + g.program + ", made from your own copy' in code and "progs += (progs.empty()" in code
+          and "ch.program" in code, "main.cpp: the Add drawer names the program (the Collection: each game's)")
+    lib = re.search(r"static void LibraryScreen\(float W\) \{(.*?)\n\}", code, re.S)
+    check(lib is not None and "A.lib.scanProblems" in lib.group(1), "main.cpp: the Library page shows the scan's skipped files")
+
+
 def main():
+    test_linked_rpcs3()
     test_catalog_imports()
     test_interface_scale()
     test_firstrun_ux()
@@ -303,6 +358,7 @@ def main():
     test_exit_status()
     test_phase4()
     test_unofficial()
+    test_program_names_and_scan_problems()
     print("test_launcher_src:", "FAIL" if FAILS else "PASS")
     return 1 if FAILS else 0
 

@@ -1,0 +1,707 @@
+R&C patch 7147 (2026-12-09): 7145's span reuse made exact against tracked guest writes: a write generation per 1 KB
+page (LD_VG_SPAN_REUSE=1/2 only; 0 and 3 unchanged).
+
+Problem: 7145's verify run (rc2-span2-1209) found reused vertex spans whose guest bytes had changed, and 7146's run
+(rc2-spandiag-1209, exe b493ac58) named the writer of every one: SPU DMA puts (SPU 0) of 0xF4-0x110 bytes into a large
+indexed vertex array (~112 KB entry) 1-45 draws after its upload, no ring change, no unknown writer, no get-publish.
+Tracked writes per frame there: spu-put 2610 / 5.0 MB, ppu-store 2188 / 34 KB.
+Change (rsx_vg_span_gen.h has the rule and the full ordering argument):
+- a global write sequence and, per RSX location (0 local, 1 IO-mapped main memory) and per 1 KB page of the first
+  256 MB of its offset space, the sequence number of the last tracked write that touched the page (u64, CAS max). Every
+  tracked write raises it: in ld_td_mark (all writer kinds: SPU puts, fs reads, PPU stores into NOTE pages, NV0039,
+  NV3089, NV308A, write-backs) and, because 2033's SPU note comes BEFORE the put's copy, again AFTER the copy through a
+  new SPU hook (spu_coherency.c g_spu_guest_write_done_hook: DMA PUT in spu_dma.h, SDCRZ, PUTLLC success and PUTLLUC in
+  spu_channels.c, raw-SPU PUT in spu_raw.c), installed by cellGcmSys.c only with LD_VG_SPAN_REUSE=1/2 (generation only,
+  no page bitmap). PPU stores and fs reads note after their bytes already; the walker's own writes are on its thread.
+- each fresh span is resolved to (location, offset) once, at its upload (cellGcmSys.c cellGcm_vg_span_track: local
+  memory, or IO-mapped main memory with consecutive IO pages; the walker's guest_ptr of the result must give the same
+  host pointer; otherwise the span is not indexed, counted as untracked). The index entry keeps location, offset and
+  E = sequence + 1 read BEFORE the ring copy (rsx_vgs_write_g). Page size 1 KB: a 0x100-byte put kills only the
+  contained ranges within its 1-2 KB; 2 x 262,144 pages x 8 B = 4 MB of zero pages, touched only where writes land.
+- a contained range is reused only when every 1 KB page of THAT range (not the whole entry) has generation < E
+  (rsx_vgs_match: else the next containing entry, else copied fresh and counted killed-by-write). An IO map change
+  (s_gcm_io_map_gen, bumped after every EA<->IO table change) forgets the index.
+- PPU stores: the NOTE bit is set on every fresh main-memory span's pages at its upload (from 128 bytes before it: a
+  store tests only its first byte's page), before E is read; when a bit was set just now FlushProcessWriteBuffers runs,
+  so a PPU store whose relaxed NOTE test still read 0 has its bytes visible to the copy, and every later store notes.
+  Spans are refused when the PPU note hook is off (LD_PPU_STORE_NOTE=0). Cost risk: every PPU store into a page with a
+  vertex span now goes through gcm_ppu_note_pages_ea and ld_td_mark (the 64 KB texture page bitmap too, which only
+  hashes more). 7146's run had the same NOTE pages: 2188 notes / 34 KB per frame; counted here as ppu-notes.
+Ordering (read in code, x86-64; host test part 3): a write whose last mark took w <= E - 1 did so before the walker's
+acquire load of the sequence (RMWs are in that load's release sequence), so its bytes are in the copy; a write whose
+last mark took w >= E raised its pages to >= E before its thread returned from the put/store/read, so a draw the guest
+ordered after it (label, put pointer, PPU kick, read by the walker before the gen loads, acquire fence in
+rsx_vgs_place) is refused. A write the guest did not order before the draw races with the draw on the console too.
+[vg-span] line, modes 1/2: killed-by-write, untracked, forget-map, note-pages, note-flushes and ppu-notes per frame.
+7146's diagnostic follows the same ways (rsx_vgs_match, rsx_vgs_indexes).
+Cost (host micro-bench, test_vg_span_gen bench lines): a contained-range check 1 ns (1 page) / 5.5 ns (20 pages) /
+33 ns (112 pages); a 256-byte put's mark 9 ns uncontended. ASSUMPTION (guess, not measured in the game): the RC2
+flyover's ~17.7k contained spans per flip cost well under 1 ms of walker time; the ~5.2k extra SPU marks per frame
+(2 per put) and ~2.2k PPU notes cost under 0.2 ms per frame across threads, besides contention on the sequence line.
+ASSUMPTION: writers left untracked, each with whether RC2 can hit it -- host HLE stores into guest memory through
+ppu_memory.h's inline vm_write* (libs/ code: sysutil, savedata, ...; not vertex arrays in 7146's run) and
+_sys_memcpy/_sys_memset (RC2 imports neither); a PPU store whose NOTE test raced with the bit set at the very
+start (cellGcmInit's local-window install has no flush; it is frames before the first draw); writes before cellGcmInit
+installed the hooks (the walker reuses nothing until it is armed). 7146's run saw no unknown writer.
+Host test: port/rc/tests/run_vg_span_gen_test.sh (gcc and clang, 4 mutants). Not run in the game.
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -4242,11 +4242,40 @@
+                     __atomic_load_n(&g_vgsd_draw, __ATOMIC_RELAXED));
+ }
+ 
++/* R&C patch 7147: per-1 KB-page write generations for the span reuse of patch 7145 (LD_VG_SPAN_REUSE=1/2;
++ * rsx_vg_span_gen.h has the rule and the ordering argument). Every tracked write raises them here (ld_td_mark, all
++ * writer kinds) and, for SPU writes whose ld_td_mark note comes before the copy, again after the copy
++ * (rsx_live_draw_note_guest_write_gen through cellGcmSys.c's done hook). g_vgg_on: -1 until the first use reads the
++ * environment (every thread computes the same value, so no thread ever sees it go from 0 to 1); 0 = one load and a
++ * not-taken branch per tracked write. g_vgg_armed: cellGcmSys.c installed the SPU done hook (at cellGcmInit, before
++ * the first draw); the walker reuses nothing until then. 4 MB of zero pages, touched where tracked writes land. */
++#include "rsx_vg_span_gen.h"
++static rsx_vgg g_vgg;
++static volatile int g_vgg_on = -1;
++static volatile int g_vgg_armed;
++int rsx_live_draw_vg_gen_on(void)
++{
++    int v = __atomic_load_n(&g_vgg_on, __ATOMIC_RELAXED);
++    if (__builtin_expect(v < 0, 0)) {
++        const char* e = getenv("LD_VG_SPAN_REUSE");
++        v = (e && (e[0] == '1' || e[0] == '2') && !e[1]) ? 1 : 0;   /* ld_vgs_mode's modes 1 and 2 */
++        __atomic_store_n(&g_vgg_on, v, __ATOMIC_RELAXED);
++    }
++    return v;
++}
++void rsx_live_draw_vg_gen_arm(void) { __atomic_store_n(&g_vgg_armed, 1, __ATOMIC_RELEASE); }
++/* Any thread (cellGcmSys.c's SPU done hook): the bytes of a write to [offset, offset + size) of `location` landed. */
++void rsx_live_draw_note_guest_write_gen(u32 location, u32 offset, u32 size)
++{
++    if (rsx_live_draw_vg_gen_on()) rsx_vgg_mark(&g_vgg, location, offset, size);
++}
++
+ /* Any thread. Marks the 64 KB pages of [offset, offset+size) in `location`. */
+ static void ld_td_mark(u32 location, u32 offset, u32 size)
+ {
+     if (location > 1u || !size) return;
+     if (g_vgsd_on) ld_vgsd_note_write(location, offset, size);   /* R&C patch 7146 diagnostic */
++    if (rsx_live_draw_vg_gen_on()) rsx_vgg_mark(&g_vgg, location, offset, size);   /* R&C patch 7147 */
+     const u64 end = (u64)offset + size - 1u;
+     const u32 p0 = offset >> 16, p1 = (u32)(end > 0xFFFFFFFFull ? 0xFFFFFFFFull : end) >> 16;
+     if (ld_sf_mode()) ld_sf_stamp(g_ld_sf_pg[location], offset, size, (u32)InterlockedIncrement(&g_ld_sf_seq));   /* patch 2137 */
+@@ -12101,6 +12130,10 @@
+     int slab_ok; u32 slab_off, slab_used, slab_epoch; const u8* slab_mapped;
+     unsigned long long draws, spans, contained, contained_bytes, block_bytes, span_bytes, forget_method, forget_stamp,
+         slabs, verify_bad, frames;
++    /* R&C patch 7147: spans refused by a tracked write, fresh spans not indexed (untrackable), index forgets on an IO
++     * map change, PPU store NOTE pages set and the flushes that published them, PPU notes at the last line */
++    unsigned long long killed, untracked, forget_map, note_pages, note_flush, ppu_notes_at;
++    unsigned map_gen;
+ } g_vgs = { .mode = -1 };
+ static int ld_vgs_mode(void)
+ {
+@@ -12111,6 +12144,10 @@
+             fprintf(stderr, "[vg-span] LD_VG_SPAN_REUSE=%s: %s\n", e,
+                     g_vgs.mode == 1 ? "on" : g_vgs.mode == 2 ? "on, verify every reused span" :
+                     g_vgs.mode == 3 ? "count only (blocks as before)" : "off (1, 2 or 3)");
++        if (g_vgs.mode == 1 || g_vgs.mode == 2)   /* R&C patch 7147 */
++            fprintf(stderr, "[vg-span] patch 7147: reuse checked against tracked writes (1 KB page generations, %s)\n",
++                    __atomic_load_n(&g_vgg_armed, __ATOMIC_ACQUIRE) ? "armed"
++                        : "NOT armed: no SPU done hook yet, nothing reused until cellGcmInit installs it");
+         const char* d = getenv("LD_VG_SPAN_DIAG");   /* R&C patch 7146 */
+         if (d && *d && *d != '0') {
+             if (g_vgs.mode == 2) __atomic_store_n(&g_vgsd_on, 1, __ATOMIC_RELEASE);
+@@ -12157,12 +12194,10 @@
+         const rsx_vg_span* sp = &dc.vg_d.span[i];
+         if (!g_vgs.l.fresh[i]) continue;   /* reused: its ring bytes matched */
+         const uintptr_t s = (uintptr_t)sp->src;
+-        u32 w = RSX_VGS_WAYS;
+-        for (u32 k = 0; k < x->n; k++) {   /* rsx_vgs_find's first match */
+-            const rsx_vgs_entry* en = &x->e[k];
+-            if (s >= en->src && s - en->src <= en->bytes && sp->bytes <= en->bytes - (u32)(s - en->src)) { w = k; break; }
+-        }
+-        if (w == RSX_VGS_WAYS) continue;   /* not contained: fresh anyway */
++        int killed;   /* R&C 7147: rsx_vgs_find's way (with the write generations: the first way no write refused) */
++        const int wm = rsx_vgs_match(x, sp->src, sp->bytes, &killed);
++        if (wm < 0) continue;   /* not contained (or refused by a tracked write): fresh anyway */
++        const u32 w = (u32)wm;
+         const rsx_vgs_entry* en = &x->e[w];
+         const u32 in = (u32)(s - en->src);
+         const u8* ring = g.vb_mapped + en->off + in;
+@@ -12218,7 +12253,7 @@
+ {
+     u32 n = g_vgs.x.n, nx = g_vgs.x.next;
+     for (u32 i = 0; i < dc.vg_d.n_span; i++) {
+-        if (!g_vgs.l.fresh[i]) continue;
++        if (!rsx_vgs_indexes(&g_vgs.x, &g_vgs.l, i)) continue;   /* R&C 7147: the spans rsx_vgs_commit indexes */
+         u32 w;
+         if (n < RSX_VGS_WAYS) w = n++;
+         else { w = nx; nx = (nx + 1u) % RSX_VGS_WAYS; }
+@@ -12341,13 +12376,41 @@
+ /* R&C patch 7145: plan the ring layout of this draw's block (mode 1-3; a draw that uploads a block, no LD_VB_DEVICE, no
+  * inline vertices). Returns the ring bytes the block takes after the 256-byte-aligned payload end: today's block for
+  * mode 3, else the new slab (when this draw opens one) and the fresh spans. */
++extern int cellGcm_vg_span_track(u32 ea, u32 size, u32* loc, u32* off) __attribute__((weak));   /* R&C 7147 */
++extern unsigned cellGcm_io_map_gen(void) __attribute__((weak));                                     /* R&C 7147 */
++extern unsigned long long cellGcm_ppu_note_count(void) __attribute__((weak));                        /* R&C 7147 */
++/* R&C patch 7147: rsx_vgs_resolve_fn for live draw. The span's EA (host pointer - vm_base) to its RSX location and
++ * offset through cellGcmSys.c's tables (which also set the PPU store NOTE bit on main-memory pages); the walker's own
++ * resolve of that location and offset must give the same host pointer, else the span is not indexed. */
++static int ld_vgg_resolve(void* user, const u8* src, u32 bytes, u32* loc, u32* off)
++{
++    (void)user;
++    if (!cellGcm_vg_span_track || !vm_base || src < vm_base || (u64)(src - vm_base) + bytes > 0x100000000ull) return -1;
++    const int r = cellGcm_vg_span_track((u32)(src - vm_base), bytes, loc, off);
++    if (r >= 0 && guest_ptr(*loc, *off, bytes) != src) return -1;
++    return r;
++}
+ static u64 ld_vgs_plan(int mode)
+ {
+     if (rsx_vgs_check(&g_vgs.x, g_vgr_epoch, g_gcm_walk_pass, g.vb_mapped)) g_vgs.forget_stamp++;
+     g_vgs.new_slab = !(g_vgs.slab_ok && g_vgs.slab_epoch == g_vgr_epoch && g_vgs.slab_mapped == g.vb_mapped &&
+                        g_vgs.slab_used < LD_VGS_SLAB_SLOTS);
++    /* R&C patch 7147: modes 1/2 check every reuse against the write generations; an IO map change forgets the index
++     * (its entries' offsets came from the old map); before the SPU done hook is armed nothing is reused. */
++    int gen_ok = 1;
++    if (mode == 1 || mode == 2) {
++        gen_ok = __atomic_load_n(&g_vgg_armed, __ATOMIC_ACQUIRE) && cellGcm_vg_span_track && cellGcm_io_map_gen;
++        g_vgs.x.gen = gen_ok ? &g_vgg : NULL;   /* not armed: entries keep location 2, never clean once armed */
++        if (gen_ok) {
++            const unsigned mg = cellGcm_io_map_gen();
++            if (mg != g_vgs.map_gen) {
++                if (g_vgs.x.n) { rsx_vgs_clear(&g_vgs.x); g_vgs.forget_map++; }
++                g_vgs.map_gen = mg;
++            }
++        }
++    }
+     /* a new slab lies above every indexed span, so its tables cannot reach them: nothing reused (cleared at commit) */
+-    rsx_vgs_place(&dc.vg_d, g_vgs.new_slab ? NULL : &g_vgs.x, mode == 2 ? g.vb_mapped : NULL, &g_vgs.l);
++    rsx_vgs_place(&dc.vg_d, g_vgs.new_slab || !gen_ok ? NULL : &g_vgs.x, mode == 2 ? g.vb_mapped : NULL, &g_vgs.l);
+     if (g_vgsd_on && mode == 2 && g_vgs.l.verify_bad && !g_vgs.new_slab) ld_vgsd_mismatch();   /* R&C 7146 diagnostic */
+     if (mode == 3) return dc.vg_d.block_bytes;
+     return (g_vgs.new_slab ? (u64)LD_VGS_SLAB_BYTES : 0u) + g_vgs.l.fresh_bytes;
+@@ -12359,7 +12422,17 @@
+     if (g_vgs.new_slab) { g_vgs.slab_at = at; g_vgs.tab = at; g_vgs.fresh_off = at + LD_VGS_SLAB_BYTES; }
+     else { g_vgs.tab = g_vgs.slab_off + g_vgs.slab_used * RSX_VG_TABLE_BYTES; g_vgs.fresh_off = at; }
+     const u32 vgsd_head = g_vgsd_on ? rsx_vgsd_head(&g_vgsd_ring) : 0u;   /* R&C 7146: writes from here on */
++    if (g_vgs.x.gen) {
++        /* R&C patch 7147: each fresh span's location and offset (and the PPU store NOTE bit on its main-memory pages);
++         * when a bit was set just now, FlushProcessWriteBuffers makes every thread run a full barrier, so a PPU store
++         * whose NOTE test still read the old byte has its bytes visible to the copy below, and every later store
++         * sees the bit. Then E (the write sequence) is read and the spans are copied: rsx_vgs_write_g. */
++        const int noted = rsx_vgs_track(&dc.vg_d, &g_vgs.l, ld_vgg_resolve, NULL);
++        if (noted > 0) { FlushProcessWriteBuffers(); g_vgs.note_flush++; g_vgs.note_pages += (u32)noted; }
++        rsx_vgs_write_g(&dc.vg_d, &g_vgs.l, g.vb_mapped, g_vgs.tab, g_vgs.fresh_off, g_vgs.x.gen);
++    } else {
+     rsx_vgs_write(&dc.vg_d, &g_vgs.l, g.vb_mapped, g_vgs.tab, g_vgs.fresh_off);
++    }
+     if (g_vgsd_on) ld_vgsd_stage(vgsd_head);   /* R&C 7146: the guest bytes the fresh spans just took */
+     return g.vb_mapped + g_vgs.tab;
+ }
+@@ -12384,6 +12457,8 @@
+     g_vgs.contained_bytes += g_vgs.l.reused_bytes; g_vgs.verify_bad += g_vgs.l.verify_bad;
+     g_vgs.block_bytes += dc.vg_d.block_bytes;
+     g_vgs.span_bytes += RSX_VG_TABLE_BYTES + g_vgs.l.fresh_bytes;
++    g_vgs.killed += g_vgs.l.n_killed;                    /* R&C 7147 */
++    if (g_vgs.x.gen) g_vgs.untracked += g_vgs.l.n_untracked;
+ }
+ static void ld_vgs_frame(void)   /* at each flip, from ld_vg_frame */
+ {
+@@ -12391,15 +12466,27 @@
+     if (++g_vgs.frames < 60) return;
+     const double n = (double)g_vgs.frames;
+     if (g_vgsd_on) ld_vgsd_frame(n);   /* R&C patch 7146 */
++    /* R&C patch 7147: killed-by-write (contained spans a tracked write refused, copied fresh), untracked (fresh spans
++     * not indexed), forget-map, PPU store NOTE pages set / flushes, PPU store notes (all pages with the bit) */
++    char gen[192] = "";
++    if (g_vgs.x.gen) {
++        const unsigned long long pn = cellGcm_ppu_note_count ? cellGcm_ppu_note_count() : 0u;
++        snprintf(gen, sizeof gen, " killed-by-write=%.1f untracked=%.1f forget-map=%.2f note-pages=%.1f note-flushes=%.2f"
++                                  " ppu-notes=%.0f",
++                 g_vgs.killed / n, g_vgs.untracked / n, g_vgs.forget_map / n, g_vgs.note_pages / n, g_vgs.note_flush / n,
++                 (double)(pn - g_vgs.ppu_notes_at) / n);
++        g_vgs.ppu_notes_at = pn;
++    }
+     fprintf(stderr, "[vg-span] frame=%u mode=%d per-frame: block draws=%.1f spans=%.1f contained=%.1f (%.1fKB)"
+                     " copied-without=%.1fKB copied-with=%.1fKB (%s) slabs=%.2f forget-by-method=%.1f"
+-                    " forget-lap-pass-slot-slab=%.1f verify-bad=%llu\n",
++                    " forget-lap-pass-slot-slab=%.1f verify-bad=%llu%s\n",
+             g_ld_frames, g_vgs.mode, g_vgs.draws / n, g_vgs.spans / n, g_vgs.contained / n,
+             g_vgs.contained_bytes / n / 1024.0, g_vgs.block_bytes / n / 1024.0, g_vgs.span_bytes / n / 1024.0,
+             g_vgs.mode == 3 ? "with = would be" : "with = copied", g_vgs.slabs / n, g_vgs.forget_method / n,
+-            g_vgs.forget_stamp / n, g_vgs.verify_bad);
++            g_vgs.forget_stamp / n, g_vgs.verify_bad, gen);
+     g_vgs.draws = g_vgs.spans = g_vgs.contained = g_vgs.contained_bytes = g_vgs.block_bytes = g_vgs.span_bytes = 0;
+     g_vgs.forget_method = g_vgs.forget_stamp = g_vgs.slabs = g_vgs.frames = 0;
++    g_vgs.killed = g_vgs.untracked = g_vgs.forget_map = g_vgs.note_pages = g_vgs.note_flush = 0;   /* R&C 7147 */
+ }
+ 
+ /* R&C patch 7012 (diagnostic, default off): LD_VTX_GPU_VERIFY=1 decodes every GPU-fetch draw on the CPU twice -- through
+diff --git a/libs/video/rsx_vg_span_reuse.h b/libs/video/rsx_vg_span_reuse.h
+--- a/libs/video/rsx_vg_span_reuse.h
++++ b/libs/video/rsx_vg_span_reuse.h
+@@ -25,21 +25,30 @@
+  * between; LD_VG_SPAN_REUSE=2 also compares the ring bytes with the guest on every reuse). The clamp keeps any
+  * address at or below lim, inside the ring. With no span reused and the table inline (tab = the block start, fresh
+  * spans from tab + 512) the bytes are exactly rsx_vg_write_block's (host test).
+- * Host test: port/rc/tests/run_vg_span_reuse_test.sh.
++ * R&C patch 7147: with x->gen set (rsx_vg_span_gen.h) the condition "the bytes did not change since the upload" is
++ * checked against tracked guest writes: each entry keeps its RSX location, the offset of its first byte and the write
++ * sequence E read before its ring copy (rsx_vgs_write_g); a contained range is reused only when every 1 KB page of
++ * THAT range has no tracked write with w >= E (else the next containing entry is tried, then the span is copied fresh
++ * and counted in n_killed). Only spans the resolver could place in one location contiguously are indexed. x->gen NULL
++ * = the 7145 rule (the host tests of 7145 and mode 3).
++ * Host test: port/rc/tests/run_vg_span_reuse_test.sh, run_vg_span_gen_test.sh (7147).
+  */
+ #ifndef PS3RECOMP_RSX_VG_SPAN_REUSE_H
+ #define PS3RECOMP_RSX_VG_SPAN_REUSE_H
+ 
+ #include "rsx_vtx_gpu.h"
++#include "rsx_vg_span_gen.h"   /* R&C patch 7147 */
+ 
+ #define RSX_VGS_WAYS 32u            /* spans kept per index (the most recent uploads) */
+ #define RSX_VGS_NONE 0xFFFFFFFFu
+ 
+-typedef struct rsx_vgs_entry { uintptr_t src; u32 bytes; u32 off; } rsx_vgs_entry;   /* off: ring offset of src */
++/* off: ring offset of src. R&C 7147 (x->gen set): loc / roff = RSX location and offset of src, seq = E. */
++typedef struct rsx_vgs_entry { uintptr_t src; u32 bytes; u32 off; u32 loc, roff; u64 seq; } rsx_vgs_entry;
+ typedef struct rsx_vgs_index {
+     rsx_vgs_entry e[RSX_VGS_WAYS];
+     u32 n, next;                    /* entries in use (the first n), next slot to overwrite once full */
+     u32 epoch, pass; const void* mapped;   /* the lap, walker pass and frame slot the entries belong to */
++    const rsx_vgg* gen;             /* R&C 7147: write generations to check entries against, NULL = 7145 rule */
+ } rsx_vgs_index;
+ 
+ static inline void rsx_vgs_clear(rsx_vgs_index* x) { x->n = 0; x->next = 0; }
+@@ -54,33 +63,58 @@
+     return had;
+ }
+ 
+-/* The ring offset of src's first byte when [src, src + bytes) lies inside an indexed span, else RSX_VGS_NONE. */
+-static inline u32 rsx_vgs_find(const rsx_vgs_index* x, const u8* src, u32 bytes)
++/* R&C patch 7147: the index way whose span contains [src, src + bytes) and, with x->gen, whose contained range saw no
++ * tracked write since the way's upload (the first such way), else -1. *killed = 1 when a way contained the range but
++ * a write refused it (and no later way took it). */
++static inline int rsx_vgs_match(const rsx_vgs_index* x, const u8* src, u32 bytes, int* killed)
+ {
+     const uintptr_t s = (uintptr_t)src;
++    *killed = 0;
+     for (u32 i = 0; i < x->n; i++) {
+         const rsx_vgs_entry* en = &x->e[i];
+-        if (s >= en->src && s - en->src <= en->bytes && bytes <= en->bytes - (u32)(s - en->src))
+-            return en->off + (u32)(s - en->src);
++        if (!(s >= en->src && s - en->src <= en->bytes && bytes <= en->bytes - (u32)(s - en->src))) continue;
++        if (x->gen && !rsx_vgg_clean(x->gen, en->loc, en->roff + (u32)(s - en->src), bytes, en->seq)) {
++            *killed = 1;
++            continue;
++        }
++        *killed = 0;
++        return (int)i;
+     }
+-    return RSX_VGS_NONE;
++    return -1;
++}
++
++/* The ring offset of src's first byte when [src, src + bytes) lies inside an indexed span (and, with x->gen, no
++ * tracked write touched that range since the span's upload), else RSX_VGS_NONE. */
++static inline u32 rsx_vgs_find(const rsx_vgs_index* x, const u8* src, u32 bytes)
++{
++    int killed;
++    const int w = rsx_vgs_match(x, src, bytes, &killed);
++    return w < 0 ? RSX_VGS_NONE : x->e[w].off + (u32)((uintptr_t)src - x->e[w].src);
+ }
+ 
+-static inline void rsx_vgs_add(rsx_vgs_index* x, const u8* src, u32 bytes, u32 off)
++static inline rsx_vgs_entry* rsx_vgs_add(rsx_vgs_index* x, const u8* src, u32 bytes, u32 off)
+ {
+     rsx_vgs_entry* en;
+     if (x->n < RSX_VGS_WAYS) en = &x->e[x->n++];
+     else { en = &x->e[x->next]; x->next = (x->next + 1u) % RSX_VGS_WAYS; }
+     en->src = (uintptr_t)src; en->bytes = bytes; en->off = off;
++    en->loc = 2u; en->roff = 0; en->seq = 0;   /* R&C 7147: untracked (rsx_vgs_commit fills them) */
++    return en;
+ }
+ 
+ /* Where each span of a draw goes: at[i] = its ring offset when reused (fresh[i] = 0), else its offset relative to the
+  * start of the draw's fresh-span area (fresh[i] = 1; placed as rsx_vg_plan places spans after the table: 16-byte
+- * steps plus the host address mod 4). fresh_bytes: the area's size, a multiple of 16. */
++ * steps plus the host address mod 4). fresh_bytes: the area's size, a multiple of 16.
++ * R&C 7147: n_killed = spans contained in an indexed span but refused by a tracked write (copied fresh); per fresh
++ * span loc/roff/trk from rsx_vgs_track (trk = 1: one location, contiguous, indexable), seq = E of rsx_vgs_write_g. */
+ typedef struct rsx_vgs_layout {
+     u32 at[RSX_DSP_NUM_VERTEX_ATTR];
+     u8 fresh[RSX_DSP_NUM_VERTEX_ATTR];
+     u32 fresh_bytes, n_reused, reused_bytes, verify_bad;
++    u32 n_killed, n_untracked;                  /* R&C 7147 */
++    u32 loc[RSX_DSP_NUM_VERTEX_ATTR], roff[RSX_DSP_NUM_VERTEX_ATTR];
++    u8 trk[RSX_DSP_NUM_VERTEX_ATTR];
++    u64 seq;
+ } rsx_vgs_layout;
+ 
+ /* x may be NULL (nothing reused). ring != NULL (LD_VG_SPAN_REUSE=2): every contained span's ring bytes are compared
+@@ -88,15 +122,20 @@
+ static inline void rsx_vgs_place(const rsx_vg_draw* d, const rsx_vgs_index* x, const u8* ring, rsx_vgs_layout* L)
+ {
+     u64 cursor = 0;
+-    L->n_reused = 0; L->reused_bytes = 0; L->verify_bad = 0;
++    L->n_reused = 0; L->reused_bytes = 0; L->verify_bad = 0; L->n_killed = 0;
++    /* R&C 7147: the gen loads below come after whatever told the walker about this draw (see rsx_vg_span_gen.h) */
++    if (x && x->gen) __atomic_thread_fence(__ATOMIC_ACQUIRE);
+     for (u32 i = 0; i < d->n_span; i++) {
+         const rsx_vg_span* sp = &d->span[i];
+-        u32 at = x ? rsx_vgs_find(x, sp->src, sp->bytes) : RSX_VGS_NONE;
++        int killed = 0;
++        const int w = x ? rsx_vgs_match(x, sp->src, sp->bytes, &killed) : -1;
++        u32 at = w < 0 ? RSX_VGS_NONE : x->e[w].off + (u32)((uintptr_t)sp->src - x->e[w].src);
+         if (at != RSX_VGS_NONE && ring && memcmp(ring + at, sp->src, sp->bytes)) { L->verify_bad++; at = RSX_VGS_NONE; }
+         if (at != RSX_VGS_NONE) {
+             L->at[i] = at; L->fresh[i] = 0; L->n_reused++; L->reused_bytes += sp->bytes;
+             continue;
+         }
++        L->n_killed += (u32)killed;
+         cursor = ((cursor + 15u) & ~(u64)15u) + ((uintptr_t)sp->src & 3u);
+         L->at[i] = (u32)cursor; L->fresh[i] = 1;
+         cursor += sp->bytes;
+@@ -104,6 +143,28 @@
+     L->fresh_bytes = (u32)((cursor + 15u) & ~(u64)15u);
+ }
+ 
++/* R&C patch 7147: where a fresh span's guest bytes live for the RSX. Returns < 0 when the span cannot be tracked (not
++ * in one location contiguously, past the tracked 256 MB, or a writer to it that would not mark: live draw refuses
++ * IO-mapped main memory without the PPU store note hook), else the number of PPU store NOTE pages it set now (the
++ * caller then makes every thread see them before the copy: rsx_vgs_write_g's caller, FlushProcessWriteBuffers). */
++typedef int (*rsx_vgs_resolve_fn)(void* user, const u8* src, u32 bytes, u32* loc, u32* off);
++/* Fill L->loc/roff/trk for the fresh spans; returns the NOTE pages set now. Before rsx_vgs_write_g. */
++static inline int rsx_vgs_track(const rsx_vg_draw* d, rsx_vgs_layout* L, rsx_vgs_resolve_fn resolve, void* user)
++{
++    int noted = 0;
++    L->n_untracked = 0;
++    for (u32 i = 0; i < d->n_span; i++) {
++        L->trk[i] = 0;
++        if (!L->fresh[i]) continue;
++        u32 loc = 2u, off = 0;
++        const int r = resolve ? resolve(user, d->span[i].src, d->span[i].bytes, &loc, &off) : -1;
++        if (r < 0 || loc > 1u || (u64)off + d->span[i].bytes > RSX_VGG_LOC_BYTES) { L->n_untracked++; continue; }
++        L->trk[i] = 1; L->loc[i] = loc; L->roff[i] = off;
++        noted += r;
++    }
++    return noted;
++}
++
+ /* Write the draw's table at ring offset tab (rows rebased to the spans' ring offsets) and its fresh spans from ring
+  * offset fresh_off on. ring = the ring's host base. Requires every span's ring offset >= tab (see the top). */
+ static inline void rsx_vgs_write(const rsx_vg_draw* d, const rsx_vgs_layout* L, u8* ring, u32 tab, u32 fresh_off)
+@@ -126,11 +187,34 @@
+     memcpy(ring + tab, t, sizeof t);
+ }
+ 
+-/* After the draw committed its ring bytes: index its fresh spans. */
++/* R&C patch 7147: rsx_vgs_write with the entry sequence read BEFORE the copy (gen NULL: rsx_vgs_write, seq 0).
++ * RSX_VGS_AFTER_COPY is a host-test hook (a write landing right after the copy). */
++#ifndef RSX_VGS_AFTER_COPY
++#define RSX_VGS_AFTER_COPY() ((void)0)
++#endif
++static inline void rsx_vgs_write_g(const rsx_vg_draw* d, rsx_vgs_layout* L, u8* ring, u32 tab, u32 fresh_off,
++                                   const rsx_vgg* gen)
++{
++    L->seq = gen ? rsx_vgg_begin(gen) : 0u;   /* E: before the first byte is copied */
++    rsx_vgs_write(d, L, ring, tab, fresh_off);
++    RSX_VGS_AFTER_COPY();
++}
++
++/* R&C 7147: does rsx_vgs_commit index fresh span i? (7146's diagnostic follows the same ways.) */
++static inline int rsx_vgs_indexes(const rsx_vgs_index* x, const rsx_vgs_layout* L, u32 i)
++{
++    return L->fresh[i] && (!x->gen || L->trk[i]);
++}
++
++/* After the draw committed its ring bytes: index its fresh spans (with x->gen: the tracked ones, with their location,
++ * offset and E). */
+ static inline void rsx_vgs_commit(rsx_vgs_index* x, const rsx_vg_draw* d, const rsx_vgs_layout* L, u32 fresh_off)
+ {
+-    for (u32 i = 0; i < d->n_span; i++)
+-        if (L->fresh[i]) rsx_vgs_add(x, d->span[i].src, d->span[i].bytes, fresh_off + L->at[i]);
++    for (u32 i = 0; i < d->n_span; i++) {
++        if (!rsx_vgs_indexes(x, L, i)) continue;
++        rsx_vgs_entry* en = rsx_vgs_add(x, d->span[i].src, d->span[i].bytes, fresh_off + L->at[i]);
++        if (x->gen) { en->loc = L->loc[i]; en->roff = L->roff[i]; en->seq = L->seq; }
++    }
+ }
+ 
+ #endif /* PS3RECOMP_RSX_VG_SPAN_REUSE_H */
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -500,6 +500,12 @@
+         vm_write16(GCM_OFFSET_TABLE_EA_ADDR + io_page * 2, s_ea_address_table[io_page]);
+ }
+ 
++/* R&C patch 7147: bumped after every change of the EA <-> IO tables. Live draw's span reuse (LD_VG_SPAN_REUSE=1/2)
++ * resolves an indexed vertex span's EA to its RSX location and offset once, at the upload, and forgets its index when
++ * this moved (a write to that EA is noted under the offset the table gives at the write). */
++static volatile unsigned s_gcm_io_map_gen;
++unsigned cellGcm_io_map_gen(void) { return __atomic_load_n(&s_gcm_io_map_gen, __ATOMIC_ACQUIRE); }
++
+ /* Populate the offset table entries for an IO mapping */
+ static void populate_offset_table(u32 ea, u32 io, u32 size)
+ {
+@@ -522,6 +528,7 @@
+         s_ea_address_table[io_page + i] = (u16)(ea_page + i);
+         gcm_mirror_offset_entry(ea_page + i, io_page + i);
+     }
++    __atomic_add_fetch(&s_gcm_io_map_gen, 1u, __ATOMIC_RELEASE);   /* R&C patch 7147 */
+ }
+ 
+ static int s_ppu_note_on;   /* patch 2083, set by cellGcm_ppu_note_install */
+@@ -553,6 +560,7 @@
+             gcm_mirror_offset_entry(GCM_OFFSET_TABLE_PAGES, o);
+         }
+     }
++    __atomic_add_fetch(&s_gcm_io_map_gen, 1u, __ATOMIC_RELEASE);   /* R&C patch 7147 */
+ }
+ 
+ /* Find an IO mapping by EA */
+@@ -5541,8 +5549,64 @@
+         a = next;
+     }
+ }
++/* R&C patch 7147: live draw's span reuse keeps a write generation per 1 KB page (rsx_vg_span_gen.h), raised by every
++ * tracked write AFTER its bytes landed. ld_td_mark's note of an SPU put comes before the put's copy (2033), so the SPU
++ * runtime calls this second hook after the copy of a PUT, the PUTLLC / PUTLLUC line store, SDCRZ and a raw-SPU PUT
++ * (spu_set_guest_write_done_hook, installed only with LD_VG_SPAN_REUSE=1/2): generation only, no page bitmap. */
++static volatile int s_vg_gen;   /* R&C patch 7147: live draw's span reuse tracks writes (LD_VG_SPAN_REUSE=1/2) */
++static volatile unsigned long long s_ppu_note_n;   /* R&C 7147: PPU store notes so far (counted only while s_vg_gen) */
++unsigned long long cellGcm_ppu_note_count(void) { return __atomic_load_n(&s_ppu_note_n, __ATOMIC_RELAXED); }
++extern void spu_set_guest_write_done_hook(void (*hook)(uint32_t ea, uint32_t size)) __attribute__((weak));
++extern void rsx_live_draw_note_guest_write_gen(u32 location, u32 offset, u32 size) __attribute__((weak));
++extern int rsx_live_draw_vg_gen_on(void) __attribute__((weak));
++extern void rsx_live_draw_vg_gen_arm(void) __attribute__((weak));
++static void gcm_spu_done_ea(uint32_t ea, uint32_t size)
++{
++    u64 a = ea;
++    const u64 end = (u64)ea + size;
++    while (a < end) {   /* gcm_note_pages_ea's EA -> location/offset rule, one 1 MB IO page at a time */
++        const u64 next = (a | 0xFFFFFull) + 1u;
++        const u32 n = (u32)((next < end ? next : end) - a);
++        const u32 e = (u32)a;
++        if (gcm_ea_is_local(e)) {
++            rsx_live_draw_note_guest_write_gen(0u, e - s_config.localAddress, n);
++        } else {
++            const u16 io_page = s_io_address_table[e >> 20];
++            if (io_page != 0xFFFF) rsx_live_draw_note_guest_write_gen(1u, ((u32)io_page << 20) | (e & 0xFFFFFu), n);
++        }
++        a = next;
++    }
++}
++/* R&C patch 7147: the RSX location and offset of the vertex span [ea, ea + size) for live draw's span index, when the
++ * span lies in local memory or in IO-mapped main memory contiguously (every 1 MB page mapped, consecutive IO pages).
++ * Every writer into it must mark its pages: PPU stores mark only pages with the store NOTE bit, so without the hook
++ * (LD_PPU_STORE_NOTE=0) the span is refused; in main memory the bit is set here on its pages, from 128 bytes before
++ * its start (a PPU store, at most one 128-byte line, tests only its first byte's page). Returns -1 when refused, else
++ * the pages whose NOTE bit was set now (the caller makes every thread see them before it copies the span). */
++int cellGcm_vg_span_track(u32 ea, u32 size, u32* loc, u32* off)
++{
++    if (!size || (u64)ea + size > 0x100000000ull || !s_ppu_note_on || !ppu_store_note_pages) return -1;
++    const u32 last = (u32)((u64)ea + size - 1u);
++    if (gcm_ea_is_local(ea)) {
++        if (!gcm_ea_is_local(last)) return -1;
++        *loc = 0u; *off = ea - s_config.localAddress;
++        return 0;   /* the whole local window has the NOTE bit (patch 2082) */
++    }
++    const u16 io0 = s_io_address_table[ea >> 20];
++    if (io0 == 0xFFFF) return -1;
++    for (u32 p = (ea >> 20) + 1u; p <= (last >> 20); p++)
++        if (s_io_address_table[p] != (u16)(io0 + (p - (ea >> 20)))) return -1;
++    *loc = 1u; *off = ((u32)io0 << 20) | (ea & 0xFFFFFu);
++    const u32 lo = ea >= 128u ? ea - 128u : 0u;
++    return ppu_store_note_pages(lo, last - lo + 1u, 1);
++}
+ void cellGcm_spu_guest_write_hook_install(void)
+ {
++    if (rsx_live_draw_vg_gen_on && rsx_live_draw_vg_gen_on() && rsx_live_draw_note_guest_write_gen) {   /* R&C 7147 */
++        if (spu_set_guest_write_done_hook) spu_set_guest_write_done_hook(gcm_spu_done_ea);
++        s_vg_gen = 1;
++        if (rsx_live_draw_vg_gen_arm) rsx_live_draw_vg_gen_arm();
++    }
+     {   const char* e = getenv("LD_POST_WB_DIAG");   /* patch 2084 */
+         if (e && atoi(e) > 0 && spu_set_guest_read_hook) spu_set_guest_read_hook(gcm_spu_read_ea); }
+     if (spu_set_guest_write_hook) spu_set_guest_write_hook(gcm_spu_note_pages_ea);   /* 2033; tag 2081 */
+@@ -5559,6 +5623,7 @@
+ static int s_ppu_note_tag;   /* LD_TEX_WRITER or LD_VG_SPAN_DIAG (R&C 7146) on: tag the notes "ppu-store" */
+ static void gcm_ppu_note_pages_ea(uint32_t ea, uint32_t size)
+ {
++    if (s_vg_gen) __atomic_add_fetch(&s_ppu_note_n, 1u, __ATOMIC_RELAXED);   /* R&C 7147 */
+     if (s_ppu_note_tag) rsx_live_draw_set_write_source(8u);
+     gcm_note_pages_ea(ea, size);
+     if (s_ppu_note_tag) rsx_live_draw_set_write_source(0u);
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -688,6 +688,11 @@
+ void (*g_spu_guest_read_hook)(uint32_t ea, uint32_t size) = 0;
+ void spu_set_guest_read_hook(void (*hook)(uint32_t ea, uint32_t size)) { g_spu_guest_read_hook = hook; }
+ void spu_set_guest_write_hook(void (*hook)(uint32_t ea, uint32_t size)) { g_spu_guest_write_hook = hook; }
++/* R&C patch 7147: called AFTER the bytes of an SPU write to main memory landed (PUT, PUTLLC / PUTLLUC line store,
++ * SDCRZ, raw-SPU PUT); null unless live draw's span reuse is on (LD_VG_SPAN_REUSE=1/2, cellGcmSys.c installs it). The
++ * renderer raises its per-page write generation, which must not come before the bytes (rsx_vg_span_gen.h). */
++void (*volatile g_spu_guest_write_done_hook)(uint32_t ea, uint32_t size) = 0;
++void spu_set_guest_write_done_hook(void (*hook)(uint32_t ea, uint32_t size)) { g_spu_guest_write_done_hook = hook; }
+ /* R&C patch 7125 (RC_JOBWAIT_TRACE, port/rc/a4o): SPU reads of the GCM label / report window and of the control register
+  * (put/get/ref), per SPU (index & 7). 0 = off (one compare per GET / GETLLAR). Armed by the title glue with the HLE
+  * inject base (libs/video/cellGcmSys.c GCM_LABEL_GUEST_BASE, GCM_CONTROL_GUEST_ADDR; sys_rsx.c RSX_REPORTS_EA).
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -302,6 +302,9 @@
+         for (uint32_t offset = 0; offset < size; offset += 128u)
+             spu_coh_notify_write_except((uint32_t)ea + offset, spu);
+         spu_lockline_unlock();
++        { extern void (*volatile g_spu_guest_write_done_hook)(uint32_t, uint32_t);   /* R&C 7147: bytes landed */
++          void (*done)(uint32_t, uint32_t) = g_spu_guest_write_done_hook;
++          if (done) done((uint32_t)ea, size); }
+         return 0;
+     }
+     /* SPU_DMAW=lo-hi[,lo-hi...] (hex EAs, up to 8): the same windows from the environment. */
+@@ -897,6 +900,11 @@
+                 }
+             }
+         }
++        /* R&C patch 7147: the put's bytes are in memory now; live draw's span reuse raises its write generation here
++         * (the 2033 hook above runs before the copy). Null unless LD_VG_SPAN_REUSE=1/2. */
++        { extern void (*volatile g_spu_guest_write_done_hook)(uint32_t, uint32_t);
++          void (*done)(uint32_t, uint32_t) = g_spu_guest_write_done_hook;
++          if (done) done((uint32_t)ea, size); }
+         /* Tell whoever is listening where this PUT landed.
+          *
+          * A title whose SPUs build the RSX command stream never tells libgcm
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -114,6 +114,7 @@
+  * released. cellSpurs sets it so a PPU blocked in cellSpursEventFlagWait wakes
+  * when a task sets the flag, instead of on its next 2 ms poll. */
+ void (*g_spu_line_commit_hook)(uint32_t line) = 0;
++extern void (*volatile g_spu_guest_write_done_hook)(uint32_t ea, uint32_t size);   /* spu_coherency.c (R&C 7147) */
+ /* spu_workload.c: wakes tasks parked in WAIT_SIGNAL on that line's taskset. */
+ void spu_taskset_line_committed(uint32_t line);
+ /* SPU_LS_WATCH=0x1BE80[,0x927D80...]: watch up to 4 16-byte LS lines (reads
+@@ -1196,6 +1197,8 @@
+         if (ctx->atomic_stat == 0) {
+             spu_taskset_line_committed(ea & ~127u);
+             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
++            { void (*done)(uint32_t, uint32_t) = g_spu_guest_write_done_hook;   /* R&C 7147: the line landed */
++              if (done) done(ea & ~127u, MFC_ATOMIC_LINE); }
+         }
+         /* SPU-side task creation in a taskset: start what it made ready (KZ3 patch 1022). */
+         { extern void spu_taskset_line_scan(uint32_t line);
+@@ -1226,6 +1229,8 @@
+         spu_ll_unlock_mask(llm);
+         spu_taskset_line_committed(ea & ~127u);
+         if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
++        { void (*done)(uint32_t, uint32_t) = g_spu_guest_write_done_hook;   /* R&C 7147: the line landed */
++          if (done) done(ea & ~127u, MFC_ATOMIC_LINE); }
+         return 1;
+       }
+ 
+diff --git a/runtime/spu/spu_raw.c b/runtime/spu/spu_raw.c
+--- a/runtime/spu/spu_raw.c
++++ b/runtime/spu/spu_raw.c
+@@ -546,7 +546,12 @@
+             memcpy(ls, vm_base + ea, size);
+             spu_raw_note_get(&s->gets, lsa, size);
+         }
+-        else if (cmd & 0x20u) memcpy(vm_base + ea, ls, size);   /* PUT: LS -> EA */
++        else if (cmd & 0x20u) {                                 /* PUT: LS -> EA */
++            memcpy(vm_base + ea, ls, size);
++            extern void (*volatile g_spu_guest_write_done_hook)(uint32_t, uint32_t);   /* R&C 7147: bytes landed */
++            void (*done)(uint32_t, uint32_t) = g_spu_guest_write_done_hook;
++            if (done && size) done(ea, size);
++        }
+         if (dbg())
+             fprintf(stderr, "[spu-raw] spu%u proxy cmd=0x%02X lsa=0x%05X ea=0x%08X size=0x%X\n",
+                     (unsigned)(s - s_spu), cmd, lsa, ea, size);
+diff --git a/libs/video/rsx_vg_span_gen.h b/libs/video/rsx_vg_span_gen.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_vg_span_gen.h
+@@ -0,0 +1,81 @@
++/*
++ * R&C patch 7147: per-page write generations for the GPU-fetch span reuse of patch 7145 (LD_VG_SPAN_REUSE=1/2).
++ *
++ * 7146's verify run (rc2-spandiag-1209) found that every reused span whose guest bytes had changed was rewritten by a
++ * tracked writer (SPU DMA puts of 0xF4-0x110 bytes into a 112 KB vertex array, 1-45 draws after its upload). This
++ * header makes the reuse exact against tracked writes:
++ *   - a global write sequence `seq` and, per RSX location (0 local memory, 1 IO-mapped main memory) and per 1 KB page
++ *     of the first 256 MB of its offset space, the sequence number of the last tracked write that touched the page
++ *     (gen). Every tracked write takes w = ++seq and raises gen to w on each page it touches (rsx_vgg_mark, any
++ *     thread; a CAS max, so gen never moves back when two writers race on one page);
++ *   - a fresh span takes E = seq + 1, read BEFORE its bytes are copied into the vertex ring (rsx_vgg_begin);
++ *   - a later draw may reuse a range contained in that span only when every page of the CONTAINED range (not the whole
++ *     span) has gen < E (rsx_vgg_clean, exact at page granularity).
++ *
++ * Why it is exact (C11 terms; on x86-64 every operation below is a plain mov or a lock-prefixed RMW):
++ *   (a) a write whose LAST mark has w <= E - 1 = S took w before the walker's acquire load that returned S. The marks
++ *       are RMWs on seq, so they are in the release sequence the load reads from: the write's bytes, stored before
++ *       that mark in its thread, happen before the walker's copy. The copy holds them.
++ *   (b) a write whose last mark has w >= E raised gen on every page it touched to >= E before it returned, so a
++ *       decision that sees that gen store refuses every contained range overlapping it. The decision sees it when the
++ *       guest ordered the write before the draw (the writer's thread returns from the put / store / read only after
++ *       the mark, and whatever later tells the RSX about the draw -- a label, a put pointer, a PPU kick -- is stored
++ *       after it; the walker reads that, then gen, with an acquire fence in between: x86-TSO keeps the order, the
++ *       fence keeps the compiler from hoisting the gen loads). A write the guest did not order before the draw races
++ *       with it on the console too; a fresh copy taken at the decision would see any mix of old and new bytes.
++ *   So every writer must mark AFTER its bytes are in memory. SPU DMA puts mark before their copy (patch 2033, through
++ *   ld_td_mark): 7147 adds a second, generation-only mark after the copy (spu_dma.h, spu_channels.c PUTLLC/PUTLLUC,
++ *   spu_raw.c, SDCRZ). PPU stores, host file reads and the walker's own writes mark after their bytes already.
++ *   The early mark of a put only refuses more (its w is below the late one).
++ * 32-bit wrap is avoided with 64-bit counters (2^64 marks). Offsets at or above 256 MB are not tracked: a span there is
++ * never indexed (the resolver refuses it), a write there marks only its part below 256 MB.
++ * Memory: 2 locations x 262,144 pages x 8 bytes = 4 MB of zero pages, touched only where tracked writes land.
++ * Host test: port/rc/tests/run_vg_span_gen_test.sh.
++ */
++#ifndef PS3RECOMP_RSX_VG_SPAN_GEN_H
++#define PS3RECOMP_RSX_VG_SPAN_GEN_H
++
++#include <stdint.h>
++
++#define RSX_VGG_PAGE_SHIFT 10u                                   /* 1 KB pages */
++#define RSX_VGG_LOC_BYTES 0x10000000u                            /* 256 MB of each location */
++#define RSX_VGG_PAGES (RSX_VGG_LOC_BYTES >> RSX_VGG_PAGE_SHIFT)  /* 262,144 per location */
++
++typedef struct rsx_vgg {
++    volatile uint64_t seq;                     /* tracked writes so far (the last w handed out) */
++    uint64_t pad_[7];                          /* seq alone on its cache line */
++    volatile uint64_t gen[2][RSX_VGG_PAGES];   /* per page: the w of the last tracked write that touched it, 0 = none */
++} rsx_vgg;
++
++/* Any thread: a tracked write of [off, off + size) in location loc has landed (or, for the early SPU mark, is about
++ * to). Returns the w it took (0 when nothing was marked). */
++static inline uint64_t rsx_vgg_mark(rsx_vgg* g, uint32_t loc, uint32_t off, uint32_t size)
++{
++    if (loc > 1u || !size || off >= RSX_VGG_LOC_BYTES) return 0;
++    uint64_t end = (uint64_t)off + size - 1u;
++    if (end >= RSX_VGG_LOC_BYTES) end = RSX_VGG_LOC_BYTES - 1u;
++    const uint64_t w = __atomic_add_fetch(&g->seq, 1u, __ATOMIC_ACQ_REL);
++    volatile uint64_t* gp = g->gen[loc];
++    for (uint32_t p = off >> RSX_VGG_PAGE_SHIFT; p <= (uint32_t)(end >> RSX_VGG_PAGE_SHIFT); p++) {
++        uint64_t cur = __atomic_load_n(&gp[p], __ATOMIC_RELAXED);
++        while (cur < w && !__atomic_compare_exchange_n(&gp[p], &cur, w, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
++    }
++    return w;
++}
++
++/* Walker, BEFORE copying a fresh span's bytes: the entry sequence E (first w a write after this read can take). */
++static inline uint64_t rsx_vgg_begin(const rsx_vgg* g) { return __atomic_load_n(&g->seq, __ATOMIC_ACQUIRE) + 1u; }
++
++/* Walker, at a reuse decision: 1 when no tracked write with w >= E touched a page of [off, off + size) in loc. A
++ * range that reaches past the tracked space is never clean (live draw does not index one). */
++static inline int rsx_vgg_clean(const rsx_vgg* g, uint32_t loc, uint32_t off, uint32_t size, uint64_t E)
++{
++    if (loc > 1u || !size || (uint64_t)off + size > RSX_VGG_LOC_BYTES) return 0;
++    const volatile uint64_t* gp = g->gen[loc];
++    const uint32_t p1 = (uint32_t)(((uint64_t)off + size - 1u) >> RSX_VGG_PAGE_SHIFT);
++    for (uint32_t p = off >> RSX_VGG_PAGE_SHIFT; p <= p1; p++)
++        if (__atomic_load_n(&gp[p], __ATOMIC_RELAXED) >= E) return 0;
++    return 1;
++}
++
++#endif /* PS3RECOMP_RSX_VG_SPAN_GEN_H */

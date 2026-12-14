@@ -130,19 +130,24 @@ inline int jw_top(JwTab* t, const uint8_t* base, double ms_per_tick, char* line,
 enum { IG_JOBS = 128, IG_SPUS = 8 };
 struct IgJob {
     uint32_t code_ea, name_ea;
-    uint64_t n, sn[IG_SPUS];
+    uint64_t n, sn[IG_SPUS], waits;
     long long ticks, tmax, st[IG_SPUS];
+    long long park, sp[IG_SPUS];       /* parked ticks (runtime patch 7151): the job's SPU thread blocked in a channel read */
 };
 struct IgTab {
     IgJob j[IG_JOBS];
     uint32_t nj;
     uint64_t dropped;
 };
-/* One open job call per SPU host thread (the caller keeps it thread-local). */
+/* One open job call per SPU host thread (the caller keeps it thread-local). park / waits: the time and count of the
+ * parked channel reads inside the open call (ig_park, from runtime patch 7151's hook); park_t0 = the open park's start
+ * (0 = none). */
 struct IgOpen {
     uint32_t rp, depth, code_ea, name_ea;
     long long t0;
     int open;
+    long long park, park_t0;
+    uint32_t waits;
 };
 /* Hook phase 0: open when the framed call is the kernel's job call (image IG_KERNEL_IMAGE, return pc IG_JOBCALL_RET);
  * ls = the SPU's local store (the job entry at IG_HDR_LS). Returns 1 when opened. */
@@ -153,6 +158,18 @@ inline int ig_open(IgOpen* o, int32_t image_id, uint32_t rp, uint32_t depth, con
     o->code_ea = rd_be32(ls + IG_HDR_LS + 0x30);
     o->name_ea = rd_be32(ls + IG_HDR_LS + 0x34);
     o->t0 = now; o->open = 1;
+    o->park = 0; o->park_t0 = 0; o->waits = 0;
+    return 1;
+}
+/* Runtime patch 7151's park hook on the same SPU host thread: phase 0 = the thread blocks in a channel read (spu_ch_wait),
+ * phase 1 = the read got its input. Counted only inside an open job call. A phase 0 with a park already open (its
+ * phase 1 lost to a stop request's longjmp) restarts it. Returns 1 when a park was closed and added. */
+inline int ig_park(IgOpen* o, int phase, long long now)
+{
+    if (!o->open) return 0;
+    if (phase == 0) { o->park_t0 = now ? now : 1; return 0; }
+    if (!o->park_t0) return 0;
+    o->park += now - o->park_t0; o->park_t0 = 0; o->waits++;
     return 1;
 }
 /* Hook phase 1: the open call ends when control is back at its return pc at its host depth. Returns its duration in
@@ -161,9 +178,11 @@ inline long long ig_close(IgOpen* o, uint32_t rp, uint32_t depth, long long now)
 {
     if (!o->open || rp != o->rp || depth != o->depth) return -1;
     o->open = 0;
-    return now - o->t0;
+    if (o->park_t0) { o->park += now - o->park_t0; o->park_t0 = 0; o->waits++; }   /* not expected: closed while parked */
+    return now - o->t0;   /* park <= this: every park starts after the open (ig_park counts only while open) */
 }
-inline void ig_note(IgTab* t, uint32_t code_ea, uint32_t name_ea, int spu, long long dt)
+inline void ig_note(IgTab* t, uint32_t code_ea, uint32_t name_ea, int spu, long long dt, long long park = 0,
+                    uint64_t waits = 0)
 {
     uint32_t i = 0;
     while (i < t->nj && t->j[i].code_ea != code_ea) i++;
@@ -178,10 +197,14 @@ inline void ig_note(IgTab* t, uint32_t code_ea, uint32_t name_ea, int spu, long 
     j->n++; j->ticks += dt; if (dt > j->tmax) j->tmax = dt;
     const uint32_t s = spu < 0 ? IG_SPUS - 1 : (uint32_t)spu & (IG_SPUS - 1);
     j->sn[s]++; j->st[s] += dt;
+    j->park += park; j->sp[s] += park; j->waits += waits;
 }
 /* One line per job that ran this second, busiest first, then clear:
- * "[igjob] qpc=S IndexTrim ea 00CAC780 n 30 ms 391.0 max 41.20 | spu2 10/180.2 spu3 10/110.4 spu4 10/100.4"
- * (spu7 = a call seen outside a SPURS policy run). Returns the number of lines. */
+ * "[igjob] qpc=S IndexTrim ea 00CAC780 n 30 ms 391.0 max 41.20 | spu2 10/180.2 spu3 10/110.4 spu4 10/100.4
+ *  | park 20.0 cpu 371.0 waits 4 | spu2 20.0/160.2 spu3 0.0/110.4 spu4 0.0/100.4"
+ * (spu7 = a call seen outside a SPURS policy run). ms = wall (open to close), park = the part its SPU host thread spent
+ * blocked in channel reads (runtime patch 7151; 0 without it), cpu = ms - park (host time not parked: compute, spins,
+ * DMA and OS preemption), waits = parked reads; the last group is park/cpu per SPU. Returns the number of lines. */
 inline int ig_report(IgTab* t, const uint8_t* base, double now_s, double ms_per_tick, FILE* out)
 {
     int lines = 0;
@@ -191,7 +214,7 @@ inline int ig_report(IgTab* t, const uint8_t* base, double now_s, double ms_per_
             if (t->j[i].n && (b < 0 || t->j[i].ticks > t->j[b].ticks)) b = (int)i;
         if (b < 0) break;
         IgJob* j = &t->j[b];
-        char name[NAME_MAX_LEN + 1], line[512];
+        char name[NAME_MAX_LEN + 1], line[768];
         guest_name(base, j->name_ea, name, sizeof name);
         int o = snprintf(line, sizeof line, "[igjob] qpc=%.0fs %s ea %08X n %llu ms %.1f max %.2f |", now_s, name,
                          j->code_ea, (unsigned long long)j->n, j->ticks * ms_per_tick, j->tmax * ms_per_tick);
@@ -199,6 +222,13 @@ inline int ig_report(IgTab* t, const uint8_t* base, double now_s, double ms_per_
             if (j->sn[s])
                 o += snprintf(line + o, sizeof line - (size_t)o, " spu%u %llu/%.1f", s, (unsigned long long)j->sn[s],
                               j->st[s] * ms_per_tick);
+        if (o > 0 && o < (int)sizeof line - 80)
+            o += snprintf(line + o, sizeof line - (size_t)o, " | park %.1f cpu %.1f waits %llu |", j->park * ms_per_tick,
+                          (j->ticks - j->park) * ms_per_tick, (unsigned long long)j->waits);
+        for (uint32_t s = 0; s < IG_SPUS && o > 0 && o < (int)sizeof line - 40; s++)
+            if (j->sn[s])
+                o += snprintf(line + o, sizeof line - (size_t)o, " spu%u %.1f/%.1f", s, j->sp[s] * ms_per_tick,
+                              (j->st[s] - j->sp[s]) * ms_per_tick);
         fprintf(out, "%s\n", line);
         lines++;
         j->n = 0;
@@ -225,13 +255,13 @@ enum { IG_CLOSE_FIRST = 1, IG_CLOSE_REPORT = 2 };
  * the Windows lock. */
 template <class L>
 inline int ig_shared_close(IgShared* s, L* lk, double freq, uint32_t code_ea, uint32_t name_ea, int spu, long long dt,
-                           long long now, IgTab* snap)
+                           long long now, IgTab* snap, long long park = 0, uint64_t waits = 0)
 {
     int r = 0;
     lk->lock();
     if (!s->freq) { s->freq = freq; s->t_last = now; }
     if (!s->first) { s->first = 1; r |= IG_CLOSE_FIRST; }
-    ig_note(&s->tab, code_ea, name_ea, spu, dt);
+    ig_note(&s->tab, code_ea, name_ea, spu, dt, park, waits);
     if (now - s->t_last >= (long long)s->freq) {
         snap->nj = s->tab.nj; snap->dropped = s->tab.dropped;
         memcpy(snap->j, s->tab.j, s->tab.nj * sizeof s->tab.j[0]);

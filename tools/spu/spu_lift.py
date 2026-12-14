@@ -123,6 +123,8 @@ def main():
     t = open(wp).read()
     t = re.sub(r"^extern void (\w+_spu_func_[0-9A-F]{8}\(spu_context\*\);)", r"extern SPU_ABI void \1", t, flags=re.M)
     open(wp, "w").write(t)
+    # 6b. native kernels behind lifted functions (R&C 2026-12-10, tools/spu/native_hooks.py; each off until its switch)
+    run([sys.executable, "-I", os.path.join(here, "native_hooks.py"), lift], os.path.join(lift, "native_hooks.log"))
     # 7. summary
     summary["jobmods"] = len(glob.glob(os.path.join(lift, "jobmod_*")))
     summary["dirs_with_spu_recomp_c"] = len(glob.glob(os.path.join(lift, "*", "spu_recomp.c")))

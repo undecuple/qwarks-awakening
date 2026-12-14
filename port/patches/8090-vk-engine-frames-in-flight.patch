@@ -1,0 +1,1076 @@
+R&C patch 8090 (2026-12-08): frames in flight on the Vulkan draw engine (the Vulkan side of KZ3 patch 2008, on the
+batch slots of KZ2 patch 8011).
+
+Problem: with draw batching (VK_DRAW_BATCH=1, tools/run-rc-linux.sh's default) every batch was still submitted and
+waited on (vk_eng_flush -> vk_submit_and_wait), because the vertex, index, uniform and staging rings, the descriptor
+pool, the command buffer and the fence were single objects reused by the next batch. The FIFO walker stopped at each
+batch until the GPU had run it, and the present waited for the frame it presented (vulkan-families.md row 2008).
+Change:
+1. libs/video/rsx_vk_inflight.h (new, pure C, no Vulkan types): the slot protocol. A frame owns a slot; a flush
+   submits the open batch without waiting and the frame goes on in the same slot; the frame's end rotates to the next
+   slot, which is retired first (waited for only when its previous frame is still running: "a wait for a slot").
+   Slots retire once, after their last fence, in submission order, never with commands still recorded into them; a
+   retire of a newer slot retires the older first. Poll (no wait), after-queue-wait (a submit-and-wait on the same
+   queue completed everything before it), idle, end-frame, may-defer (8092) and the present counters (8093). With
+   one slot every flush rotates: the old model.
+2. rsx_vulkan_backend.c: a slot per frame in flight (VK_DRAW_BATCH_INFLIGHT, default 2, 1 = the old wait, at most 3)
+   with its own command pool (RESET_COMMAND_BUFFER), VK_EB_CBS (64) command buffers and fences, rings and descriptor
+   pool (VK_EB_FRAME_SETS, 4096 sets: a frame's worth). vk_eng_flush submits with the batch's own fence and records on into the slot's next command buffer; the
+   present (vk_eng_end_frame) and a full ring, descriptor pool, command-buffer list or ZPASS query range end the
+   frame ("slot rotations before a present", logged per run next to the presents and the waits for a slot; the
+   query range is checked per draw (vk_zp_room), not as a worst case at each flush, so VK_DRAW_BATCH_MAX=1024
+   does not end every frame at its first flush). A retired slot folds its ZPASS segments, resets its descriptor and command pools. s_vk.cmd / s_vk.fence
+   are the open batch's while batching is on and s_vk's own again at release. vk_submit_and_wait became a macro
+   over vk_submit_and_wait_at(__func__) that counts the other submit-and-wait sites while batching (logged). vk_begin
+   orders a new buffer after everything in flight (a full memory barrier) instead of waiting. The engine's own
+   submit point (vk_eng_submit_and_wait), vk_destroy_image/_buffer, drop_framebuffers and pipeline_release wait for
+   everything in flight (vk_eb_idle). ZPASS (8071/8072): the query pool and the predicate buffer have a range per
+   slot; a frame's batches take the queries and predicate words after those its earlier batches took
+   (vk_zp_hand_over appends and records where each batch's segments end; vk_eb_fold_done reads the segments of
+   every batch whose fence has signalled, and vk_zp_fold the rest at retire, never waiting); zpass_result,
+   draw_allowed and before_pass poll first, so a count is known as soon as the GPU has run its batch. The live
+   counter ring is VK_ZP_COUNTERS (32768), static-asserted against RSX_VKIF_LIVE_SEGMENTS_MAX: twice the counters
+   every slot's query range can open while one of its segments is unfolded, so none is reused before it folds.
+Default: on wherever draw batching is on (R&C's run-rc-linux.sh sets VK_DRAW_BATCH=1; upstream keeps batching
+opt-in). VK_DRAW_BATCH_INFLIGHT=1 is the old model, for A/B. ENHANCEMENT: the walker records frame N+1 while the GPU
+runs frame N.
+Guest-visible change (3B refuter D1): a ZPASS report's value is written when the GPU has run the batch that
+counted it. Before, every flush waited, so a report whose draws were flushed was known at the next walk; now it
+can be known up to a frame later (the walker stores "pending" and fills the report when the count folds, as for
+the draws still recorded before). Decision: keep the poll, no wait. A real RSX writes GET_REPORT when its own
+pipe reaches it, behind the draws, and the game reads it frames later (the guest polls the report's flag); a wait
+per GET_REPORT would put back the stop of the walker this patch removes, for every occlusion query of a frame.
+The A/B is VK_DRAW_BATCH_INFLIGHT=1 (every flush waits again).
+Predication (D2): a counter whose segments are in several running batches cannot be one predicate word
+(conditional rendering reads one 32-bit value; a sum needs a shader pass), so its draw is drawn, as before 8090
+for a counter still recorded. The early fold makes this rare (a counter whose earlier batches signalled has one
+running segment again); the count is logged ("in several running batches", next to "batches-folded-early").
+Waits that stay (each one correct, not a single-buffering artefact): the engine's submit-and-wait (every engine call
+site is followed by a guest readback: fp32 guest read/write, colour/depth to guest, the 8006 guest sync writeback);
+readback_color_checked and depth_readback (guest readbacks; the queue runs in order, so their own fence covers every
+batch before them and they retire all of them, ZPASS values included: 8072's rule); unbatched uploads over 64 MB and
+draws over a ring; the fixed-function path; buffer destroys and growth (vk_destroy_buffer) and pipeline_release
+(rare); swapchain loss; init; the wait for a slot (frame N+2 needs frame N's slot).
+Mirrors: KZ2 patch 8011 (vulkan branch: batches in flight, a slot per batch), reworked to a slot per frame so present
+N waits for frame N-1; KZ3 patch 2008 (D3D12 two frames in flight, Project Helghast, undecuple, MIT).
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_vk_inflight.c: the protocol against a simulated
+in-order queue, 1-3 slots, 40 seeds at four GPU speeds, direct poll / out-of-order retire / queue-wait cases,
+submit failures; a 40-query ring per slot: at most 69 counters opened while a segment was unfolded, under the
+header bound 240; 18 mutations of the header all fail it). Lavapipe: port/rc/tests/run_rsx_frames_in_flight_test.sh (tools/smoke/
+test_rsx_frames_in_flight.c, 120 frames x 24 draws, 8 per batch): VK_DRAW_BATCH_INFLIGHT=2 had 2 frames in flight,
+476 of 479 submissions made while the other frame ran, 119 slot waits for 120 frames, 118 presents began while the
+previous one was running; =1 never more than one; the frame a present copied is the one recorded before it.
+Phase 3: 48 frames each sampling a texture of its own colour (4 offsets revisited with the other mip count:
+44 destroys deferred), 16 ZPASS reports every 4th frame, mid-frame readbacks and presents checked every 8th frame:
+48 submissions while another frame ran, every report 4194304, none lost. All three runs, and the FP32 fixture, pass
+under VK_LAYER_KHRONOS_validation with synchronization validation (RC_VK_VALIDATION_LAYERS): no error, warning or
+hazard. On lavapipe a vkGetQueryPoolResults call waits for the submission its queue thread is running (~100 ms
+here), so frames that read counts serialize there; the GPU run measures it.
+RGBA16F and FP32 fixtures pass with batching off and on. Not run in a game (GPU held by KZ3 until 2026-12-08 23:56).
+
+--- /dev/null
++++ b/libs/video/rsx_vk_inflight.h
+@@ -0,0 +1,247 @@
++/*
++ * ps3recomp - the Vulkan backend's frames and presents in flight, apart from
++ * any host API (R&C patches 8090 and 8093; the Vulkan side of KZ3 patch 2008,
++ * on the batch slots of KZ2 patch 8011)
++ *
++ * With draw batching (VK_DRAW_BATCH=1) a frame owns a slot: a command pool
++ * with a command buffer and a fence per batch, the vertex / index / uniform /
++ * staging rings and a descriptor pool. A flush submits the open batch without
++ * waiting and records on into a fresh command buffer of the same slot; the
++ * rings and the pool keep filling. At the present (or when the slot's rings,
++ * pool or query range are full) the slot rotates: the next slot is retired,
++ * waiting for its frame if that is still running ("a wait for a slot"), and
++ * recorded into from empty. So present N waits for frame N-1, not N. With one
++ * slot every flush rotates, which is the old model: each batch is waited for.
++ *
++ * The rules this header keeps, and the host test checks:
++ *  - a slot's rings, pool and queries are reused only after every batch of
++ *    its previous frame has completed (rsx_vkif_rotate retires the next slot
++ *    before recording into it from empty);
++ *  - a slot is retired (its queries folded, what it held freed, its pools
++ *    emptied) after its last fence, never before, and never while commands
++ *    recorded into it are still to be submitted;
++ *  - slots retire in submission order (the queue runs in order, so a later
++ *    fence implies the earlier ones);
++ *  - a destroy is deferred only while something recorded or in flight may
++ *    still use the object, and is done when the slot it was queued on
++ *    retires (or when everything is known complete).
++ *
++ * The present (8093) keeps one copy in flight: present N waits for present
++ * N-1 when it begins, not for itself after its submission.
++ *
++ * The backend supplies the Vulkan side through rsx_vkif_ops.
++ */
++#ifndef PS3RECOMP_RSX_VK_INFLIGHT_H
++#define PS3RECOMP_RSX_VK_INFLIGHT_H
++
++#include "ps3emu/ps3types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_VKIF_SLOTS_MAX 3u
++
++/* While one ZPASS segment is in flight (not yet folded), at most this many
++ * newer segments are recorded, with `per_slot` queries a slot holds: the
++ * segment's own slot fills once, and every other slot at most twice (a slot
++ * is reused only after it retires, and the slots retire in order). A counter
++ * ring that a draw's segment keys must hold at least this many (R&C 8090;
++ * checked by test_engp_vk_inflight.c). */
++#define RSX_VKIF_LIVE_SEGMENTS_MAX(per_slot) (2u * (per_slot) * RSX_VKIF_SLOTS_MAX)
++
++typedef struct rsx_vkif_ops {
++    void* user;
++    int  (*submit)(void* user, u32 slot);      /* end the open buffer, submit it with its own fence, open a
++                                                * fresh one in the same slot: 0 ok */
++    int  (*done)(void* user, u32 slot);        /* the slot's last fence has signalled; never blocks */
++    void (*wait)(void* user, u32 slot);        /* block until it has */
++    void (*retired)(void* user, u32 slot);     /* its batches are complete: fold, free, empty the pools */
++    void (*record_into)(void* user, u32 slot); /* record into this slot from empty from now on */
++    void (*free_idle)(void* user, u32 slot);   /* nothing recorded or in flight: free what the slot holds */
++} rsx_vkif_ops;
++
++typedef struct rsx_vkif {
++    u32 nslots, cur;
++    u8  inflight[RSX_VKIF_SLOTS_MAX];
++    u64 serial[RSX_VKIF_SLOTS_MAX];   /* submission number of the slot's last batch in flight */
++    u64 submits;                      /* batches submitted */
++    u64 rotations;                    /* slots recorded into from empty */
++    u64 slot_waits;                   /* a rotation found the next slot's frame still running */
++    u64 full_waits;                   /* waits for everything in flight (rsx_vkif_idle) */
++    u64 polled;                       /* slots retired by a poll, without a wait */
++    u64 overlapped;                   /* submissions made while another slot's frame was in flight */
++    u32 busy_max;                     /* most slots in flight at once */
++    /* present (8093) */
++    int present_inflight;
++    u64 presents;                     /* presents submitted */
++    u64 present_overlap;              /* a present began while the previous one was still running */
++} rsx_vkif;
++
++static inline void rsx_vkif_init(rsx_vkif* st, u32 nslots)
++{
++    *st = (rsx_vkif){ 0 };
++    st->nslots = nslots < 1u ? 1u : nslots > RSX_VKIF_SLOTS_MAX ? RSX_VKIF_SLOTS_MAX : nslots;
++}
++
++static inline u32 rsx_vkif_busy(const rsx_vkif* st)
++{
++    u32 n = 0;
++    for (u32 i = 0; i < st->nslots; i++) n += st->inflight[i] ? 1u : 0u;
++    return n;
++}
++
++/* The oldest slot in flight, or nslots when none is. */
++static inline u32 rsx_vkif_oldest(const rsx_vkif* st)
++{
++    u32 best = st->nslots;
++    for (u32 i = 0; i < st->nslots; i++)
++        if (st->inflight[i] && (best == st->nslots || st->serial[i] < st->serial[best])) best = i;
++    return best;
++}
++
++/* Slot o's batches have completed: retired once; the slot being recorded
++ * starts again from empty (the caller has nothing recorded in it). */
++static inline void rsx_vkif_retire_one(rsx_vkif* st, const rsx_vkif_ops* ops, u32 o)
++{
++    ops->wait(ops->user, o);
++    st->inflight[o] = 0;
++    ops->retired(ops->user, o);
++    if (o == st->cur) ops->record_into(ops->user, o);
++}
++
++/* Slot `slot`'s batches are complete once this returns. A slot submitted
++ * before it is retired first: fences signal in queue order, and its fold and
++ * frees must not be skipped. `counted`: a rotation waiting to reuse the slot.
++ * The slot being recorded is never retired while `pending` commands are
++ * recorded into it. */
++static inline void rsx_vkif_retire(rsx_vkif* st, const rsx_vkif_ops* ops, u32 slot, int counted, u32 pending)
++{
++    if (slot >= st->nslots || !st->inflight[slot] || (slot == st->cur && pending)) return;
++    if (counted && !ops->done(ops->user, slot)) st->slot_waits++;
++    for (;;) {
++        const u32 o = rsx_vkif_oldest(st);
++        if (o >= st->nslots || (o == st->cur && pending)) return;
++        rsx_vkif_retire_one(st, ops, o);
++        if (o == slot) break;
++    }
++}
++
++/* Everything submitted is waited for and retired; the slot being recorded
++ * only when nothing is `pending` in it (its batches have completed then, and
++ * it is retired with the rest of its frame later). */
++static inline void rsx_vkif_retire_all(rsx_vkif* st, const rsx_vkif_ops* ops, u32 pending)
++{
++    for (;;) {
++        u32 o = rsx_vkif_oldest(st);
++        if (o < st->nslots && o == st->cur && pending) {
++            o = st->nslots;   /* skip it: the oldest of the others */
++            for (u32 i = 0; i < st->nslots; i++)
++                if (i != st->cur && st->inflight[i] && (o == st->nslots || st->serial[i] < st->serial[o])) o = i;
++        }
++        if (o >= st->nslots) return;
++        rsx_vkif_retire_one(st, ops, o);
++    }
++}
++
++/* Record into the next slot from empty, once its previous frame has
++ * completed (waited for when it has not: counted). */
++static inline void rsx_vkif_rotate(rsx_vkif* st, const rsx_vkif_ops* ops)
++{
++    const u32 next = (st->cur + 1u) % st->nslots;
++    rsx_vkif_retire(st, ops, next, 1, 0);
++    st->cur = next;
++    st->rotations++;
++    ops->record_into(ops->user, next);
++}
++
++/* Submit the batch being recorded without waiting for it; it joins the
++ * slot's frame in flight. `rotate`: the frame ends here (a present, or the
++ * slot's rings, pool or queries are full). With one slot every flush
++ * rotates, waiting for the batch just submitted (the old model).
++ * -1: the submission failed; nothing changes (the caller has reset what it
++ * recorded). */
++static inline int rsx_vkif_flush(rsx_vkif* st, const rsx_vkif_ops* ops, int rotate)
++{
++    const u32 cur = st->cur;
++    if (ops->submit(ops->user, cur)) return -1;
++    for (u32 i = 0; i < st->nslots; i++)
++        if (i != cur && st->inflight[i]) { st->overlapped++; break; }
++    st->inflight[cur] = 1;
++    st->serial[cur] = ++st->submits;
++    const u32 busy = rsx_vkif_busy(st);
++    if (busy > st->busy_max) st->busy_max = busy;
++    if (rotate || st->nslots < 2u) rsx_vkif_rotate(st, ops);
++    return 0;
++}
++
++/* The frame ends with nothing left to submit (a present right after a
++ * flush): rotate when the slot has batches in flight, else go on in it. */
++static inline void rsx_vkif_end_frame(rsx_vkif* st, const rsx_vkif_ops* ops)
++{
++    if (st->nslots >= 2u && st->inflight[st->cur]) rsx_vkif_rotate(st, ops);
++}
++
++/* Retire, without waiting, the slots whose last fences have already signalled
++ * (oldest first; the first still running, or the slot being recorded while
++ * `pending` commands are recorded into it, stops it). */
++static inline void rsx_vkif_poll(rsx_vkif* st, const rsx_vkif_ops* ops, u32 pending)
++{
++    for (u32 o = rsx_vkif_oldest(st); o < st->nslots; o = rsx_vkif_oldest(st)) {
++        if ((o == st->cur && pending) || !ops->done(ops->user, o)) break;
++        st->polled++;
++        rsx_vkif_retire_one(st, ops, o);
++    }
++}
++
++/* A submission made after everything in flight has been waited on (a
++ * submit-and-wait on the same queue): it is all complete. When nothing is
++ * recorded either (`pending` 0), the slot being recorded is emptied too and
++ * what it holds goes. */
++static inline void rsx_vkif_after_queue_wait(rsx_vkif* st, const rsx_vkif_ops* ops, u32 pending)
++{
++    rsx_vkif_retire_all(st, ops, pending);
++    if (!pending && ops->free_idle) ops->free_idle(ops->user, st->cur);
++}
++
++/* Wait for everything in flight (the caller has flushed what it recorded). */
++static inline void rsx_vkif_idle(rsx_vkif* st, const rsx_vkif_ops* ops)
++{
++    if (rsx_vkif_busy(st)) {
++        st->full_waits++;
++        rsx_vkif_retire_all(st, ops, 0);
++    }
++    if (ops->free_idle) ops->free_idle(ops->user, st->cur);
++}
++
++/* A destroy may be queued on the slot being recorded (8092): only with frames
++ * in flight possible, and only while something recorded or in flight may
++ * still use the object. 0: destroy it now. */
++static inline int rsx_vkif_may_defer(const rsx_vkif* st, u32 pending)
++{
++    return st->nslots >= 2u && (pending || rsx_vkif_busy(st));
++}
++
++/* Present (8093). Begin: 1 when the previous present is still to be completed
++ * (waited for) before its objects are recorded again; `prev_done` says whether
++ * its fence has already signalled (counted, never waited on here). */
++static inline int rsx_vkif_present_begin(rsx_vkif* st, int prev_done)
++{
++    if (!st->present_inflight) return 0;
++    if (!prev_done) st->present_overlap++;
++    return 1;
++}
++static inline void rsx_vkif_present_completed(rsx_vkif* st) { st->present_inflight = 0; }
++/* Submitted: 1 when the caller completes it now (one frame in flight). */
++static inline int rsx_vkif_present_submitted(rsx_vkif* st, int frames_in_flight)
++{
++    st->present_inflight = 1;
++    st->presents++;
++    return !frames_in_flight;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PS3RECOMP_RSX_VK_INFLIGHT_H */
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -54,6 +54,7 @@
+ #include "rsx_vk_depth_bias.h"  /* R&C patch 8052 */
+ #include "rsx_border_color.h"   /* R&C patch 8060 */
+ #include "rsx_vk_pipeline_cache.h"   /* R&C patch 8073 */
++#include "rsx_vk_inflight.h"         /* R&C patch 8090 */
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+ #include "vulkan/rsx_vk_fallback_frag.spv.h"
+ 
+@@ -95,6 +96,7 @@
+     X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) \
+     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) \
+     X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkQueueSubmit) \
++    X(vkGetFenceStatus) X(vkFreeCommandBuffers) X(vkResetCommandPool) \
+     X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) \
+     X(vkCreateShaderModule) X(vkDestroyShaderModule) \
+     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
+@@ -488,6 +490,20 @@
+ static void vk_zp_release(void);
+ static void vk_zp_log(void);
+ static void vk_eng_flush(void);
++static void vk_eng_end_frame(void);   /* R&C 8090: the present: flush, the next frame records into the next slot */
++static void vk_eng_end_frame_full(void);   /* ...the same when a ring, pool or query range is full */
++static int vk_submit_and_wait_at(const char* fn);   /* fn: the caller, NULL from vk_eng_flush */
++#define vk_submit_and_wait() vk_submit_and_wait_at(__func__)
++static void vk_eb_log(void);
++static void vk_eb_idle(void);        /* flush, then wait for every batch in flight */
++static void vk_eb_retire_all(void);  /* after a wait: every batch in flight is complete */
++static int vk_eb_inflight(void);     /* batches submitted and not yet retired */
++static void vk_eb_poll(void);         /* retire, without a wait, the batches already complete */
++static void vk_zp_hand_over(u32 slot);   /* the open buffer's segments go with its submission */
++static void vk_zp_fold(u32 slot);        /* ...and are read when it retires */
++static void vk_zp_switch(u32 slot);      /* query and predicate ranges of the buffer recorded next */
++static u32 vk_zp_room(void);             /* queries and predicate words left in the slot's ranges */
++static void vk_eb_fold_done(void);       /* fold the segments of every batch whose fence has signalled */
+ static int vk_eb_active(void);       /* batching decided on and on */
+ static u32 vk_eb_max(void);
+ static void vk_eb_recorded(void);   /* one more command in the open batch */
+@@ -497,7 +513,7 @@
+ 
+ static void vk_destroy_image(vk_image* im)
+ {
+-    if (s_eb_pending) vk_eng_flush();
++    vk_eb_idle();   /* batches in flight may still use it */
+     /* Never under a present's copy that may still read it. */
+     if (im->img) vk_present_wait_gpu();
+     if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
+@@ -560,7 +576,7 @@
+ 
+ static void vk_destroy_buffer(vk_buffer* b)
+ {
+-    if (s_eb_pending) vk_eng_flush();
++    vk_eb_idle();
+     if (b->ptr) pvkUnmapMemory(s_vk.device, b->mem);
+     if (b->buf) pvkDestroyBuffer(s_vk.device, b->buf, NULL);
+     if (b->mem) pvkFreeMemory(s_vk.device, b->mem, NULL);
+@@ -631,11 +647,27 @@
+      * to draw over: order everything here after it. Set only by a present,
+      * which never runs alongside the walker's recording. */
+     if (s_vk.present_order) { vk_cmd_after_everything(s_vk.cmd); s_vk.present_order = 0; }
++    /* Batches in flight (VK_DRAW_BATCH_INFLIGHT) are not waited on: order
++     * this buffer after them on the GPU instead. */
++    else if (vk_eb_inflight()) vk_cmd_after_everything(s_vk.cmd);
+     return 0;
+ }
+ 
+-static int vk_submit_and_wait(void)
++/* With batching on, the submit-and-waits outside vk_eng_flush, per calling
++ * function: what still stops the walker (logged with the batch counts). */
++#define VK_EB_SITES 24u
++static struct { const char* fn; unsigned long long n; } s_eb_sites[VK_EB_SITES];
++static void vk_eb_site_count(const char* fn)
+ {
++    for (u32 i = 0; i < VK_EB_SITES; i++) {
++        if (s_eb_sites[i].fn == fn) { s_eb_sites[i].n++; return; }
++        if (!s_eb_sites[i].fn) { s_eb_sites[i].fn = fn; s_eb_sites[i].n = 1; return; }
++    }
++}
++
++static int vk_submit_and_wait_at(const char* fn)
++{
++    if (fn && vk_eb_active()) vk_eb_site_count(fn);
+     vk_zp_before_end();
+     VK_CHECK(pvkEndCommandBuffer(s_vk.cmd), "vkEndCommandBuffer");
+     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+@@ -644,6 +676,7 @@
+     VK_CHECK(vk_queue_submit(&si, s_vk.fence), "vkQueueSubmit");
+     VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+     vk_zp_after_wait();
++    vk_eb_retire_all();   /* the queue runs in order: everything before it is done too */
+     return 0;
+ }
+ 
+@@ -2661,8 +2694,8 @@
+ 
+ static void vk_eng_submit_and_wait(void* user, u32 reason)
+ {
+-    (void)user; (void)reason;      /* every other submission has already completed */
+-    if (s_eb_pending) vk_eng_flush();
++    (void)user; (void)reason;
++    vk_eb_idle();                  /* every other submission completes before it returns */
+ }
+ 
+ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+@@ -2794,7 +2827,7 @@
+ {
+     (void)user;
+     if (!s_vk.device) return;
+-    if (s_eb_pending) vk_eng_flush();   /* the present records on its own buffer */
++    vk_eng_end_frame();   /* R&C 8090: the present records on its own buffer; frame N+1 goes into the next slot */
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     const VkFilter filter = o && (o->w != s_vk.width || o->h != s_vk.height)
+                           ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+@@ -3327,7 +3360,7 @@
+ 
+ static void vk_eng_drop_framebuffers(void)
+ {
+-    if (s_eb_pending) vk_eng_flush();
++    vk_eb_idle();
+     for (u32 i = 0; i < s_e2.fb_count; i++)
+         if (s_e2.fb[i].fb) pvkDestroyFramebuffer(s_vk.device, s_e2.fb[i].fb, NULL);
+     s_e2.fb_count = 0;
+@@ -3554,7 +3587,7 @@
+ static void vk_eng_pipeline_release(void* user, u32 pipeline)
+ {
+     (void)user;
+-    if (s_eb_pending) vk_eng_flush();
++    vk_eb_idle();
+     if (!pipeline || pipeline > VK_ENG_MAX_PIPE || !s_epipe[pipeline - 1].used) return;
+     vk_eng_pipe* P = &s_epipe[pipeline - 1];
+     for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
+@@ -4063,23 +4096,234 @@
+  * keeps seeing everything before it complete. Between batched draws a full
+  * memory barrier keeps render-to-texture ordering without tracking.
+  * VK_DRAW_BATCH_MAX (default 512) caps the draws per submission.
++ *
++ * Frames in flight (VK_DRAW_BATCH_INFLIGHT, default 2, 1 = the wait above;
++ * the Vulkan side of KZ3 patch 2008): each frame has its own command pool
++ * with a command buffer and a fence per batch, rings, descriptor pool and
++ * ZPASS query range (a slot). vk_eng_flush submits a batch without waiting
++ * and records on into the same slot; the present (vk_eng_end_frame) ends the
++ * frame and the next one is recorded into the next slot, waiting only when
++ * that slot's previous frame is still running. So the walker records frame
++ * N+1 while the GPU runs frame N, and present N waits for frame N-1, not N.
++ * A slot whose rings, pool, buffers or queries are full ends its frame early
++ * the same way. What must see the work complete still does: a readback or
++ * any other submit-and-wait waits on its own fence (the queue runs in order,
++ * so every batch before it is done as well), and every destroy, the
++ * engine's own submit point and a pipeline or framebuffer release wait for
++ * everything in flight (vk_eb_idle). A frame's ZPASS segments are folded
++ * when its last fence retires it.
++ * Which slot is in flight, and when one is waited for, retired or recorded
++ * into, is decided by rsx_vk_inflight.h (R&C patch 8090, on KZ2 patch 8011's
++ * batch slots), which the host test port/rc/tests/test_engp_vk_inflight.c
++ * drives against a simulated queue.
+  * -------------------------------------------------------------------------*/
+ #define VK_EB_VB_BYTES   (64u << 20)
+ #define VK_EB_IB_BYTES   (16u << 20)
+ #define VK_EB_UB_BYTES   (32u << 20)
+ #define VK_EB_SB_BYTES   (64u << 20)   /* texture upload staging */
+-#define VK_EB_MAX_SETS   1024u
++#define VK_EB_MAX_SETS   1024u   /* draws per submission at most (VK_DRAW_BATCH_MAX) */
++#define VK_EB_FRAME_SETS 4096u   /* descriptor sets a frame's slot holds (R&C 8090) */
++#define VK_EB_SLOTS_MAX  RSX_VKIF_SLOTS_MAX
++#define VK_EB_CBS        64u   /* batches a frame's slot submits before it ends the frame */
++
++/* One frame's own objects (see "Frames in flight"). s_vk.cmd and s_vk.fence
++ * are the open batch's while batching is on, s_eb.base_* otherwise. */
++typedef struct {
++    vk_buffer        vb, ib, ub, sb;
++    VkDescriptorPool pool;
++    u32              sets;
++    VkCommandPool    cpool;
++    VkCommandBuffer  cmd[VK_EB_CBS];
++    VkFence          fence[VK_EB_CBS];
++    u32              ncb;           /* batches submitted in this frame */
++} vk_eb_slot;
+ 
+ static struct {
+     int              on;            /* -1 undecided, 0 off, 1 on */
+     u32              max_draws;
+-    vk_buffer        vb, ib, ub, sb;
++    vk_buffer        vb, ib, ub, sb;   /* the current slot's */
+     VkDeviceSize     vb_head, ib_head, ub_head, sb_head, ub_align;
+     VkDescriptorPool pool;
+     u32              sets;
++    u32              nslots;
++    vk_eb_slot       slot[VK_EB_SLOTS_MAX];
++    rsx_vkif         fl;            /* which slots are in flight (rsx_vk_inflight.h) */
++    VkCommandBuffer  base_cmd;      /* s_vk's own, back when batching goes off */
++    VkFence          base_fence;
++    unsigned long long present_ends;   /* frames ended by a present */
++    unsigned long long early_ends;     /* slot rotations before a present: a ring, pool, buffer list or query
++                                        * range full (with frames in flight of the 3B refuter) */
+     unsigned long long draws, flushes;
+ } s_eb = { .on = -1 };
+ 
++static int vk_eb_slot_rings(vk_eb_slot* sl)
++{
++    VkDescriptorPoolSize ps[3] = {
++        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * VK_EB_FRAME_SETS },
++        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, RSX_MAX_TEXTURES * VK_EB_FRAME_SETS },
++        { VK_DESCRIPTOR_TYPE_SAMPLER, RSX_MAX_TEXTURES * VK_EB_FRAME_SETS },
++    };
++    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++                                       .maxSets = VK_EB_FRAME_SETS, .poolSizeCount = 3, .pPoolSizes = ps };
++    return vk_create_host_buffer(&sl->vb, VK_EB_VB_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) || !sl->vb.coherent ||
++           vk_create_host_buffer(&sl->ib, VK_EB_IB_BYTES, VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !sl->ib.coherent ||
++           vk_create_host_buffer(&sl->ub, VK_EB_UB_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !sl->ub.coherent ||
++           vk_create_host_buffer(&sl->sb, VK_EB_SB_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !sl->sb.coherent ||
++           pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &sl->pool) != VK_SUCCESS;
++}
++
++/* The frame's command pool, a command buffer and a fence per batch. */
++static int vk_eb_slot_cmds(vk_eb_slot* sl)
++{
++    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++                                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++                                    .queueFamilyIndex = s_vk.queue_family };
++    if (pvkCreateCommandPool(s_vk.device, &pci, NULL, &sl->cpool) != VK_SUCCESS) return -1;
++    VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++                                        .commandPool = sl->cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++                                        .commandBufferCount = VK_EB_CBS };
++    if (pvkAllocateCommandBuffers(s_vk.device, &cai, sl->cmd) != VK_SUCCESS) return -1;
++    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++    for (u32 k = 0; k < VK_EB_CBS; k++)
++        if (pvkCreateFence(s_vk.device, &fci, NULL, &sl->fence[k]) != VK_SUCCESS) return -1;
++    return 0;
++}
++
++static void vk_eb_slot_free(vk_eb_slot* sl)
++{
++    vk_destroy_buffer(&sl->vb); vk_destroy_buffer(&sl->ib);
++    vk_destroy_buffer(&sl->ub); vk_destroy_buffer(&sl->sb);
++    if (sl->pool) pvkDestroyDescriptorPool(s_vk.device, sl->pool, NULL);
++    for (u32 k = 0; k < VK_EB_CBS; k++)
++        if (sl->fence[k]) pvkDestroyFence(s_vk.device, sl->fence[k], NULL);
++    if (sl->cpool) pvkDestroyCommandPool(s_vk.device, sl->cpool, NULL);   /* frees its buffers */
++    memset(sl, 0, sizeof *sl);
++}
++
++/* ---- the Vulkan side of rsx_vk_inflight.h's slot protocol ---- */
++
++/* Record into slot i from empty from now on: its first command buffer and
++ * fence, its rings, pool and query ranges. The slot is not in flight. */
++static void vk_eb_record_into(void* user, u32 i)
++{
++    (void)user;
++    vk_eb_slot* sl = &s_eb.slot[i];
++    sl->ncb = 0;
++    s_vk.cmd = sl->cmd[0]; s_vk.fence = sl->fence[0];
++    s_eb.vb = sl->vb; s_eb.ib = sl->ib; s_eb.ub = sl->ub; s_eb.sb = sl->sb;
++    s_eb.pool = sl->pool; s_eb.sets = sl->sets;
++    s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
++    vk_zp_switch(i);
++}
++
++/* The batch recorded in slot i, submitted with its own fence without a wait;
++ * its ZPASS segments go with it, and the frame goes on in the slot's next
++ * command buffer (vk_eng_flush ends the frame before the last one is used).
++ * On a failure the device is waited for and the batch is dropped; a slot
++ * with nothing in flight starts again from empty. */
++static int vk_eb_submit(void* user, u32 i)
++{
++    vk_eb_slot* sl = &s_eb.slot[i];
++    const u32 k = sl->ncb;
++    vk_zp_before_end();
++    sl->sets = s_eb.sets;
++    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++                        .commandBufferCount = 1, .pCommandBuffers = &sl->cmd[k] };
++    if (k >= VK_EB_CBS || pvkEndCommandBuffer(sl->cmd[k]) != VK_SUCCESS ||
++        pvkResetFences(s_vk.device, 1, &sl->fence[k]) != VK_SUCCESS || vk_queue_submit(&si, sl->fence[k]) != VK_SUCCESS) {
++        VK_LOG("draw batching: submission failed, waiting for the device\n");
++        vk_device_idle();
++        vk_zp_discard();
++        if (!sl->ncb) {
++            if (sl->sets) { pvkResetDescriptorPool(s_vk.device, sl->pool, 0); sl->sets = 0; }
++            vk_eb_record_into(user, i);
++        }
++        return -1;
++    }
++    vk_zp_hand_over(i);
++    sl->ncb = k + 1u;
++    if (sl->ncb < VK_EB_CBS) { s_vk.cmd = sl->cmd[sl->ncb]; s_vk.fence = sl->fence[sl->ncb]; }
++    return 0;
++}
++
++/* The slot's last batch: fences signal in queue order, so its fence is the
++ * frame's. */
++static VkFence vk_eb_last_fence(u32 i)
++{
++    const vk_eb_slot* sl = &s_eb.slot[i];
++    return sl->fence[sl->ncb ? sl->ncb - 1u : 0u];
++}
++
++static int vk_eb_done(void* user, u32 i)
++{
++    (void)user;
++    return pvkGetFenceStatus(s_vk.device, vk_eb_last_fence(i)) == VK_SUCCESS;
++}
++
++static void vk_eb_wait(void* user, u32 i)
++{
++    (void)user;
++    const VkFence f = vk_eb_last_fence(i);
++    pvkWaitForFences(s_vk.device, 1, &f, VK_TRUE, UINT64_MAX);
++}
++
++/* Slot i's frame is complete: fold its ZPASS segments, free what it held,
++ * empty its descriptor and command pools. */
++static void vk_eb_retired(void* user, u32 i)
++{
++    (void)user;
++    vk_eb_slot* sl = &s_eb.slot[i];
++    vk_zp_fold(i);
++    if (sl->sets) { pvkResetDescriptorPool(s_vk.device, sl->pool, 0); sl->sets = 0; }
++    pvkResetCommandPool(s_vk.device, sl->cpool, 0);
++    sl->ncb = 0;
++}
++
++static const rsx_vkif_ops s_eb_ops = {
++    .user = NULL, .submit = vk_eb_submit, .done = vk_eb_done, .wait = vk_eb_wait,
++    .retired = vk_eb_retired, .record_into = vk_eb_record_into, .free_idle = NULL,
++};
++
++static void vk_eb_log(void)
++{
++    char sites[512]; size_t at = 0;
++    sites[0] = 0;
++    for (u32 i = 0; i < VK_EB_SITES && s_eb_sites[i].fn && at < sizeof sites - 64; i++)
++        at += (size_t)snprintf(sites + at, sizeof sites - at, " %s=%llu", s_eb_sites[i].fn, s_eb_sites[i].n);
++    const rsx_vkif* f = &s_eb.fl;
++    VK_LOG("frames in flight: %llu presents, %llu slot rotations before a present (a ring, pool, buffer list or"
++           " query range full), %llu waits for a slot\n", s_eb.present_ends, s_eb.early_ends,
++           (unsigned long long)f->slot_waits);
++    VK_LOG("draw batching: %llu draws in %llu submissions over %llu frame slots, %u frames in flight (most at once"
++           " %u, %llu submissions while another frame ran): %llu waits for a slot, %llu full waits, %llu retired"
++           " without a wait; other submit-and-waits:%s\n", s_eb.draws, s_eb.flushes,
++           (unsigned long long)f->rotations, s_eb.nslots, f->busy_max, (unsigned long long)f->overlapped,
++           (unsigned long long)f->slot_waits, (unsigned long long)f->full_waits, (unsigned long long)f->polled,
++           at ? sites : " none");
++}
++
++static int vk_eb_inflight(void) { return rsx_vkif_busy(&s_eb.fl) != 0; }
++
++static void vk_eb_retire_all(void)
++{
++    rsx_vkif_after_queue_wait(&s_eb.fl, &s_eb_ops, s_eb_pending);
++}
++
++static void vk_eb_idle(void)
++{
++    if (s_eb_pending) vk_eng_flush();
++    rsx_vkif_idle(&s_eb.fl, &s_eb_ops);
++}
++
++/* Batches whose fences have signalled, retired without a wait (their ZPASS
++ * counts become known as early as the GPU has them). */
++static void vk_eb_poll(void)
++{
++    if (!vk_eb_inflight()) return;
++    rsx_vkif_poll(&s_eb.fl, &s_eb_ops, s_eb_pending);
++    vk_eb_fold_done();   /* and the finished batches of the frames still running */
++}
++
+ static int vk_eb_on(void)
+ {
+     if (s_eb.on >= 0) return s_eb.on;
+@@ -4089,39 +4333,43 @@
+     const char* m = getenv("VK_DRAW_BATCH_MAX");
+     s_eb.max_draws = m && atoi(m) > 0 ? (u32)atoi(m) : 512u;
+     if (s_eb.max_draws > VK_EB_MAX_SETS) s_eb.max_draws = VK_EB_MAX_SETS;
++    const char* fl = getenv("VK_DRAW_BATCH_INFLIGHT");
++    u32 nslots = fl && atoi(fl) > 0 ? (u32)atoi(fl) : 2u;
++    if (nslots > VK_EB_SLOTS_MAX) nslots = VK_EB_SLOTS_MAX;
+     VkPhysicalDeviceProperties p;
+     pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
+     s_eb.ub_align = p.limits.minUniformBufferOffsetAlignment ? p.limits.minUniformBufferOffsetAlignment : 256;
+-    VkDescriptorPoolSize ps[3] = {
+-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * VK_EB_MAX_SETS },
+-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, RSX_MAX_TEXTURES * VK_EB_MAX_SETS },
+-        { VK_DESCRIPTOR_TYPE_SAMPLER, RSX_MAX_TEXTURES * VK_EB_MAX_SETS },
+-    };
+-    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+-                                       .maxSets = VK_EB_MAX_SETS, .poolSizeCount = 3, .pPoolSizes = ps };
+-    if (vk_create_host_buffer(&s_eb.vb, VK_EB_VB_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) || !s_eb.vb.coherent ||
+-        vk_create_host_buffer(&s_eb.ib, VK_EB_IB_BYTES, VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !s_eb.ib.coherent ||
+-        vk_create_host_buffer(&s_eb.ub, VK_EB_UB_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_eb.ub.coherent ||
+-        vk_create_host_buffer(&s_eb.sb, VK_EB_SB_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !s_eb.sb.coherent ||
+-        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_eb.pool) != VK_SUCCESS) {
+-        VK_LOG("draw batching: no host-coherent ring memory, staying off\n");
+-        return 0;
++    /* A slot per frame in flight: rings, pools, command buffers and fences. */
++    s_eb.nslots = 0;
++    for (u32 i = 0; i < nslots; i++) {
++        vk_eb_slot* sl = &s_eb.slot[i];
++        if (vk_eb_slot_rings(sl) || vk_eb_slot_cmds(sl)) {
++            vk_eb_slot_free(sl);
++            if (!i) { VK_LOG("draw batching: no host-coherent ring memory, staying off\n"); return 0; }
++            VK_LOG("draw batching: no memory for frame %u in flight, keeping %u\n", i + 1u, s_eb.nslots);
++            break;
++        }
++        s_eb.nslots++;
+     }
+-    VK_LOG("draw batching: on (up to %u draws per submission)\n", s_eb.max_draws);
++    s_eb.base_cmd = s_vk.cmd; s_eb.base_fence = s_vk.fence;
++    rsx_vkif_init(&s_eb.fl, s_eb.nslots);
++    vk_eb_record_into(NULL, 0);
++    VK_LOG("draw batching: on (up to %u draws per submission, %u frames in flight)\n", s_eb.max_draws, s_eb.nslots);
+     s_eb.on = 1;
+     return 1;
+ }
+ 
+ /* The rings and the pool live until the engine shuts down; a later vk_eb_on
+- * decides again. Also frees what a failed vk_eb_on had already created. */
++ * decides again. */
+ static void vk_eb_release(void)
+ {
+-    if (s_eb_pending) vk_eng_flush();
+-    vk_destroy_buffer(&s_eb.vb);
+-    vk_destroy_buffer(&s_eb.ib);
+-    vk_destroy_buffer(&s_eb.ub);
+-    vk_destroy_buffer(&s_eb.sb);
+-    if (s_eb.pool) pvkDestroyDescriptorPool(s_vk.device, s_eb.pool, NULL);
++    vk_eb_idle();
++    if (s_eb.nslots) {
++        vk_eb_log();
++        s_vk.cmd = s_eb.base_cmd; s_vk.fence = s_eb.base_fence;   /* s_vk's own again */
++        for (u32 i = 0; i < s_eb.nslots; i++) vk_eb_slot_free(&s_eb.slot[i]);
++        vk_zp_switch(0);
++    }
+     memset(&s_eb, 0, sizeof s_eb);
+     s_eb.on = -1;
+ }
+@@ -4145,7 +4393,7 @@
+     if (!bytes || bytes > VK_EB_SB_BYTES) return -2;
+     VkDeviceSize off = vk_eb_take(&s_eb.sb_head, VK_EB_SB_BYTES, bytes, 16u);
+     if (off == (VkDeviceSize)-1) {
+-        vk_eng_flush();
++        vk_eng_end_frame_full();   /* the ring is the frame's: the next slot's is empty */
+         off = vk_eb_take(&s_eb.sb_head, VK_EB_SB_BYTES, bytes, 16u);
+         if (off == (VkDeviceSize)-1) return -2;
+     }
+@@ -4160,16 +4408,36 @@
+     return 0;
+ }
+ 
+-static void vk_eng_flush(void)
+-{
+-    if (!s_eb_pending) return;
+-    s_eb_pending = 0;               /* first: the submit below must not re-enter */
+-    vk_submit_and_wait();
+-    s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
+-    if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
+-    if ((++s_eb.flushes & 0x3FFFu) == 0)
+-        VK_LOG("draw batching: %llu draws in %llu submissions\n", s_eb.draws, s_eb.flushes);
+-}
++/* Submit the open batch. With one slot it is waited for at once (the old
++ * model); with more it stays in flight and the frame goes on in the same
++ * slot. `end_frame` (1 the present, 2 a full ring, pool or query range), or a
++ * slot about to run out of command buffers: the next slot is recorded into,
++ * after its previous frame has completed (rsx_vkif_flush). A draw that finds
++ * no query or predicate word left ends the frame like a full ring
++ * (vk_zp_room in vk_eng_draw), so the flush needs no worst-case reserve. */
++static void vk_eng_flush_at(int end_frame)
++{
++    if (s_eb.on != 1) return;
++    const u64 rotations = s_eb.fl.rotations;
++    if (!s_eb_pending) {
++        if (end_frame) rsx_vkif_end_frame(&s_eb.fl, &s_eb_ops);
++    } else {
++        s_eb_pending = 0;               /* first: the submit below must not re-enter */
++        if ((++s_eb.flushes & 0xFFFu) == 0) vk_eb_log();
++        const int full = s_eb.slot[s_eb.fl.cur].ncb + 2u > VK_EB_CBS;
++        rsx_vkif_flush(&s_eb.fl, &s_eb_ops, end_frame || full);
++    }
++    if (end_frame == 1) s_eb.present_ends++;
++    else if (s_eb.nslots >= 2u) s_eb.early_ends += s_eb.fl.rotations - rotations;
++}
++
++static void vk_eng_flush(void) { vk_eng_flush_at(0); }
++/* The frame ends at the present. Nothing to end when the slot is empty. */
++static void vk_eng_end_frame(void) { vk_eng_flush_at(1); }
++/* A full ring, pool or query range: the frame's slot is ended early (counted). */
++static void vk_eng_end_frame_full(void) { vk_eng_flush_at(2); }
++/* A full ring or pool can be emptied by ending the frame. */
++static int vk_eb_can_end_frame(void) { return s_eb_pending || (s_eb.fl.nslots >= 2u && s_eb.fl.inflight[s_eb.fl.cur]); }
+ 
+ /* ---------------------------------------------------------------------------
+  * ZPASS counters and conditional rendering (rsx_draw_backend.zpass_begin,
+@@ -4195,13 +4463,24 @@
+  * Anything else (no extension, several segments still pending, a lost
+  * counter) is drawn: the old behaviour, the visible answer.
+  * PS3RECOMP_VK_COND_RENDER=0 keeps the extension off (CPU decisions only).
+- * When submissions stop being waited on (frames in flight), the fold moves to
+- * the fence that retires the command buffer and the query indices to a ring.
++ * With frames in flight (VK_DRAW_BATCH_INFLIGHT) a batch's segments go with
++ * its submission (vk_zp_hand_over) and are folded when its fence retires it
++ * (vk_zp_fold) with its frame; each frame slot has its own VK_ZP_QUERIES queries and
++ * VK_ZP_PRED predicate words, so a query is never reset while a batch in
++ * flight still counts into it. A predicate may copy a query of a batch still
++ * in flight: the copy waits for it on the GPU, after it in queue order.
+  * -------------------------------------------------------------------------*/
+-#define VK_ZP_COUNTERS 1024u   /* live counters (power of 2); older ones are lost */
++#define VK_ZP_COUNTERS 32768u  /* live counters (power of 2); older ones are lost */
+ #define VK_ZP_QUERIES  2048u   /* segments per command buffer */
+ #define VK_ZP_PRED     1024u   /* predicate words per command buffer */
+ #define VK_ZP_CHAIN    32u     /* longest chain a total is followed through */
++/* R&C 8090 (D3 of the 3B refuter): a counter must outlive its segments in
++ * flight. Every counter is opened for a draw that takes a query, so while one
++ * is unfolded at most RSX_VKIF_LIVE_SEGMENTS_MAX newer ones are opened
++ * (test_engp_vk_inflight.c checks the bound); twice that leaves the walker a
++ * frame to read the total after the fold. */
++_Static_assert(VK_ZP_COUNTERS >= 2u * RSX_VKIF_LIVE_SEGMENTS_MAX(VK_ZP_QUERIES),
++               "the ZPASS counter ring must outlive every segment in flight");
+ 
+ typedef struct {
+     u32 serial, prev;   /* handle; the counter whose total this one includes */
+@@ -4226,6 +4505,16 @@
+     u32 active_q;
+     struct { u32 q, counter; } seg[VK_ZP_QUERIES];
+     u32 nseg;
++    u32 qbase, pbase;   /* the open frame's query and predicate ranges (frame slot) */
++    u32 slot;
++    struct { u32 q, counter; } sent[VK_EB_SLOTS_MAX][VK_ZP_QUERIES];   /* segments in flight */
++    u32 nsent[VK_EB_SLOTS_MAX];
++    u32 psent[VK_EB_SLOTS_MAX];     /* predicate words of the frame's batches in flight */
++    u32 bend[VK_EB_SLOTS_MAX][VK_EB_CBS];   /* sent[] end after each batch of the frame */
++    u32 nfold[VK_EB_SLOTS_MAX];     /* sent[] entries already folded (batches complete before the frame) */
++    u32 nbfold[VK_EB_SLOTS_MAX];    /* ...and their batches */
++    unsigned long long n_multi_pending;   /* drawn: the condition's count in more than one batch still running */
++    unsigned long long n_batch_folds;     /* batches folded before their frame retired */
+     u32 pred_counter[VK_ZP_PRED];   /* which counter each predicate word holds */
+     u32 npred;
+     u32 cond;           /* set_render_condition */
+@@ -4239,12 +4528,13 @@
+     if (s_zp.on >= 0) return s_zp.on;
+     s_zp.on = 0;
+     VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+-                                 .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = VK_ZP_QUERIES };
++                                 .queryType = VK_QUERY_TYPE_OCCLUSION,
++                                 .queryCount = VK_ZP_QUERIES * VK_EB_SLOTS_MAX };
+     if (!s_vk.device || pvkCreateQueryPool(s_vk.device, &qi, NULL, &s_zp.pool) != VK_SUCCESS) {
+         VK_LOG("zpass: no occlusion query pool, reports stay unknown\n");
+         return 0;
+     }
+-    if (s_zp.cond_ok && vk_create_device_buffer(&s_zp.pred, VK_ZP_PRED * 4u,
++    if (s_zp.cond_ok && vk_create_device_buffer(&s_zp.pred, VK_ZP_PRED * 4u * VK_EB_SLOTS_MAX,
+             VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+         s_zp.cond_ok = 0;
+     VK_LOG("zpass: %u occlusion queries per submission (%s), conditional rendering %s\n", VK_ZP_QUERIES,
+@@ -4317,7 +4607,20 @@
+     (void)user;
+     u64 known; u32 pending, q;
+     if (vk_zp_total(counter, &known, &pending, &q) < 0) return -1;
+-    if (pending) return 0;
++    if (pending) {
++        /* R&C patch 8090: a batch in flight may have completed since; its
++         * count is read here without a wait (vk_eb_poll folds every batch
++         * whose fence has signalled). The decision of the 3B refuter's D1:
++         * no wait. The count reaches the walker (and, through eng_zr_drain,
++         * guest memory) when the GPU has run its batch, as a GET_REPORT is
++         * written on the RSX when it gets there; before frames in flight
++         * every batch was waited for at its flush, so the count was there
++         * one GPU lag earlier. VK_DRAW_BATCH_INFLIGHT=1 is that model, the
++         * A/B for any title that reads reports early. */
++        vk_eb_poll();
++        if (vk_zp_total(counter, &known, &pending, &q) < 0) return -1;
++        if (pending) return 0;
++    }
+     *samples = known;
+     return 1;
+ }
+@@ -4347,6 +4650,83 @@
+     s_zp.npred = 0;
+ }
+ 
++/* The batch's segments join its frame's in flight; the frame's next batch
++ * takes the queries and predicate words after them. */
++static void vk_zp_hand_over(u32 slot)
++{
++    memcpy(s_zp.sent[slot] + s_zp.nsent[slot], s_zp.seg, (size_t)s_zp.nseg * sizeof s_zp.seg[0]);
++    s_zp.nsent[slot] += s_zp.nseg;
++    s_zp.psent[slot] += s_zp.npred;
++    const u32 b = s_eb.slot[slot].ncb;   /* this batch's index in its frame */
++    if (b < VK_EB_CBS) s_zp.bend[slot][b] = s_zp.nsent[slot];
++    s_zp.nseg = 0;
++    s_zp.npred = 0;
++}
++
++/* Segments [from, to) of slot `slot`, all complete: read, never waiting. */
++static void vk_zp_fold_range(u32 slot, u32 from, u32 to)
++{
++    for (u32 i = from; i < to; i++) {
++        vk_zp_counter* c = vk_zp_get(s_zp.sent[slot][i].counter);
++        if (!c) continue;
++        u64 r[2] = { 0, 0 };
++        const VkResult vr = pvkGetQueryPoolResults(s_vk.device, s_zp.pool, s_zp.sent[slot][i].q, 1, sizeof r, r,
++                                                   sizeof r, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
++        if (vr == VK_SUCCESS && r[1]) c->known += r[0];
++        else { c->lost = 1; s_zp.n_lost++; }
++        if (c->unfolded) c->unfolded--;
++    }
++}
++
++/* Slot `slot`'s frame completed: read what is left of its segments. */
++static void vk_zp_fold(u32 slot)
++{
++    vk_zp_fold_range(slot, s_zp.nfold[slot], s_zp.nsent[slot]);
++    s_zp.nsent[slot] = 0;
++    s_zp.psent[slot] = 0;
++    s_zp.nfold[slot] = 0;
++    s_zp.nbfold[slot] = 0;
++}
++
++/* R&C 8090 (D1/D2 of the 3B refuter): every batch whose own fence has
++ * signalled has its segments folded now, not when its whole frame retires,
++ * so a count is known as soon as the GPU has run its batch (as before frames
++ * in flight, minus the wait). Never waits; the slots and their queries stay
++ * as they are until they retire. */
++static void vk_eb_fold_done(void)
++{
++    if (s_eb.on != 1 || s_zp.on != 1) return;
++    for (u32 i = 0; i < s_eb.nslots; i++) {
++        if (!s_eb.fl.inflight[i]) continue;
++        const vk_eb_slot* sl = &s_eb.slot[i];
++        u32 nb = s_zp.nbfold[i];
++        while (nb < sl->ncb && nb < VK_EB_CBS &&
++               pvkGetFenceStatus(s_vk.device, sl->fence[nb]) == VK_SUCCESS) nb++;
++        if (nb == s_zp.nbfold[i]) continue;
++        const u32 to = s_zp.bend[i][nb - 1u];
++        vk_zp_fold_range(i, s_zp.nfold[i], to);
++        s_zp.n_batch_folds += nb - s_zp.nbfold[i];
++        s_zp.nfold[i] = to;
++        s_zp.nbfold[i] = nb;
++    }
++}
++
++static void vk_zp_switch(u32 slot)
++{
++    s_zp.slot = slot;
++    s_zp.qbase = slot * VK_ZP_QUERIES;
++    s_zp.pbase = slot * VK_ZP_PRED;
++}
++
++/* What the frame's slot has left: a batch takes at most one query and one
++ * predicate word per draw. */
++static u32 vk_zp_room(void)
++{
++    const u32 q = VK_ZP_QUERIES - s_zp.nsent[s_zp.slot] - s_zp.nseg;
++    const u32 p = VK_ZP_PRED - s_zp.psent[s_zp.slot] - s_zp.npred;
++    return q < p ? q : p;
++}
++
+ /* The command buffer is reset without a submission: its segments are gone. */
+ static void vk_zp_discard(void)
+ {
+@@ -4364,7 +4744,11 @@
+ {
+     if (!s_zp.cond) return 1;
+     u64 known; u32 pending, q;
+-    const int r = vk_zp_total(s_zp.cond, &known, &pending, &q);
++    int r = vk_zp_total(s_zp.cond, &known, &pending, &q);
++    if (r == 0 && pending && !known) {   /* R&C 8090: batches the GPU has finished */
++        vk_eb_fold_done();
++        r = vk_zp_total(s_zp.cond, &known, &pending, &q);
++    }
+     if (r == 0 && !pending && !known) { s_zp.n_cpu_skip++; return 0; }
+     return 1;
+ }
+@@ -4378,13 +4762,18 @@
+     s_zp.reached = 1;
+     if (s_zp.cond) {
+         u64 known; u32 pending, q;
+-        const int r = vk_zp_total(s_zp.cond, &known, &pending, &q);
++        int r = vk_zp_total(s_zp.cond, &known, &pending, &q);
++        if (r == 0 && !known && pending > 1) {   /* R&C 8090: batches the GPU has finished */
++            vk_eb_fold_done();
++            r = vk_zp_total(s_zp.cond, &known, &pending, &q);
++        }
+         if (r < 0 || known) s_zp.n_cpu_draw++;
+         else if (pending == 1 && s_zp.cond_ok && !(s_zp.active && s_zp.active_q == q)) {
+             u32 k = 0;
+             while (k < s_zp.npred && s_zp.pred_counter[k] != s_zp.cond) k++;
+-            if (k == s_zp.npred && k < VK_ZP_PRED) {
+-                pvkCmdCopyQueryPoolResults(cb, s_zp.pool, q, 1, s_zp.pred.buf, (VkDeviceSize)k * 4u, 4u,
++            const u32 pb = s_zp.pbase + s_zp.psent[s_zp.slot];   /* after the frame's words in flight */
++            if (k == s_zp.npred && s_zp.psent[s_zp.slot] + k < VK_ZP_PRED) {
++                pvkCmdCopyQueryPoolResults(cb, s_zp.pool, q, 1, s_zp.pred.buf, (VkDeviceSize)(pb + k) * 4u, 4u,
+                                            VK_QUERY_RESULT_WAIT_BIT);
+                 VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+@@ -4396,17 +4785,24 @@
+             }
+             if (k < s_zp.npred) {
+                 VkConditionalRenderingBeginInfoEXT ci = { .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+-                                                          .buffer = s_zp.pred.buf, .offset = (VkDeviceSize)k * 4u };
++                                                          .buffer = s_zp.pred.buf, .offset = (VkDeviceSize)(pb + k) * 4u };
+                 s_zp.begin_cond(cb, &ci);
+                 s_zp.n_gpu++;
+                 cond = 1;
+             } else s_zp.n_pending_draw++;
+-        } else s_zp.n_pending_draw++;
++        } else {
++            /* R&C 8090 (D2 of the 3B refuter): a count still in two or more
++             * running batches cannot be one predicate word (conditional
++             * rendering reads one; their sum would need a shader pass): it
++             * is drawn, the visible answer, and counted. */
++            s_zp.n_pending_draw++;
++            if (pending > 1) s_zp.n_multi_pending++;
++        }
+     }
+     if (s_zp.open && !s_zp.active) {
+         vk_zp_counter* c = vk_zp_get(s_zp.open);
+-        if (c && s_zp.nseg < VK_ZP_QUERIES) {
+-            const u32 q = s_zp.nseg;
++        if (c && s_zp.nsent[s_zp.slot] + s_zp.nseg < VK_ZP_QUERIES) {
++            const u32 q = s_zp.qbase + s_zp.nsent[s_zp.slot] + s_zp.nseg;   /* after the frame's in flight */
+             pvkCmdResetQueryPool(cb, s_zp.pool, q, 1);
+             pvkCmdBeginQuery(cb, s_zp.pool, q, s_zp.precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+             s_zp.seg[s_zp.nseg].q = q; s_zp.seg[s_zp.nseg].counter = c->serial; s_zp.nseg++;
+@@ -4423,9 +4819,10 @@
+     static u32 n = 0;
+     if (s_zp.on == 1 && (++n & 255u) == 0)
+         VK_LOG("zpass: presents=%u segments=%llu gpu-conditional=%llu predicate-copies=%llu cpu-skipped=%llu "
+-               "drawn-visible=%llu drawn-pending=%llu lost=%llu lost-to-dropped-draws=%llu\n", n, s_zp.n_segments,
+-               s_zp.n_gpu, s_zp.n_gpu_copies, s_zp.n_cpu_skip, s_zp.n_cpu_draw, s_zp.n_pending_draw, s_zp.n_lost,
+-               s_zp.n_dropped);
++               "drawn-visible=%llu drawn-pending=%llu (in several running batches %llu) lost=%llu "
++               "lost-to-dropped-draws=%llu batches-folded-early=%llu\n", n, s_zp.n_segments,
++               s_zp.n_gpu, s_zp.n_gpu_copies, s_zp.n_cpu_skip, s_zp.n_cpu_draw, s_zp.n_pending_draw,
++               s_zp.n_multi_pending, s_zp.n_lost, s_zp.n_dropped, s_zp.n_batch_folds);
+ }
+ 
+ static VkDeviceSize vk_eb_take(VkDeviceSize* head, VkDeviceSize cap, VkDeviceSize bytes, VkDeviceSize align)
+@@ -4583,7 +4980,7 @@
+             const VkDeviceSize uvs = vk_eb_take(&uh, VK_EB_UB_BYTES, vsb, s_eb.ub_align);
+             const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs : vk_eb_take(&uh, VK_EB_UB_BYTES, psb, s_eb.ub_align);
+             if (voff != (VkDeviceSize)-1 && ioff != (VkDeviceSize)-1 && ups != (VkDeviceSize)-1 &&
+-                s_eb.sets < VK_EB_MAX_SETS) {
++                s_eb.sets < VK_EB_FRAME_SETS && vk_zp_room() > 0) {
+                 VkDescriptorSetLayout lay = (P->cube_mask | P->vol_mask) ? s_e2.split_layout : s_g.set_layout;
+                 VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                     .descriptorPool = s_eb.pool, .descriptorSetCount = 1,
+@@ -4598,8 +4995,8 @@
+                 }
+                 set = VK_NULL_HANDLE;
+             }
+-            if (tries || !s_eb_pending) { batched = 0; break; }
+-            vk_eng_flush();
++            if (tries || !vk_eb_can_end_frame()) { batched = 0; break; }
++            vk_eng_end_frame_full();   /* the rings, pool and queries are the frame's: the next slot's are empty */
+         }
+         if (batched && !set) batched = 0;
+     }

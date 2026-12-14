@@ -22,7 +22,7 @@ Writes (all derived from game code, never committed):
   OUT_DIR/raw/<name>.bin           the image bytes (input of tools/spu/rawspu_fp_check.c)
   OUT_DIR/rawspu_register.c        registration TU: spu_workload_register_img + spu_raw_add_fp_window, constructor
   OUT_DIR/rawspu_manifest.json     what was done
-Never deletes anything else in OUT_DIR, so it runs after tools/spu/spu_lift_tods.py (which recreates OUT_DIR).
+Never deletes anything else in OUT_DIR, so it runs after tools/spu/spu_lift.py (which recreates its lift dir, OUT_DIR here).
 """
 import importlib.util, json, os, struct, subprocess, sys
 

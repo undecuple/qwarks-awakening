@@ -1,0 +1,131 @@
+R&C patch 8053 (2026-12-07): the draw engine samples a 1D texture unit as width x 1 with V clamped to the edge.
+
+Problem: rsx_draw_engine.c never looked at SET_TEXTURE_FORMAT's dimension for 1D (it checks only 3 for volumes). A 1D
+unit was uploaded at IMAGE_RECT's height, whatever the guest left there, and sampled with the guest's V address mode;
+the fragment program samples every 2D-path unit with .xy, so v is whatever the program left in the second component
+and a BORDER V blends in the border colour (7045's analysis). Into the Nexus' lobby post pass samples two 512x1
+A8R8G8B8 tables (1:0xC1C600, 1:0xC1A600, format 0xA5); on D3D12 that pass wrote white over the scene until 7045.
+Change: one accessor, eng_get_texture, reads a fragment unit for every engine path that sizes, keys, samples or
+uploads it (unnormalised sizes, volume and cube masks, shadow, gamma and expand masks, the bind and sampler decode):
+for dimension 1 the height is 1 and TEXTURE_ADDRESS [11:8] is 3 (clamp to edge), every other bit kept
+(rsx_tex_1d_shape in 7045's rsx_tex_1d.h). The texture cache, hash and upload then see a width x 1 image. The
+draw-log diagnostics keep the raw registers.
+Default: on (no switch; it is the format's definition: RPCS3's get_height_depth_layer returns height 1 for
+texture_dimension_1d [src:rpcs3-texutils], read on GitHub, no code copied).
+ASSUMPTION (as 7045): a 1D texture with mips picks its level from u's derivative only; the width x 1 texture also
+sees v's (none of the 1D units seen has mips).
+Mirrors: R&C 7045 (D3D12 live draw, 1D textures). Engine-side, general (no game names in code).
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_tex_1d.c: rsx_tex_1d_shape over 4096 address words,
+dimensions 0-3, stale rect heights); the sampling equivalence itself is 7045's run_tex_1d_test.sh. Not run in a game.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -20,6 +20,7 @@
+ #include "rsx_vp_decompiler.h"
+ #ifdef __linux__
+ #include "rsx_zeta_rules.h"   /* patch 8022 */
+ #endif
++#include "rsx_tex_1d.h"       /* R&C patch 8053: outside the guard, Windows builds the engine too */
+ 
+ #include <stdio.h>
+@@ -2097,6 +2098,19 @@
+     return mask;
+ }
+ 
++/* R&C patch 8053: a fragment texture unit as the hardware samples it. A 1D unit
++ * (SET_TEXTURE_FORMAT dimension 1) is a width x 1 image with its V address mode
++ * clamped to the edge (rsx_tex_1d_shape): the engine used to take IMAGE_RECT's
++ * height and the guest's V mode, so a 1D unit was uploaded with whatever rows
++ * the guest's rect named and a BORDER V blended in the border colour. Every
++ * engine path that sizes, keys, samples or uploads a unit reads it through
++ * here; the walker's raw registers are unchanged. */
++static void eng_get_texture(u32 unit, rsx_dsp_texture* t)
++{
++    rsx_dsp_get_texture(&g.rsx, unit, t);
++    rsx_tex_1d_shape(t->dimension, &t->height, &t->wrap);
++}
++
+ /* Units addressed in texels (RSX_TEX_FMT_UNNORM), with each one's size in
+  * dim. No host sampling mode is unnormalised for these, so the fragment
+  * program divides the coordinates instead, and the divisor makes the sizes
+@@ -2106,7 +2120,7 @@
+     u32 mask = 0;
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         rsx_dsp_texture t;
+-        rsx_dsp_get_texture(&g.rsx, u, &t);
++        eng_get_texture(u, &t);
+         dim[u][0] = dim[u][1] = dim[u][2] = 0;
+         if (!t.enabled || !(t.format & RSX_TEX_FMT_UNNORM) || !t.width || !t.height)
+             continue;
+@@ -2128,7 +2142,7 @@
+     u32 mask = 0;
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         rsx_dsp_texture t;
+-        rsx_dsp_get_texture(&g.rsx, u, &t);
++        eng_get_texture(u, &t);
+         if (t.enabled && !t.cubemap && t.dimension == 3 && t.depth > 1 && t.width && t.height)
+             mask |= 1u << u;
+     }
+@@ -2140,7 +2154,7 @@
+     u32 mask = 0;
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         rsx_dsp_texture t;
+-        rsx_dsp_get_texture(&g.rsx, u, &t);
++        eng_get_texture(u, &t);
+         /* A cube face is square by construction, so a non-square image
+          * cannot be one; the fragment program is compiled against this mask
+          * and a texturecube slot filled with a 2D texture is a validation
+@@ -2473,14 +2487,14 @@
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         if (!(sampled_units & (1u << u))) continue;
+         rsx_dsp_texture t;
+-        rsx_dsp_get_texture(&g.rsx, u, &t);
++        eng_get_texture(u, &t);
+         rsx_fp_shadow_desc_from_texture(&shadow[u], t.format, t.dimension,
+             t.cubemap, t.mipmaps, t.filter, t.wrap, t.control0);
+         if (shadow[u].enabled) shadow_mask |= 1u << u;
+     }
+     u8 gamma_masks[RSX_DSP_NUM_TEXTURES] = {0};
+     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+-        rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
++        rsx_dsp_texture t; eng_get_texture(u, &t);
+         if (t.enabled) gamma_masks[u] = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
+     }
+     const u32 gamma_units = fixed ? 0 : rsx_fp_texture_gamma_units(fp_uc, fp_size, gamma_masks);
+@@ -2491,7 +2505,7 @@
+      * gamma: only units the program samples count. */
+     u8 expand_masks[RSX_DSP_NUM_TEXTURES] = {0};
+     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+-        rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
++        rsx_dsp_texture t; eng_get_texture(u, &t);
+         if (t.enabled) expand_masks[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
+     }
+     const u32 expand_units = fixed ? 0 : rsx_fp_texture_expand_units(fp_uc, fp_size, expand_masks);
+@@ -3019,7 +3033,7 @@
+     u32 feedback[RSX_BE_MAX_COLOR_TARGETS] = {0};
+     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+         rsx_dsp_texture t;
+-        rsx_dsp_get_texture(&g.rsx, u, &t);
++        eng_get_texture(u, &t);
+         /* A unit left enabled by an earlier draw but not sampled by this
+          * program is skipped: resolving it would cost a cache check, and an
+          * aliased surface a store to guest memory, for nothing. */
+--- a/libs/video/rsx_tex_1d.h
++++ b/libs/video/rsx_tex_1d.h
+@@ -25,4 +25,16 @@
+     return dimension == 1u ? 3u : (gcm_wrap_v & 0xFu);
+ }
+ 
++/* R&C patch 8053 (the draw engine's side of 7045): a texture unit's IMAGE_RECT height and TEXTURE_ADDRESS word as the
++ * hardware reads them. A 1D unit is width x 1 whatever height the guest left in IMAGE_RECT (RPCS3's
++ * get_height_depth_layer returns 1 for texture_dimension_1d), and its V address mode (TEXTURE_ADDRESS [11:8]) is clamp
++ * to edge; every other bit of the address word (U, W, gamma, signed/unsigned remap, ZFUNC) is kept. Other dimensions
++ * are returned unchanged. */
++static inline void rsx_tex_1d_shape(uint32_t dimension, uint32_t* height, uint32_t* wrap)
++{
++    if (dimension != 1u) return;
++    *height = 1u;
++    *wrap = (*wrap & ~0xF00u) | (ld_tex_wrap_v(dimension, *wrap >> 8) << 8);
++}
++
+ #endif

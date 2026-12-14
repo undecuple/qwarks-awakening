@@ -1,0 +1,150 @@
+R&C patch 8057 (2026-12-07): two-sided stencil gets the back face's own reference and masks on the Vulkan engine.
+
+Problem: the draw engine decoded the back face's stencil function and operations (0x0350, 0x035C-0x0364) but not its
+read mask (SET_BACK_STENCIL_FUNC_MASK 0x0358), write mask (SET_BACK_STENCIL_MASK 0x034C) or reference
+(SET_BACK_STENCIL_FUNC_REF 0x0354): the Vulkan backend built the back face with the front masks and set one
+reference for both faces (VK_STENCIL_FACE_FRONT_AND_BACK). Two-sided stencil passes whose faces differ (shadow
+volumes counting front and back faces with different masks or references, stencil-then-cover text: KZ3 2006's
+cases) then counted wrongly. The vulkan-families.md row said the masks were there; reading the code they were not.
+Change: rsx_be_render_state gains bs_func_mask and bs_write_mask, decoded from 0x0358/0x034C when two-sided stencil
+is on and copied from the front masks when it is off (so a one-sided state decodes and keys exactly as before), and
+part of the render-state hash. A new optional backend call, set_stencil_ref_back, gets 0x0354 (two-sided) or the
+front reference after set_stencil_ref, every draw. The Vulkan backend builds the back face with the back masks and
+records the two references with VK_STENCIL_FACE_FRONT_BIT and VK_STENCIL_FACE_BACK_BIT. Vulkan 1.0 core, no feature.
+Not changed: the Metal backend (still the front masks and one reference for both faces; not built here). It can take
+the new fields the same way.
+Default: on (no switch; it is the guest's state).
+Mirrors: KZ3 2006 (D3D12 live draw: back masks through DEPTH_STENCIL_DESC2, back reference through
+OMSetFrontAndBackStencilRef). Engine-side, general.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_stencil_back.c links the engine without a backend:
+decode and hash of the back masks with two-sided on and off). The reference half is backend dynamic state, read in
+code only. Not run in a game.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -84,7 +84,10 @@
+ #define M_STENCIL_OP_ZFAIL    0x0340
+ #define M_STENCIL_OP_ZPASS    0x0344
+ #define M_TWO_SIDED_STENCIL   0x0348
++#define M_BACK_STENCIL_MASK   0x034C   /* R&C patch 8057 */
+ #define M_BACK_STENCIL_FUNC   0x0350
++#define M_BACK_STENCIL_FUNC_REF  0x0354   /* R&C patch 8057 */
++#define M_BACK_STENCIL_FUNC_MASK 0x0358   /* R&C patch 8057 */
+ #define M_BACK_STENCIL_OP_FAIL  0x035C
+ #define M_BACK_STENCIL_OP_ZFAIL 0x0360
+ #define M_BACK_STENCIL_OP_ZPASS 0x0364
+@@ -472,6 +475,12 @@
+     rs->bs_fail      = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_FAIL);
+     rs->bs_zfail     = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_ZFAIL);
+     rs->bs_zpass     = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_ZPASS);
++    /* R&C patch 8057: the back face's own masks, read only when two-sided
++     * stencil is on (KZ3 2006: stencil-then-cover text and shadow volumes). */
++    rs->bs_func_mask  = rs->stencil_two_sided ? rsx_dsp_reg(rsx, M_BACK_STENCIL_FUNC_MASK) & 0xFF
++                                              : rs->s_func_mask;
++    rs->bs_write_mask = rs->stencil_two_sided ? rsx_dsp_reg(rsx, M_BACK_STENCIL_MASK) & 0xFF
++                                              : rs->s_write_mask;
+     rs->depth_bounds_test = rsx_dsp_reg(rsx, M_DEPTH_BOUNDS_ENABLE) & 1;
+     /* SET_ZMIN_MAX_CONTROL (cellGcmSetZMinMaxControl): bits 0-3 clip at the
+      * near and far planes, 4-7 clamp the depth, 8-11 clip ignoring W; reset
+@@ -525,6 +534,8 @@
+     ENG_HASH_FIELD(bs_fail);
+     ENG_HASH_FIELD(bs_zfail);
+     ENG_HASH_FIELD(bs_zpass);
++    ENG_HASH_FIELD(bs_func_mask);    /* R&C patch 8057 */
++    ENG_HASH_FIELD(bs_write_mask);
+     ENG_HASH_FIELD(depth_bounds_test);
+     ENG_HASH_FIELD(depth_clamp);
+ #undef ENG_HASH_FIELD
+@@ -3840,6 +3851,10 @@
+     /* Dynamic, and deliberately outside the pipeline key. */
+     g.be->set_stencil_ref(g.be->user,
+                           rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF) & 0xFFu);
++    if (g.be->set_stencil_ref_back)   /* R&C patch 8057: the back face's own reference */
++        g.be->set_stencil_ref_back(g.be->user,
++            rsx_dsp_reg(&g.rsx, (rsx_dsp_reg(&g.rsx, M_TWO_SIDED_STENCIL) & 1u) ? M_BACK_STENCIL_FUNC_REF
++                                                                               : M_STENCIL_FUNC_REF) & 0xFFu);
+ #ifdef __linux__
+     if (g.be->set_blend_color)
+         g.be->set_blend_color(g.be->user, g.surfaces[target].fmt,
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -107,6 +107,11 @@
+     u32 depth_clamp;
+     u32 s_func, s_func_mask, s_write_mask, s_fail, s_zfail, s_zpass;
+     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
++    /* R&C patch 8057: the back face's read and write masks
++     * (SET_BACK_STENCIL_FUNC_MASK 0x0358, SET_BACK_STENCIL_MASK 0x034C) when
++     * two-sided stencil is on, else the front ones (s_func_mask,
++     * s_write_mask), so a one-sided state keys as before. */
++    u32 bs_func_mask, bs_write_mask;
+ } rsx_be_render_state;
+ 
+ /* submit_and_wait reasons, for a backend that wants to log or count them. */
+@@ -236,6 +241,11 @@
+      * whose depth format is another converts the units. Both are 0 when the
+      * offset is off. Left NULL, every draw is drawn without it. */
+     void (*set_depth_bias)(void* user, float slope, float units, u32 depth_bits);
++    /* Optional (R&C patch 8057). The back face's stencil reference for the
++     * next draw, called right after set_stencil_ref: SET_BACK_STENCIL_FUNC_REF
++     * (0x0354) when two-sided stencil is on, else the front reference. Left
++     * NULL, the back face uses set_stencil_ref's value. */
++    void (*set_stencil_ref_back)(void* user, u32 ref);
+     /* One draw. `indices` is NULL for a non-indexed one. Everything the
+      * hardware has and the host does not -- quads, quad strips, fans,
+      * polygons -- has already been expanded into a triangle list by the time
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -3117,6 +3117,7 @@
+     u32          sc[4];
+     int          have_vp, have_sc;
+     u32          stencil_ref;
++    u32          stencil_ref_back;    /* R&C patch 8057 */
+     float        blend_color[4];      /* dynamic R,G,B,A */
+     float        depth_bounds[2];     /* min, max for the next draw */
+     float        depth_bias[2];       /* R&C patch 8052: constant (host steps), slope */
+@@ -3432,9 +3433,9 @@
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+     VkStencilOpState front = vk_gcm_stencil_face(rs->s_func, rs->s_fail, rs->s_zfail, rs->s_zpass,
+                                                  rs->s_func_mask, rs->s_write_mask);
+-    VkStencilOpState back = rs->stencil_two_sided
++    VkStencilOpState back = rs->stencil_two_sided   /* R&C patch 8057: the back face's own masks */
+         ? vk_gcm_stencil_face(rs->bs_func, rs->bs_fail, rs->bs_zfail, rs->bs_zpass,
+-                              rs->s_func_mask, rs->s_write_mask)
++                              rs->bs_func_mask, rs->bs_write_mask)
+         : front;
+     VkPipelineDepthStencilStateCreateInfo ds = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+@@ -3625,7 +3626,13 @@
+     (void)user;
+     s_e2.sc[0] = x; s_e2.sc[1] = y; s_e2.sc[2] = w; s_e2.sc[3] = h; s_e2.have_sc = 1;
+ }
+-static void vk_eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_e2.stencil_ref = ref; }
++static void vk_eng_set_stencil_ref(void* user, u32 ref)
++{
++    (void)user;
++    s_e2.stencil_ref = ref;
++    s_e2.stencil_ref_back = ref;   /* R&C patch 8057: until set_stencil_ref_back says otherwise */
++}
++static void vk_eng_set_stencil_ref_back(void* user, u32 ref) { (void)user; s_e2.stencil_ref_back = ref; }
+ 
+ /* Match the D3D12 live-draw decode of signed binary16 blend constants. */
+ static float vk_eng_blend_half(u16 half)
+@@ -4155,7 +4162,9 @@
+     }
+     pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+     pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+-    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
++    /* R&C patch 8057: front and back references apart (two-sided stencil). */
++    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_BIT, s_e2.stencil_ref & 0xFFu);
++    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_BACK_BIT, s_e2.stencil_ref_back & 0xFFu);
+     pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
+     pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);   /* R&C patch 8052 */
+     if (s_vk.depth_bounds_ok)
+@@ -4219,6 +4228,7 @@
+     .set_blend_color      = vk_eng_set_blend_color,
+     .set_depth_bounds     = vk_eng_set_depth_bounds,
+     .set_depth_bias       = vk_eng_set_depth_bias,    /* R&C patch 8052 */
++    .set_stencil_ref_back = vk_eng_set_stencil_ref_back,   /* R&C patch 8057 */
+     .draw                 = vk_eng_draw,
+     .clear_color          = vk_eng_clear_color,
+     .clear_depth_stencil  = vk_eng_clear_depth_stencil,

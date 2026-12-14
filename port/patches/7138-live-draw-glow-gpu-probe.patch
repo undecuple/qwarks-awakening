@@ -1,0 +1,272 @@
+R&C patch 7138 (2026-12-02): second debug probe for the A4O location-1 prompt glow squares (DIAGNOSTIC, off unless set).
+
+Problem: probe 7137 showed the glow texture (DXT45 128x128, 6 mips, main memory) has the right alpha in guest memory at
+level 0 (a disc, transparent corners), identity remap, and a pixel shader that exports tex0.a * col0.a, yet the quad
+lights up as a square. So the texture the GPU samples must differ: the lower mips sampled on the minified quad, or a
+cached resource made before the data was final, or the bound view.
+Change (rsx_live_draw.c, debug only): LD_GLOW_GPU=1 logs once, for the matching glow draw, the guest alpha of mips 1-5
+(non-zero texels and corner maximum), the cache entry's creation and last-upload frames with their content hashes
+then and now, and the bound SRV's resource, format, first mip and mip count. Nothing changes without the env.
+Workaround: none (diagnostic only). Remove after the cause is fixed.
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -473,6 +473,9 @@
+     u32 raw_argb;     /* patch 2046: the resource holds the guest's A,R,G,B bytes as R8G8B8A8 (LD_ARGB_DIRECT) */
+     int kc_kind;      /* patch 2039: KC_HUD / KC_MENU when this is a prompt atlas */
+     u32 kc_sig;       /* patch 2039: rsx_keycaps_sig() its upload was made for */
++    u64 glow_created_hash;
++    u32 glow_created_frame, glow_created_readable;
++    u32 glow_upload_frame, glow_upload_span;
+ } texcache_t;
+ typedef struct {
+     u32 location, offset, format, width, height, pitch;
+@@ -2609,11 +2612,87 @@
+     if (on < 0) on = getenv("LD_NO_SRVTBL_MEMO") ? 0 : 1;
+     return on;
+ }
++/* LD_GLOW_GPU=1: retain the SRV metadata that D3D12 does not expose for readback. */
++typedef struct {
++    ID3D12Resource* resource;
++    u32 slot, format, resource_format, dimension, mapping;
++    u32 first_mip, mips, resource_mips, default_view;
++} ld_glow_srv;
++static ld_glow_srv g_glow_cpu_srv[SRV_CPU_HEAP_SLOTS];
++static ld_glow_srv g_glow_table_t0[LD_SWAP_BUFFERS][SRV_RING_TABLES];
++static int g_glow_gpu_done;
++
++static int ld_glow_gpu_active(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_GLOW_GPU");
++        on = e && e[0] == '1' && e[1] == '\0';
++    }
++    return on && !g_glow_gpu_done;
++}
++
++static int ld_glow_gpu_texture(const rsx_dsp_texture* t)
++{
++    return t->location == 1u && t->offset == 0x5121E00u && t->format == TEX_FMT_DXT45 &&
++           t->dimension == 2u && !t->cubemap && t->width == 128u && t->height == 128u;
++}
++
++static void ld_glow_record_srv(ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
++                               D3D12_CPU_DESCRIPTOR_HANDLE h)
++{
++    const SIZE_T start = srv_cpu(0).ptr;
++    if (h.ptr < start || (h.ptr - start) % g.srv_step) return;
++    const SIZE_T slot = (h.ptr - start) / g.srv_step;
++    if (slot >= SRV_CPU_HEAP_SLOTS) return;
++
++    ld_glow_srv row = {0};
++    row.slot = (u32)slot;
++    row.resource = res;
++    row.default_view = desc == NULL;
++    if (res) {
++        D3D12_RESOURCE_DESC rd;
++        res->lpVtbl->GetDesc(res, &rd);
++        row.dimension = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? D3D12_SRV_DIMENSION_TEXTURE2D : 0;
++        row.resource_format = rd.Format;
++        row.resource_mips = rd.MipLevels;
++    }
++    if (desc) {
++        row.format = desc->Format ? desc->Format : row.resource_format;
++        row.dimension = desc->ViewDimension;
++        row.mapping = desc->Shader4ComponentMapping;
++        switch (desc->ViewDimension) {
++        case D3D12_SRV_DIMENSION_TEXTURE2D:
++            row.first_mip = desc->Texture2D.MostDetailedMip;
++            row.mips = desc->Texture2D.MipLevels;
++            break;
++        case D3D12_SRV_DIMENSION_TEXTURE3D:
++            row.first_mip = desc->Texture3D.MostDetailedMip;
++            row.mips = desc->Texture3D.MipLevels;
++            break;
++        case D3D12_SRV_DIMENSION_TEXTURECUBE:
++            row.first_mip = desc->TextureCube.MostDetailedMip;
++            row.mips = desc->TextureCube.MipLevels;
++            break;
++        default:
++            break;
++        }
++    } else {
++        row.format = row.resource_format;
++        row.mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++        row.mips = row.resource_mips;
++    }
++    if (row.mips == UINT32_MAX && row.first_mip < row.resource_mips)
++        row.mips = row.resource_mips - row.first_mip;
++    g_glow_cpu_srv[slot] = row;
++}
++
+ static void ld_create_srv(ID3D12Device* dev, ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                           D3D12_CPU_DESCRIPTOR_HANDLE h)
+ {
+     g_srv_desc_gen++;
+     dev->lpVtbl->CreateShaderResourceView(dev, res, desc, h);
++    if (ld_glow_gpu_active()) ld_glow_record_srv(res, desc, h);
+ }
+ static void srv_write(u32 slot, ID3D12Resource* tex)
+ {
+@@ -2686,6 +2765,8 @@
+     g.dev->lpVtbl->CopyDescriptors(
+         g.dev, 1, &dst, &dst_size, SRV_TABLE_SIZE, src, NULL,
+         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    if (ld_glow_gpu_active())
++        g_glow_table_t0[g.fr_cur][base / SRV_TABLE_SIZE] = g_glow_cpu_srv[slots[0]];
+     D3D12_GPU_DESCRIPTOR_HANDLE h;
+     g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &h);
+     h.ptr += (u64)base * g.srv_step;
+@@ -6150,6 +6231,10 @@
+                 ld_redecode_note(0, t, entry->span, rd_t0 ? rsx_perf_now() - rd_t0 : 0);   /* patch 2045 diagnostic */
+                 if (replacement) { entry->kc_kind = g_ld_kc_kind; entry->kc_sig = g_ld_kc_sig ^ ld_kc_l1_sig(g_ld_frames); }   /* 2039, 2117 */
+                 if (replacement) entry->raw_argb = g_ld_tex_raw;   /* patch 2046 (constant per format in practice) */
++                if (replacement && ld_glow_gpu_active() && ld_glow_gpu_texture(t)) {
++                    entry->glow_upload_frame = g_ld_frames;
++                    entry->glow_upload_span = texture_source_span(t);
++                }
+                 if (replacement && replacement == entry->tex) {
+                     entry->content_hash = hash;   /* same resource, same SRV: nothing to rewrite or retire */
+                     g_ld_tex_inplace_n++;
+@@ -6246,12 +6331,21 @@
+     {
+         int readable = 0;
+         replacement.content_hash = texture_content_hash(t, &readable);
++        if (ld_glow_gpu_active() && ld_glow_gpu_texture(t)) {
++            replacement.glow_created_frame = g_ld_frames;
++            replacement.glow_created_hash = replacement.content_hash;
++            replacement.glow_created_readable = (u32)readable;
++        }
+     }
+     g_ld_kc_kind = 0;
+     LDW_T0(nw_t0);
+     g_ld_tex_reuse = recycle ? evicted : NULL;   /* patch 2075: upload into the victim's resource when it matches */
+     replacement.tex = decode_guest_texture_profiled(t, remap);
+     g_ld_tex_reuse = NULL;
++    if (replacement.tex && ld_glow_gpu_active() && ld_glow_gpu_texture(t)) {
++        replacement.glow_upload_frame = g_ld_frames;
++        replacement.glow_upload_span = replacement.span;
++    }
+     ld_redecode_note(2, t, replacement.span, nw_t0 ? rsx_perf_now() - nw_t0 : 0);   /* patch 2045 diagnostic: new entries */
+     replacement.kc_kind = g_ld_kc_kind;   /* patch 2039 */
+     replacement.kc_sig = g_ld_kc_sig ^ ld_kc_l1_sig(g_ld_frames);   /* patch 2117 */
+@@ -16000,6 +16094,109 @@
+     memset(&g_ld_trg, 0, sizeof g_ld_trg);
+ }
+
++static void ld_glow_gpu_draw(u32 slot, u32 sampler, D3D12_GPU_DESCRIPTOR_HANDLE table)
++{
++    if (!ld_glow_gpu_active() || !table.ptr) return;
++    rsx_dsp_texture t;
++    rsx_dsp_get_texture(&g.rsx, 0, &t);
++    if (!t.enabled || !ld_glow_gpu_texture(&t) || t.mipmaps != 6u ||
++        t.wrap != 0x00730101u || t.filter != 0x02062000u || t.control0 != 0x80028000u ||
++        t.remap != 0x0000AAE4u)
++        return;
++
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    if (sf.color_offset[0] != 0x880000u) return;
++    render_state_t rs;
++    decode_render_state(&rs);
++    if (!rs.blend_enable || rs.sf_rgb != 0x302u || rs.df_rgb != 1u || rs.eq_rgb != 0x8006u ||
++        !rs.alpha_test_enable || rs.alpha_func != 0x206u || rs.alpha_ref_raw != 1u ||
++        rs.alpha_ref_format != 8u)
++        return;
++    g_glow_gpu_done = 1;
++
++    const u32 index = ld_tex_index_find(&t, t.remap & 0xFFFFu);
++    const texcache_t* e = index < g.n_textures ? &g.textures[index] : NULL;
++    const u32 span = texture_source_span(&t);
++    u32 read_span = span;
++    if (e && e->span > read_span) read_span = e->span;
++    if (e && e->glow_upload_span > read_span) read_span = e->glow_upload_span;
++    /* Largest chain for this 128x128 BC3 shape includes two more 16-byte blocks. */
++    u8 bytes[21872];
++    const u8* src = read_span <= sizeof bytes ? guest_ptr(t.location, t.offset, read_span) : NULL;
++    if (!src && read_span != span && span <= sizeof bytes) {
++        read_span = span;
++        src = guest_ptr(t.location, t.offset, read_span);
++    }
++    if (src) memcpy(bytes, src, read_span);
++
++    fprintf(stderr, "[glow-gpu] f=%u key=%016llx end=%llu slot=%u sampler=%u used=%04X"
++            " guest_span=%u read_span=%u readable=%d now_hash=%016llx\n",
++            g_ld_frames, (unsigned long long)g_ld_current_pso.key, (unsigned long long)g_ld_end_seq, slot, sampler,
++            g_ld_fp_units_cur, span, read_span, src != NULL,
++            (unsigned long long)(src ? ld_fast_hash(bytes, span) : 0));
++    if (e) {
++        const int created_now = src && e->span && e->span <= read_span;
++        const int upload_now = src && e->glow_upload_span && e->glow_upload_span <= read_span;
++        fprintf(stderr, "[glow-gpu] entry=%u res=%p created_f=%u created_span=%u created_readable=%u"
++                " created_hash=%016llx created_now_valid=%d created_now=%016llx"
++                " upload_f=%u upload_span=%u upload_hash=%016llx upload_now_valid=%d upload_now=%016llx"
++                " last_hash_f=%u written=%u live_dirty=%d previous_dirty=%d\n",
++                index, (void*)e->tex, e->glow_created_frame, e->span, e->glow_created_readable,
++                (unsigned long long)e->glow_created_hash, created_now,
++                (unsigned long long)(created_now ? ld_fast_hash(bytes, e->span) : 0),
++                e->glow_upload_frame, e->glow_upload_span, (unsigned long long)e->content_hash, upload_now,
++                (unsigned long long)(upload_now ? ld_fast_hash(bytes, e->glow_upload_span) : 0),
++                e->last_hash_frame, e->written,
++                ld_td_test((const u32*)g_ld_td[t.location], t.offset, span),
++                ld_td_test(g_ld_td_prev[t.location], t.offset, span));
++    } else {
++        fprintf(stderr, "[glow-gpu] no guest texture cache entry\n");
++    }
++
++    D3D12_GPU_DESCRIPTOR_HANDLE start;
++    g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &start);
++    const u64 stride = (u64)g.srv_step * SRV_TABLE_SIZE;
++    if (table.ptr >= start.ptr && (table.ptr - start.ptr) % stride == 0 &&
++        (table.ptr - start.ptr) / stride < SRV_RING_TABLES) {
++        const u32 ring = (u32)((table.ptr - start.ptr) / stride);
++        const ld_glow_srv* v = &g_glow_table_t0[g.fr_cur][ring];
++        fprintf(stderr, "[glow-gpu] table=%u copied_slot=%u srv_res=%p srv_format=%u MipLevels=%u"
++                " first_mip=%u dimension=%u mapping=%04X default_view=%u res_format=%u res_mips=%u match_entry=%d\n",
++                ring, v->slot, (void*)v->resource, v->format, v->mips, v->first_mip, v->dimension, v->mapping,
++                v->default_view, v->resource_format, v->resource_mips, e && e->tex && v->resource == e->tex);
++    } else {
++        fprintf(stderr, "[glow-gpu] t0 SRV table handle outside tracked ring\n");
++    }
++
++    u32 offset = 128u * 128u;
++    for (u32 m = 1, side = 64; m < 6; m++, side >>= 1) {
++        const u32 blocks = side / 4u;
++        if (!src || offset + side * side > span) {
++            fprintf(stderr, "[glow-gpu] L%u offset=%u unreadable\n", m, offset);
++        } else {
++            u32 nonzero = 0, corner_max = 0, corner_block_max = 0;
++            for (u32 by = 0; by < blocks; by++) {
++                for (u32 bx = 0; bx < blocks; bx++) {
++                    u8 px[16][4];
++                    kc_bc3_decode(bytes + offset + (by * blocks + bx) * 16u, px);
++                    const int corner_block = (bx == 0 || bx + 1u == blocks) && (by == 0 || by + 1u == blocks);
++                    for (u32 i = 0; i < 16; i++) {
++                        const u32 a = px[i][3], x = bx * 4u + i % 4u, y = by * 4u + i / 4u;
++                        nonzero += a != 0;
++                        if (corner_block && a > corner_block_max) corner_block_max = a;
++                        if ((x == 0 || x + 1u == side) && (y == 0 || y + 1u == side) && a > corner_max)
++                            corner_max = a;
++                    }
++                }
++            }
++            fprintf(stderr, "[glow-gpu] L%u offset=%u %ux%u nonzero=%u/%u corner_max=%u corner_block_max=%u\n",
++                    m, offset, side, side, nonzero, side * side, corner_max, corner_block_max);
++        }
++        offset += side * side;
++    }
++}
++
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+@@ -17312,6 +17509,8 @@
+                    target, current_zslot, &sf, prim, indexed);
+     ld_sk_before_draw(surf_used, n_surf_used, mrt, n_mrt);   /* R&C patch 2178 */
+     const int oq_pred = ld_oq_before_draw();   /* patch 2025 */
++    if (oq_pred >= 0)
++        ld_glow_gpu_draw(slots[0], smp_slots[0], table);
+     if (oq_pred < 0) {
+         /* conditional render: the report says 0 samples, the RSX skips the draw */
+     } else if (indexed) {

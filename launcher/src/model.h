@@ -29,6 +29,7 @@ struct ArtTex {  // loaded from the library entry's art paths (the player's own 
 
 struct Game {
     std::string id, title, readme, reason, titleId, version, needsUpdate;
+    std::string program;                    // the decrypted program's file name (engine `program`: EBOOT.elf, RC1.ppu.elf ...)
     int year = 0, order = 0;
     bool supported = false;
     bool untested = false;                  // a recognised release the port has not been built or run with (state not_ported)
@@ -72,6 +73,7 @@ struct Library {
     std::string debugInfo, updateCheck;   // prefs.debug_info and prefs.update_check: "on" or off (absent)
     std::string interfaceSize;           // prefs.interface_size: "small", "large" or normal (absent); times the display's scale
     std::vector<Game> games;
+    std::vector<std::string> scanProblems;   // library.json "scan_problems": files the scan found but could not read
     bool unofficialOn = false;               // prefs.unofficial == "on": the extra group is shown
     std::vector<Unofficial> unofficial;
 };
@@ -83,6 +85,7 @@ inline Game parseGame(const Json& j) {
     g.state = parseState(j["state"].str()); g.reason = j["reason"].str(); g.untested = j["untested"].boolean();
     g.digital = j["digital"].boolean();
     g.titleId = j["title_id"].str(); g.version = j["version"].str(); g.needsUpdate = j["needs_update"].str();
+    g.program = j["program"].str(); if (g.program.empty()) g.program = "EBOOT.elf";   // an older library.json (no program field)
     g.disc = j["files"]["disc"].str(); g.update = j["files"]["update"].str(); g.eboot = j["files"]["eboot"].str();
     g.saves = j["files"]["saves"].str();
     for (const char* slot : {"disc", "update", "eboot", "saves"}) {
@@ -135,6 +138,7 @@ inline Library loadLibrary(const std::string& path) {
         if (!u.id.empty()) lib.unofficial.push_back(u);
     }
     for (auto& g : root["games"].a) lib.games.push_back(parseGame(g));
+    for (auto& x : root["scan_problems"].a) if (!x.str().empty()) lib.scanProblems.push_back(x.str());
     std::stable_sort(lib.games.begin(), lib.games.end(), [](const Game& a, const Game& b) { return a.order < b.order; });
     lib.empty = lib.games.empty();   // a valid library with no game: the launcher shows its empty state, not an error
     return lib;

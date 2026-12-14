@@ -1516,8 +1516,11 @@ static void AddDrawer(float W, float H) {
         ImGui::Indent(A.S(36.f));
         Wrapped(("The game's disc (a folder or an ISO)" + std::string(g.titleId.empty() ? "" : " (title ID " + g.titleId + ")") + ". For a digital copy, install it in RPCS3 first; the launcher finds games RPCS3 installed."  ).c_str(), T->windowFg, 16.f);
         if (needUpd) Wrapped(("The update " + g.needsUpdate + " (the installed update folder, game/<title ID>).").c_str(), T->windowFg, 16.f);
-        if (g.children.empty()) Wrapped("The decrypted EBOOT.elf, made from your own copy of the game. The launcher looks for it itself; the Files page lets you choose it.", T->dimFg, 15.f);
-        else Wrapped("One decrypted program per game inside, made from your own copy; the disc's own EBOOT is only the Collection's menu. The launcher matches each program to its game; the Files page lets you choose them.", T->dimFg, 15.f);
+        if (g.children.empty()) Wrapped(("The decrypted " + g.program + ", made from your own copy of the game. The launcher looks for it itself; the Files page lets you choose it.").c_str(), T->dimFg, 15.f);
+        else {
+            std::string progs; for (auto& ch : g.children) progs += (progs.empty() ? "" : ", ") + ch.program;
+            Wrapped(("One decrypted program per game inside (" + progs + "), made from your own copy; the disc's own EBOOT is only the Collection's menu. The launcher matches each program to its game; the Files page lets you choose them.").c_str(), T->dimFg, 15.f);
+        }
         ImGui::Unindent(A.S(36.f));
     }
     ImGui::Dummy(ImVec2(0, A.S(6.f)));
@@ -1896,6 +1899,8 @@ static void LibraryScreen(float W) {
     ImGui::BeginGroup();
     Heading("Your library", 28.f);
     Wrapped("Your games, files and builds in one place. Open a game to continue setup or launch a build.", T->dimFg, 15.f);
+    // the files the last scan found but could not read (catalog.py iso_skip_line), one line each, instead of leaving them out silently
+    for (auto& line : A.lib.scanProblems) { ImGui::SetCursorPosX(pad); Wrapped(line.c_str(), T->warning, 15.f); }
     ImGui::Dummy(ImVec2(0, A.S(8.f))); ImGui::SetCursorPosX(pad);
     int nReady = 0; for (auto& g : A.lib.games) if (InReady(g)) nReady++;
     int counts[3] = {(int)A.lib.games.size(), nReady, (int)A.lib.games.size() - nReady};
@@ -2228,12 +2233,12 @@ static void DetailsScreen() {
         PropRow("Title ID", Esc(g.titleId), !g.titleId.empty());
         PropRow("Your version", g.version.empty() ? "not known (no files)" : g.version, !g.version.empty());
         PropRow("Update needed", g.needsUpdate.empty() ? "none" : g.needsUpdate, !g.needsUpdate.empty());
-        PropRow("EBOOT.elf", g.eboot.empty() ? "not found yet (the decrypted file made from your own copy)" : "decrypted: " + g.eboot);
+        PropRow(g.program.c_str(), g.eboot.empty() ? "not found yet (the decrypted file made from your own copy)" : "decrypted: " + g.eboot);
     });
     pair("Recorded files", [&] {
         PropRow("Game files", Esc(g.disc), !g.disc.empty());
         PropRow("Update", Esc(g.update), !g.update.empty());
-        PropRow("EBOOT.elf", Esc(g.eboot), !g.eboot.empty());
+        PropRow(g.program.c_str(), Esc(g.eboot), !g.eboot.empty());
     }, "Build info", [&] {
         if (!g.hasBuild) {
             PropRow("Built", "no");
@@ -2270,7 +2275,10 @@ static void RowStatus(const std::string& key) {
     }
     ImGui::Dummy(ImVec2(0, A.S(22.f)));
 }
-static const char* kSlotLabel[4] = {"Game files (disc folder or ISO)", "Update (installed folder)", "EBOOT.elf (decrypted)", "Saves"};
+static const char* kSlotLabel[4] = {"Game files (disc folder or ISO)", "Update (installed folder)", nullptr, "Saves"};
+// The program slot names this game's own file (engine `program`): "EBOOT.elf (decrypted)", "RC2.ppu.elf (decrypted)", and on
+// the Collection "RC1.ppu.elf, RC2.ppu.elf or RC3.ppu.elf (decrypted)".
+static std::string SlotLabel(const Game& g, int i) { return i == 2 ? g.program + " (decrypted)" : kSlotLabel[i]; }
 static const char* kSlotKey[4] = {"disc", "update", "eboot", "saves"};
 static std::string SlotPath(const Game& g, int i) { return i == 0 ? g.disc : i == 1 ? g.update : i == 2 ? g.eboot : g.saves; }
 static const char* SourceWord(const Game& g, const std::string& slot, const std::string& path, unsigned& col) {
@@ -2537,7 +2545,7 @@ static void FilesScreen() {
         o.subCol = has ? msgCol : path.empty() ? T->dimFg : isBad ? T->destructive : T->windowFg;
         ImGui::PushID(slot.c_str());
         std::string tagv = "ov|" + g.id + "|" + slot;
-        RowX(kSlotLabel[i], has ? msg : path.empty() ? "Nothing found yet" : path, ctrlW, [&] {
+        RowX(SlotLabel(g, i).c_str(), has ? msg : path.empty() ? "Nothing found yet" : path, ctrlW, [&] {
             ImGui::BeginDisabled(EngineBusy());
             if (folderSlot || both) { if (PillButton(lbF, Kind::Normal, ImVec2(wF, 0), false, Ico::Folder)) BrowseFolder(-1, tagv); ImGui::SameLine(0, gap); }
             if (fileSlot || both) { if (PillButton(lbZ, Kind::Normal, ImVec2(wZ, 0), false)) BrowseFile(-1, tagv, fileSlot); ImGui::SameLine(0, gap); }

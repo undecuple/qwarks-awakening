@@ -23,7 +23,7 @@ post=$(grep -n -B2 -F 'bar.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_S
 if ! printf '%s\n' "$post" | grep -qF 'if (!sk_keep) for (u32 k = 0; k < n_surf_used; k++) {'; then
     echo "FAIL tree still records the per-draw PSR->RT pair unconditionally (patch 2178 not applied): $src"; exit 1
 fi
-first_line() { grep -n -E "$1" "$src" | head -1 | cut -d: -f1; }
+first_line() { grep -n -m1 -E "$1" "$src" | cut -d: -f1; }   # -m1: a | head -1 got SIGPIPE (141) under pipefail once the file had more matches
 m_bar=$(first_line '^#define ResourceBarrier\(l, n, b\) ResourceBarrier\(ld_sk_bar_hook\(')
 m_clr=$(first_line '^#define ClearRenderTargetView\(l, h, \.\.\.\) ClearRenderTargetView\(ld_sk_clear_hook\(')
 m_om=$(first_line '^#define OMSetRenderTargets\(l, n, h, s, d\) OMSetRenderTargets\(ld_sk_om_hook\(')

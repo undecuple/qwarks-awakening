@@ -1,0 +1,240 @@
+R&C patch 7149: a PSO miss wakes the template scout (LD_PSO_TEMPLATE_KICK=1, default off). ENHANCEMENT (speed only).
+
+Why (the cold-PSO walker stalls behind both "Renderer timed out" lines of the newest RC2 run, on a second test
+machine 2026-12-09, rc2/newgame, cold: '[pso-preload] start: 0 keys on file', LD_PSO_TEMPLATE=0):
+- [measured] the run builds 58 pipelines in all; every one is awaited at its first draw (awaited == submitted, 33/33 at
+  the second stall, 58/58 at the end) and max-in-flight stays 1. Across the first stall (log l.2921 -> l.3148) the
+  [pso-async] await total goes 1371 -> 6117 ms for 9 builds (max 1775 ms); across the second (l.4565 -> l.4658)
+  7608 -> 12570 ms for 4 builds (max 2798 ms). Worker compile + create per build is 0.5-1.3 s on that machine (compile
+  +2336 ms and create +2616 ms for the 4 builds of the second stall), so the walker sits 2-5 s with 'walk n=0' and
+  the game's own renderer wait prints "Renderer timed out" (l.3110, l.4621).
+- [read] rsx_live_draw.c: a miss submits its build and the draw waits for it (RSX pass 57: never skip). The only
+  parallelism a cold start has is the FIFO lookahead (R&C 7050), which is off by default since 0.3.1 ('[pso-ahead]
+  off', l.540) after the ToD pause-menu device loss; 7082 fixed its wrong-slot bind, turning it on by default is a
+  separate step after a confirming run (7082's own text). So with no template the builds run one at a time, in draw
+  order, on the walker's critical path. That is the root cause of the stalls on a slow CPU: a cold first run.
+- [read] The fix for a cold first run is the per-game template (patch 2071/2077/2165/2166, KZ3 format v2): its records
+  are built from the guest's own programs before their first draw. ToD measured the win (2026-11-12
+  result: first-frame gap off 13.9 / 14.6 s, on 2.8 / 4.1 s). But the scout finds programs only on its timer:
+  a pass every 1.5 s for 40 passes, then every 5 s, every 15 s after pass 200 (ld_pt_scout). [measured] in the
+  template-on runs on disk the passes after the first minute are seconds apart (a ToD template-on run: scan 76 at 238.6 s, the
+  next logged at 315.1 s; a warm Nexus newgame-level run of 2026-11-19: scan 55 at 132.4 s, scan 71 at 213.5 s). RC2
+  loads level0 at t=249 s (engine.ps3, l.3071) and the first stall starts at t=251 s, inside one timer gap: records
+  whose programs that load wrote are found up to 5 s late, after the walker already needed them. [guess] the first
+  stall is the one the template alone may not cover; the confirming run shows it ('kicked scan' lines, await max).
+
+What: rsx_pt_kick.h (header-only, host-tested) holds the scout's timer (rsx_pt_scout_backoff_ms, the same formula),
+the kick flag and the scout's wait. With LD_PSO_TEMPLATE_KICK=1, a real miss (ld_apso_await_demand, 7054's 'M' source)
+sets the flag while the template still has unqueued records and the scout runs; the scout's wait between passes ends
+early on it once its floor has passed (3x the last pass's time, the duty-cycle rule the timer already applied), so a
+burst of misses costs at most one pass per floor. A pass consumes the kicks made before it; a kick during a pass stays
+pending and ends the next wait at its floor. The records the pass queues go to the async queue's lowest class
+(7061, at most min(3, workers - 1) at once), so they are built next to the walker's own build instead of one by one at
+their first draws. New lines: '[pso-template] kick on|off (LD_PSO_TEMPLATE_KICK=...)' at prewarm start,
+'[pso-template] kicked scan N at T s (walker miss): Q/N pipelines queued (+n)' per kicked pass, and a 'kick:' count
+line after the shutdown 'done:' line (the existing line formats are unchanged).
+
+Default unchanged: off, nothing sets the flag and rsx_pt_scout_wait is the old 'Sleep(50) until wait_ms or stop' loop
+step for step; without a template (LD_PSO_TEMPLATE=0, or no pso-template.bin next to the exe) nothing of this runs.
+ASSUMPTION: a demand miss is a good sign that new programs are in memory (the draw that missed has its own programs
+there; others loaded with them are what the pass finds). Nothing is drawn, skipped or reordered: the walker still
+waits for its own build, and a template pipeline is used only through the existing staged-PSO path.
+
+Host test: port/rc/tests/run_pt_kick_test.sh (model cases against the shipped header, four mutants of a copy of the
+header must each fail, and the rsx_live_draw.c wiring). Confirming run (not run): rc2/newgame on the second test machine with the
+template in and LD_PSO_TEMPLATE_KICK=1, against the same template without the kick and against the cold baseline.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -239,6 +239,7 @@
+ #include "rsx_pso_slot.h"   /* R&C patch 7082: a miss waits for its own slot */
+ /* patch 2048: asynchronous PSO build bookkeeping */
+ #include "rsx_pso_template.h"   /* patch 2071 */
++#include "rsx_pt_kick.h"   /* R&C patch 7149: a PSO miss wakes the template scout */
+ #include "rsx_pace.h"           /* patch 2072 */
+ #include "rsx_pso_keys_hdr.h"   /* patch 2141: key file header with the translator id */
+ #include "rsx_pso_keys_rec.h"   /* R&C patch 7051: record flags (GPU-fetch records) and the per-key append */
+@@ -9908,8 +9909,19 @@
+      * fragment programs" question). Written by the scout thread only. */
+     u64 img[8][2]; u32 n_img; int img_done, cur_img; const u8* gbase;
+     unsigned mod_hits[2][4][2];                   /* [kind: 0 vp, 1 fp][guest addr mod 16 / 4][0 general, 1 image] */
++    /* R&C patch 7149: the walker's misses wake the scout (LD_PSO_TEMPLATE_KICK=1). scout_live and queued_all are
++     * written by the scout and read by the walker without the lock (a stale value costs one kick, or one missed). */
++    rsx_pt_kick kick; volatile LONG scout_live, queued_all; unsigned kicked_passes;
+ } g_pt;
+ 
++/* R&C patch 7149: LD_PSO_TEMPLATE_KICK=1 lets a walker miss start a scout pass at once (default off). */
++static int ld_pt_kick_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_PSO_TEMPLATE_KICK"); on = (e && atoi(e) != 0) ? 1 : 0; }
++    return on;
++}
++
+ static LONGLONG ld_pt_qpc(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
+ static double ld_pt_secs(void) { return (double)(ld_pt_qpc() - g_pt.t0) / (double)(g_pt.qpf ? g_pt.qpf : 1); }
+ 
+@@ -10265,6 +10277,8 @@
+     return newq;
+ }
+ 
++static void ld_pt_sleep_ms(unsigned ms) { Sleep(ms); }   /* R&C patch 7149: rsx_pt_scout_wait's sleep */
++
+ static DWORD WINAPI ld_pt_scout(LPVOID arg)
+ {
+     (void)arg;
+@@ -10274,8 +10288,11 @@
+     for (u32 i = 0; i < g_pt.n_vp; i++) rsx_pt_qtab_add(&qt, g_pt.vp[i].first, 0, i);
+     for (u32 i = 0; i < g_pt.n_fp; i++) rsx_pt_qtab_add(&qt, g_pt.fp[i].first, 1, i);
+     u32 last_vp = 0, last_fp = 0, queued = 0;
++    InterlockedExchange(&g_pt.scout_live, 1);   /* R&C patch 7149 */
++    int kicked = 0;
+     while (!g_pt.stop && queued < g_pt.n_in) {
+         u32 newq = 0;
++        rsx_pt_kick_consume(&g_pt.kick);   /* R&C patch 7149: this pass answers the kicks made before it */
+         /* Patch 2166: the step-8 image pass, once, on the first scan after the guest base resolves. */
+         int image_ran = 0;
+         if (!g_pt.img_done && g_pt.n_img) {
+@@ -10316,12 +10333,20 @@
+                     g_pt.mod_hits[1][0][1], g_pt.mod_hits[1][0][0], g_pt.mod_hits[1][1][1], g_pt.mod_hits[1][1][0],
+                     g_pt.mod_hits[1][2][1], g_pt.mod_hits[1][2][0], g_pt.mod_hits[1][3][1], g_pt.mod_hits[1][3][0]);
+         last_vp = g_pt.vp_found; last_fp = g_pt.fp_found;
++        InterlockedExchange(&g_pt.queued_all, (LONG)queued);   /* R&C patch 7149 */
++        if (kicked) {   /* R&C patch 7149 */
++            g_pt.kicked_passes++;
++            fprintf(stderr, "[pso-template] kicked scan %u at %.1f s (walker miss): %u/%u pipelines queued (+%u)\n",
++                    g_pt.passes, ld_pt_secs(), queued, g_pt.n_in, newq);
++        }
+         if (queued >= g_pt.n_in) break;
+-        unsigned wait_ms = 1500;
+-        if (g_pt.passes > 200) wait_ms = 15000; else if (g_pt.passes > 40) wait_ms = 5000;
+-        if ((unsigned)(us / 1000 * 3) > wait_ms) wait_ms = (unsigned)(us / 1000 * 3);
+-        for (unsigned w = 0; w < wait_ms && !g_pt.stop; w += 50) Sleep(50);
++        /* R&C patch 7149: the same timer (rsx_pt_scout_backoff_ms); with LD_PSO_TEMPLATE_KICK=1 a walker miss ends the
++         * wait once the floor (3x the last pass) has passed. */
++        const unsigned wait_ms = rsx_pt_scout_backoff_ms(g_pt.passes, us);
++        kicked = rsx_pt_scout_wait(&g_pt.kick, &g_pt.stop, wait_ms, rsx_pt_scout_floor_ms(us, 50u), 50u, ld_pt_sleep_ms)
++                 == RSX_PT_WAIT_KICK;
+     }
++    InterlockedExchange(&g_pt.scout_live, 0);   /* R&C patch 7149 */
+     free(qt.e);
+     return 0;
+ }
+@@ -10430,6 +10455,8 @@
+         rsx_live_draw_set_image_ranges(pr, n);
+     }
+     fprintf(stderr, "[pso-template] image ranges for the step-8 pass: %u\n", g_pt.n_img);
++    fprintf(stderr, "[pso-template] kick %s (LD_PSO_TEMPLATE_KICK=%s)\n", ld_pt_kick_on() ? "on: a walker miss starts a scan pass"
++            : "off", getenv("LD_PSO_TEMPLATE_KICK") ? getenv("LD_PSO_TEMPLATE_KICK") : "<unset>, default off");   /* R&C patch 7149 */
+     g_pt.scout = CreateThread(NULL, 0, ld_pt_scout, NULL, 0, NULL);
+ }
+ 
+@@ -10465,6 +10492,9 @@
+             g_pt.n_in, g_pt.vp_found, g_pt.n_vp, g_pt.fp_found, g_pt.n_fp, (long)g_pt.built, (long)g_pt.lib_hits,
+             (long)g_pt.failed_xlate, (long)g_pt.failed_key, (long)g_pt.failed_blob, (long)g_pt.failed_pso, (long)g_pt.used, g_pt.passes,
+             g_pt.scan_us / 1e3, g_pt.xlate_us / 1e3, g_pt.compile_us / 1e3, g_pt.create_us / 1e3);
++    if (ld_pt_kick_on())   /* R&C patch 7149 */
++        fprintf(stderr, "[pso-template] kick: %llu walker misses asked for a pass, %llu waits ended early, %u kicked scans\n",
++                (unsigned long long)g_pt.kick.kicks, (unsigned long long)g_pt.kick.taken, g_pt.kicked_passes);
+ }
+ /* ===================== end of patch 2071 block ===================== */
+ 
+@@ -11376,6 +11406,9 @@
+ static void* ld_apso_await_demand(u32 idx)
+ {
+     g_ld_await_src = 'M';
++    /* R&C patch 7149: a real miss means programs the scout has not seen may be in memory now: ask it for a pass while
++     * this draw waits for its build (LD_PSO_TEMPLATE_KICK=1; only while the template has unqueued records). */
++    if (g_pt.in_on) (void)rsx_pt_kick_miss(&g_pt.kick, ld_pt_kick_on(), (int)g_pt.scout_live, (u32)g_pt.queued_all, g_pt.n_in);
+     return ld_apso_await(idx);
+ }
+ 
+diff --git a/libs/video/rsx_pt_kick.h b/libs/video/rsx_pt_kick.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_pt_kick.h
+@@ -0,0 +1,83 @@
++/* R&C patch 7149: a PSO miss wakes the template scout (LD_PSO_TEMPLATE_KICK=1, default off).
++ *
++ * The template prewarm (patch 2071) finds a record's programs by scanning guest memory on a timer: every 1.5 s for 40
++ * passes, then every 5 s, every 15 s after 200 passes (never faster than 3x the last pass). Programs a level load
++ * writes after that point are found up to 5-15 s late. The first walker miss after such a load is the earliest sign
++ * that new programs sit in memory, and it comes exactly when the walker starts to wait for its own build. With the
++ * kick on, that miss asks the scout for a pass now, so the template records of the new programs are queued while
++ * the walker waits on its first build, and the async workers build them next to it instead of one at a time at
++ * their first draws.
++ *
++ * The scout still never scans more often than its floor (3x the last pass's time, the duty-cycle rule the timer
++ * already used), so a run of misses costs at most one pass per floor. With the kick off, nothing sets `pending`
++ * and the wait is the old Sleep(50) loop step for step.
++ *
++ * Header-only, so the host test (port/rc/tests/test_pt_kick.c) compiles the code that ships. */
++#ifndef RSX_PT_KICK_H
++#define RSX_PT_KICK_H
++#include <stdint.h>
++
++typedef struct rsx_pt_kick {
++    volatile long pending;     /* set by the walker, taken by the scout */
++    uint64_t kicks;            /* walker thread only: misses that asked for a pass */
++    uint64_t taken;            /* scout thread only: waits a kick ended early */
++} rsx_pt_kick;
++
++enum { RSX_PT_WAIT_TIMER = 0, RSX_PT_WAIT_KICK = 1, RSX_PT_WAIT_STOP = 2 };
++
++/* The scout's wait between passes (patch 2071's timer, unchanged): 1.5 s, 5 s after 40 passes, 15 s after 200,
++ * and at least 3x the last pass. */
++static inline unsigned rsx_pt_scout_backoff_ms(unsigned passes, unsigned long long last_scan_us)
++{
++    unsigned wait_ms = 1500;
++    if (passes > 200) wait_ms = 15000; else if (passes > 40) wait_ms = 5000;
++    if ((unsigned)(last_scan_us / 1000 * 3) > wait_ms) wait_ms = (unsigned)(last_scan_us / 1000 * 3);
++    return wait_ms;
++}
++
++/* The floor a kick must wait out: 3x the last pass (at least one step), so kicks never raise the scout's duty cycle
++ * above the timer's own rule. */
++static inline unsigned rsx_pt_scout_floor_ms(unsigned long long last_scan_us, unsigned step_ms)
++{
++    const unsigned f = (unsigned)(last_scan_us / 1000 * 3);
++    return f > step_ms ? f : step_ms;
++}
++
++/* Walker side, on a demand miss. on: the switch; scout_live: the scout thread runs; queued/n_in: template records
++ * queued so far / in the template (all queued: the scout has ended, nothing to find). Returns 1 when it kicked. */
++static inline int rsx_pt_kick_miss(rsx_pt_kick* k, int on, int scout_live, uint32_t queued, uint32_t n_in)
++{
++    if (!on || !scout_live || queued >= n_in) return 0;
++    __atomic_store_n(&k->pending, 1L, __ATOMIC_RELEASE);
++    k->kicks++;
++    return 1;
++}
++
++/* Scout side, at the start of a pass: a kick that came before the pass is answered by it. A kick that comes during
++ * the pass stays pending (the pass may have read that memory before the load wrote it) and ends the next wait at its
++ * floor. */
++static inline void rsx_pt_kick_consume(rsx_pt_kick* k)
++{
++    __atomic_store_n(&k->pending, 0L, __ATOMIC_RELEASE);
++}
++
++/* Scout side: wait up to wait_ms in steps of step_ms (sleep_ms does the sleeping), or until stop is set, or until a
++ * pending kick once floor_ms have passed. Returns RSX_PT_WAIT_TIMER / _KICK / _STOP. */
++static inline int rsx_pt_scout_wait(rsx_pt_kick* k, volatile int* stop, unsigned wait_ms, unsigned floor_ms,
++                                    unsigned step_ms, void (*sleep_ms)(unsigned))
++{
++    unsigned w = 0;
++    if (!step_ms) step_ms = 1;
++    for (;;) {
++        if (*stop) return RSX_PT_WAIT_STOP;
++        if (w >= floor_ms && __atomic_load_n(&k->pending, __ATOMIC_ACQUIRE) &&
++            __atomic_exchange_n(&k->pending, 0L, __ATOMIC_ACQ_REL)) {
++            k->taken++;
++            return RSX_PT_WAIT_KICK;
++        }
++        if (w >= wait_ms) return RSX_PT_WAIT_TIMER;
++        sleep_ms(step_ms);
++        w += step_ms;
++    }
++}
++#endif

@@ -381,7 +381,7 @@ static void jc_open(spu_context* ctx, uint32_t rp)
     c->h.version = RC_JREC_VERSION;
     c->h.hdr_size = (uint32_t)sizeof c->h;
     c->h.image = (uint32_t)img;
-    c->h.kernel_image = (uint32_t)ctx->image_id;
+    c->h.kernel_image = (uint32_t)rc_igjob_code_image_at(ctx, rp - 4);   /* the span holding the call site */
     c->h.code_ea = code_ea;
     c->h.name_ea = be32(&ctx->ls[JC_HDR_LS + 0x34]);
     c->h.entry_pc = ctx->pc & (RC_JREC_LS - 1);
@@ -424,13 +424,27 @@ static void jc_close(spu_context* ctx, uint32_t rp)
     jc_finish(c);
 }
 
-/* runtime patch 7128: phase 0 = the framed call is about to dispatch, phase 1 = control may be back at return_pc */
+int rc_igjob_code_image_at(const struct spu_context* ctx, uint32_t lsa)
+{
+    enum { NSPAN = sizeof ctx->resident_code / sizeof ctx->resident_code[0] };
+    struct rc_code_span s[NSPAN];
+    for (unsigned i = 0; i < NSPAN; i++) {
+        s[i].lsa = ctx->resident_code[i].lsa;
+        s[i].size = ctx->resident_code[i].size;
+        s[i].image_id = ctx->resident_code[i].image_id;
+    }
+    return rc_igjob_span_image(s, NSPAN, lsa & SPU_LS_MASK, (int)ctx->image_id);
+}
+
+/* runtime patch 7128: phase 0 = the framed call is about to dispatch, phase 1 = control may be back at return_pc.
+ * The kernel is matched by the resident span holding the call site (rp - 4), not ctx->image_id: in the game the
+ * kernel runs inside the igPm policy context, image -1 (2026-12-09: no record in any run before this). */
 static void jc_hook(spu_context* ctx, uint32_t rp, int phase)
 {
     if (s_prev_hook) s_prev_hook(ctx, rp, phase);          /* RC_IGJOB_PROF may be chained under this one */
     if (rp != s_ret) return;
     if (phase == 0) {
-        if ((int)ctx->image_id != s_kernel || __atomic_load_n(&s_left, __ATOMIC_ACQUIRE) <= 0) return;
+        if (__atomic_load_n(&s_left, __ATOMIC_ACQUIRE) <= 0 || rc_igjob_code_image_at(ctx, rp - 4) != s_kernel) return;
         jc_open(ctx, rp);
     } else if (t_rec.on)
         jc_close(ctx, rp);

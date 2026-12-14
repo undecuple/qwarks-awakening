@@ -1,0 +1,83 @@
+R&C patch 8056 (2026-12-07): the draw engine samples the RSX convolution filters as bilinear without mipmaps.
+
+Problem: eng_decode_sampler read SET_TEXTURE_FILTER's MIN 7 (CONVOLUTION_MIN) as a mipmapped point filter
+(mip_present = minf >= 3) and MAG 4 (CONVOLUTION_MAG) as point. No host API has the RSX's convolution kernels; KZ3
+patch 2004 samples them bilinear without mipmaps in the D3D12 live draw ("convolution as linear"), which is the
+nearest host filter.
+Change: rsx_sampler_filter.h decodes MIN/MAG into the four sampler-descriptor flags with 2004's table (MIN 2/4/6/7
+linear, MAG 2/4 linear, mipmaps for MIN 3-6 only, linear mip for 5/6); eng_decode_sampler uses it. Every other code
+decodes as before, so only units using a convolution filter change.
+Default: on (no switch).
+Not ported from 2004 (engine gap still open, vulkan-families.md): an arbitrary BORDER colour. The engine keeps its
+4-class map (transparent black, opaque black, opaque white, other = edge clamp), because Vulkan needs
+VK_EXT_custom_border_color for any other colour, and enabling it on this backend's Vulkan 1.0 instance needs
+VK_KHR_get_physical_device_properties2 first (the KZ2 8014 lesson); that is a device-setup change of its own.
+The rest of 2004 (anisotropy, LOD bias, a lossless sampler key) is already in the engine (R&C 8007).
+ASSUMPTION (as 2004): bilinear stands in for the convolution kernel; the RSX's quincunx/gaussian blur is softer.
+Mirrors: KZ3 2004 (D3D12 live draw, filter part). Engine-side, general.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_filter.c: all 64 MIN x MAG codes against 2004's
+table, and every non-convolution code against the old engine decode). Not run in a game.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -22,6 +22,7 @@
+ #include "rsx_zeta_rules.h"   /* patch 8022 */
+ #endif
+ #include "rsx_tex_1d.h"       /* R&C patch 8053: outside the guard, Windows builds the engine too */
+ #include "rsx_surf_pitch.h"   /* R&C patch 8054 */
++#include "rsx_sampler_filter.h" /* R&C patch 8056 */
+ 
+ #include <stdio.h>
+@@ -2063,12 +2064,14 @@
+ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
+                                rsx_be_sampler_desc* out)
+ {
+-    const u32 minf = (filter >> 16) & 7u;
+-    const u32 magf = (filter >> 24) & 7u;
+-    out->min_linear  = (u8)(minf == 2 || minf == 4 || minf == 6);
+-    out->mag_linear  = (u8)(magf == 2);
+-    out->mip_present = (u8)(minf >= 3);
+-    out->mip_linear  = (u8)(minf == 5 || minf == 6);
++    /* R&C patch 8056: the convolution filters (MIN 7, MAG 4) sample bilinear
++     * without mipmaps (rsx_sampler_filter.h), as the D3D12 live draw does;
++     * MIN 7 was a mipmapped point filter here and MAG 4 point. */
++    const rsx_filter_modes fm = rsx_filter_decode(filter >> 16, filter >> 24);
++    out->min_linear  = fm.min_linear;
++    out->mag_linear  = fm.mag_linear;
++    out->mip_present = fm.mip_present;
++    out->mip_linear  = fm.mip_linear;
+     out->wrap_s = (u8)(wrap & 0xFu);
+     out->wrap_t = (u8)((wrap >> 8) & 0xFu);
+     out->wrap_r = (u8)((wrap >> 16) & 0xFu);
+--- /dev/null
++++ b/libs/video/rsx_sampler_filter.h
+@@ -0,0 +1,29 @@
++/* R&C patch 8056: SET_TEXTURE_FILTER's minification and magnification codes as host filter modes.
++ *
++ * MIN [18:16]: 1 NEAREST, 2 LINEAR, 3 NEAREST_MIPMAP_NEAREST, 4 LINEAR_MIPMAP_NEAREST, 5 NEAREST_MIPMAP_LINEAR,
++ * 6 LINEAR_MIPMAP_LINEAR, 7 CONVOLUTION_MIN. MAG [26:24]: 1 NEAREST, 2 LINEAR, 4 CONVOLUTION_MAG. No host API has the
++ * RSX's convolution kernels (quincunx / gaussian, selected by FILTER [15:13]); the nearest host filter is bilinear
++ * without mipmaps, which is how the D3D12 live draw (KZ3 patch 2004, "convolution as linear") samples them. The draw
++ * engine read 7 as a mipmapped point filter and 4 as point. Pure function so a host test can check it. */
++#ifndef RSX_SAMPLER_FILTER_H
++#define RSX_SAMPLER_FILTER_H
++
++#include <stdint.h>
++
++typedef struct rsx_filter_modes {
++    uint8_t min_linear, mag_linear, mip_present, mip_linear;
++} rsx_filter_modes;
++
++static inline rsx_filter_modes rsx_filter_decode(uint32_t minf, uint32_t magf)
++{
++    rsx_filter_modes m;
++    minf &= 7u;
++    magf &= 7u;
++    m.min_linear  = (uint8_t)(minf == 2u || minf == 4u || minf == 6u || minf == 7u);
++    m.mag_linear  = (uint8_t)(magf == 2u || magf == 4u);
++    m.mip_present = (uint8_t)(minf >= 3u && minf <= 6u);
++    m.mip_linear  = (uint8_t)(minf == 5u || minf == 6u);
++    return m;
++}
++
++#endif

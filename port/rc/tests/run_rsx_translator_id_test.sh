@@ -7,6 +7,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../../.."
 tree=${1:-"$root/work/ps3recomp-patched"}
+# cmake missing made the cmake call below die with exit 127 and no message (seen in a runner outside .#ci, 2026-12-07)
+command -v cmake >/dev/null || { echo "FAIL: cmake is not on PATH (run under nix develop .#ci)"; exit 1; }
 python3 -I "$root/tools/test_translator_id_rule.py" "$tree"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

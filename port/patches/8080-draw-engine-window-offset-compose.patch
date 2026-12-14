@@ -1,0 +1,471 @@
+R&C patch 8080 (2026-12-08): the draw engine reads its surfaces with NV4097_SET_WINDOW_OFFSET applied and its present
+composes the surfaces inside a display buffer (the engine's side of live-draw 7141; Vulkan batch 3A).
+
+Problem: 7141 moved live draw (D3D12) to the shifted addresses only; the engine (Linux, Vulkan) kept the raw ones
+(rsx_dsp_get_surface), so ToD's 1280x704 resolve declared at COLOR_OFFSET 0x0 with y = 8 is drawn at 0x0, not at row 8
+(0xA000), and the bloom/sprite passes that read 0xA000 find no surface there (7141's evidence;
+the draw-engine notes 'Live-draw 7141 / 7142 and what the engine needs'). The engine could not take the
+shift alone: eng_present_surface takes the first surface at the display buffer's offset, and with the shift ToD's last
+write starts at row 8, so it would present a stale base surface.
+Change (rsx_draw_engine.c, rsx_draw_engine.h, rsx_vulkan_backend.c):
+1. Every engine surface read goes through eng_get_surface -> rsx_dsp_get_surface_shifted_ctx (7141's getter and rules:
+   active colour targets move on every draw, masked or not; the zeta while depth is in use (STENCIL_TEST_ENABLE
+   0x0328 with Z24S8/); a CLEAR_SURFACE in the clear context, where the zeta and the colour targets always move:
+   sink_clear sets s_eng_in_clear around its body). The 8 rsx_dsp_get_surface sites and decode_render_state's.
+   Raw addresses (the old behaviour) with LD_WINOFF=0 and with a backend that has no color_copy_rect (it could not
+   compose the present).
+2. eng_surface keeps content_serial (g.write_serial of the last draw, clear, guest transfer into it
+   (rsx_draw_engine_guest_wrote: the engine's NV3089/NV0039 copies, blits and resolves) or present compose) and winoff
+   (declared through a non-zero window offset: win_shifted bit of its target, set where eng_current_target_set names it).
+3. eng_present_compose, called first in eng_present_surface: 7141's pure rsx_present_compose_select decides with the
+   surfaces in the buffer's location (write order as ranks of the 64-bit serials, no 32-bit wrap); on 0 the old choice
+   stands (offset-0 titles, a surface at the base newest (7141's D3, a GPU-run check), the newest write not placeable,
+   LD_WINOFF=0) (D1). Else the plan's surfaces are copied, oldest first, into the surface at the buffer's base through
+   the new optional backend hook color_copy_rect (a rectangle of one colour target into another at a destination
+   offset); that surface is the one already at the base when it covers the buffer at its pitch (RGBA8, single sample),
+   else created (nothing at the base), else grown to the buffer in place (the engine keeps one surface per offset: the
+   old image is a plan source like any other, copied before it is released) when it is placeable or never written; a
+   written base that cannot be placed (other pitch, format, sample grid) keeps the old choice (log once). The composed
+   surface is a colour write (eng_surfaces_wrote: colour windows of the buffer recopy).
+4. Vulkan: vk_eng_color_copy_rect, vkCmdCopyImage with source and destination offsets in one synchronous submission,
+   like 8061's vk_eng_color_copy.
+5. Comments in rsx_dispatch.c/.h and rsx_window_offset.h no longer say the engine reads raw addresses.
+Log: '[rsx engine] winoff present buffer N: surface i 0x.. WxH -> surface j 0x.. WxH at (x,y) WxH (k of n, oldest first)
+frame=F' for the first 16 copies; '... cannot be placed; presenting it as before' for the first 4 refusals; 7141's
+'[winoff]' lines.
+Default on with a backend that has color_copy_rect (Vulkan); LD_WINOFF=0 = old behaviour (raw addresses, no compose).
+Not changed: the engine's present otherwise takes the first surface at the buffer's offset, as before (no 6006-style
+newest pick; 7141's applies to live draw only).
+ASSUMPTION (as 7141): ToD's value is y = 8 for the resolve/post targets; A4O's '| 0x2B8' sites are not decoded: check
+the [winoff] lines in the first Linux A4O run.
+Host test: port/rc/tests/run_eng_winoff_test.sh (test_engp_winoff.c, the engine against the toolkit's stub backend,
+default and LD_WINOFF=0: ToD-like row-8 compose into the 1280x720 buffer, re-flip, base written last, guest transfer
+into the base, compose bumps the serial, masked draw, depth clear under y = 8 with the depth test off, created and
+grown display surface, unplaceable base, no hook, a transfer into an FP32 surface bumps its serial; 9 mutants caught;
+case 3, a HUD written at the base after the row-8 resolve presented alone over the last composite, is pinned as the
+known open item of 7141's D3, not as intended behaviour); run_winoff_test.sh's static check now requires the engine to
+read shifted addresses; port/rc/tests/run_vk_copy_rect_test.sh runs vk_eng_color_copy_rect on lavapipe (a 6x4 copy
+between offsets read back per pixel, refusals; 4 mutants caught). Refuter (2026-12-08): A1 the
+FP32 transfer path bumps the content serial too; A3 (vk_op_begin/end with batch 3B) is left to the merge of 3A and 3B. Not run in the game.
+
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -601,8 +601,8 @@
+ 
+ /* R&C patch 7141: the surface with NV4097_SET_WINDOW_OFFSET applied (rsx_window_offset.h): the colour targets and the
+  * zeta a draw (clear = 0) or a clear (clear = 1) uses start window_y rows (their pitch; a swizzled target's packed
+- * pitch) plus window_x samples further. For the live-draw path only; the draw engine keeps rsx_dsp_get_surface's raw
+- * addresses until its present composes. LD_WINOFF=0 = raw addresses (old behaviour). */
++ * pitch) plus window_x samples further. Live draw reads every surface through it, and the draw engine too since R&C
++ * patch 8080 (its present composes). LD_WINOFF=0 = raw addresses (old behaviour). */
+ void rsx_dsp_get_surface_shifted(const rsx_dispatch* rsx, rsx_dsp_surface* out)
+ {
+     rsx_dsp_get_surface_shifted_ctx(rsx, out, 0);
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -222,8 +222,8 @@
+     u32 win_offset, win_shifted;
+ } rsx_dsp_surface;
+ void rsx_dsp_get_surface(const rsx_dispatch* rsx, rsx_dsp_surface* out);
+-/* R&C patch 7141: the surface with NV4097_SET_WINDOW_OFFSET applied (live draw only; rsx_dsp_get_surface stays raw
+- * for the draw engine), and the LD_WINOFF switch (default on; 0 = raw addresses). */
++/* R&C patch 7141: the surface with NV4097_SET_WINDOW_OFFSET applied (live draw, and the draw engine since R&C patch
++ * 8080; rsx_dsp_get_surface stays raw), and the LD_WINOFF switch (default on; 0 = raw addresses). */
+ void rsx_dsp_get_surface_shifted(const rsx_dispatch* rsx, rsx_dsp_surface* out);
+ /* the same for a draw (clear = 0) or a CLEAR_SURFACE (clear = 1: the colour targets and the zeta always move); 1 once a
+  * non-zero window offset moved an address this session */
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -27,6 +27,7 @@
+ #include "rsx_border_color.h"  /* R&C patch 8060 */
+ #include "rsx_colour_window.h" /* R&C patch 8061 */
+ #include "rsx_zpass_report.h"  /* R&C patch 8071 (KZ2 8004): outside the guard, every platform builds this */
++#include "rsx_window_offset.h"  /* R&C patch 8080: outside the guard, Windows builds the engine too */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -123,6 +124,9 @@
+     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
+     int guest_dirty;        /* rendered since guest memory last got a copy   */
+     u32 last_use;           /* g.frames when last bound, sampled or presented */
++    u64 content_serial;     /* R&C patch 8080: g.write_serial of the last content write (draw, clear, a guest
++                             * transfer into it, a present compose), or 0 */
++    u32 winoff;             /* R&C patch 8080: last declared through a non-zero window offset */
+ } eng_surface;
+ 
+ typedef struct {
+@@ -235,6 +239,23 @@
+ 
+ static void eng_cwin_forget(u32 slot);   /* R&C patch 8061: colour windows (before sink_bind_textures) */
+ 
++/* R&C patch 8080 (the engine's side of 7141): NV4097_SET_WINDOW_OFFSET moves the colour and zeta addresses
++ * (rsx_window_offset.h). The engine reads every surface through rsx_dsp_get_surface_shifted_ctx, in the clear context
++ * while CLEAR_SURFACE runs (the zeta and the active colour targets always move), and its present composes the
++ * surfaces inside a display buffer (eng_present_compose). Only with a backend that can compose (color_copy_rect):
++ * without it, and with LD_WINOFF=0, the engine keeps the raw addresses, as before. */
++static int s_eng_in_clear;
++static int eng_winoff_on(void)
++{
++    return g.be && g.be->color_copy_rect && rsx_dsp_winoff_on();
++}
++static void eng_get_surface_of(const rsx_dispatch* rsx, rsx_dsp_surface* sf)
++{
++    if (eng_winoff_on()) rsx_dsp_get_surface_shifted_ctx(rsx, sf, s_eng_in_clear);
++    else                 rsx_dsp_get_surface(rsx, sf);
++}
++#define eng_get_surface(sf) eng_get_surface_of(&g.rsx, (sf))
++
+ /* The decompilers' HLSL. The VP decompiler builds bodies up to 192 KB. */
+ static char s_vs_hlsl[256 * 1024];
+ static char s_ps_hlsl[256 * 1024];
+@@ -446,7 +467,7 @@
+     rs->alpha_func   = rsx_dsp_reg(rsx, M_ALPHA_FUNC);
+     rs->alpha_ref_raw = rsx_dsp_reg(rsx, M_ALPHA_REF);
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(rsx, &sf);
++    eng_get_surface_of(rsx, &sf);   /* R&C patch 8080 */
+     rs->alpha_ref_format = sf.color_format;
+     rs->rt_fp16 = sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16;
+     rs->blend_enable = rsx_dsp_reg(rsx, M_BLEND_ENABLE) & 1;
+@@ -908,6 +929,8 @@
+     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
+     s->handle = handle;
+     s->color_serial = 0;
++    s->content_serial = 0;   /* R&C patch 8080 */
++    s->winoff = 0;
+     s->guest_dirty = 0;
+     s->last_use = g.frames;
+     if (slot == g.n_surfaces) g.n_surfaces++;
+@@ -927,7 +950,7 @@
+ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+ {
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    eng_get_surface(&sf);
+     /* SET_SURFACE_COLOR_TARGET 2 selects B alone; every other value starts at
+      * A, and the MRT selectors add B, C and D on top of it. */
+     const u32 sel = (sf.color_target == CELL_GCM_SURFACE_TARGET_1) ? 1u : 0u;
+@@ -937,6 +960,7 @@
+                                       sf.clip_w, sf.clip_h, fmt, sf.color_pitch[sel], aa_grid);
+     if (first == ENG_INVALID) return 0;
+     g.surfaces[first].pitch = sf.color_pitch[sel];
++    g.surfaces[first].winoff = (sf.win_shifted >> sel) & 1u;   /* R&C patch 8080 */
+     slots[0] = first;
+     u32 n = 1;
+ 
+@@ -962,6 +986,7 @@
+ #endif
+         if (slot == ENG_INVALID) break;
+         g.surfaces[slot].pitch = sf.color_pitch[i + 1];
++        g.surfaces[slot].winoff = (sf.win_shifted >> (i + 1)) & 1u;   /* R&C patch 8080 */
+         /* A set naming one buffer twice would attach the same target twice,
+          * which no host API allows. */
+         int seen = 0;
+@@ -1202,6 +1227,7 @@
+ #ifdef __linux__
+     if (slot != ENG_INVALID && eng_fp32_bpp(g.surfaces[slot].fmt)) {
+         eng_fp32_guest_wrote(&g.surfaces[slot], x, y, w, h);
++        g.surfaces[slot].content_serial = ++g.write_serial;   /* R&C patch 8080: a transfer wrote it */
+         return;
+     }
+ #endif
+@@ -1230,6 +1256,7 @@
+                 eng_nonzero_pixels(rows, w * h, 4u));
+     g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
+     eng_cwin_forget((u32)(s - g.surfaces));   /* R&C patch 8061 */
++    g.surfaces[slot].content_serial = ++g.write_serial;   /* R&C patch 8080: a transfer wrote it */
+ }
+ 
+ static u32 eng_current_surface(void)
+@@ -1964,6 +1991,7 @@
+     const u64 serial = ++g.write_serial;
+     for (u32 i = 0; i < n_targets; i++) {
+         g.surfaces[targets[i]].color_serial = serial;
++        g.surfaces[targets[i]].content_serial = serial;   /* R&C patch 8080 */
+         g.surfaces[targets[i]].guest_dirty = 1;
+ #ifdef __linux__
+     }
+@@ -2560,7 +2588,7 @@
+     /* An antialiased target is held at its sample grid; WPOS must still count
+      * pixels (rsx_fp_apply_wpos_grid). */
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    eng_get_surface(&sf);
+     const u32 wpos_grid[2] = { sf.aa_sx ? sf.aa_sx : 1u, sf.aa_sy ? sf.aa_sy : 1u };
+     const int wpos_scaled = !fixed && (wpos_grid[0] > 1u || wpos_grid[1] > 1u);
+ 
+@@ -3050,7 +3078,7 @@
+ {
+     static u32 logs;
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    eng_get_surface(&sf);
+     if (PS3_LOG_FIRST(logs, 8))
+         fprintf(stderr, "[rsx engine] rejected colour feedback unit %u: "
+                 "target %ux%u fmt%u pitch%u, texture %ux%u fmt%02X pitch%u "
+@@ -3305,7 +3333,7 @@
+         if (own && zsrc < 0 && g.be->color_snapshot) {
+             eng_surface* s = &g.surfaces[surface_at];
+             rsx_dsp_surface sf;
+-            rsx_dsp_get_surface(&g.rsx, &sf);
++            eng_get_surface(&sf);
+             if (!eng_color_feedback_compatible(s, &t, &sf))
+                 return eng_color_feedback_failure(u, s, &t);
+             u32 k = 0;
+@@ -3681,7 +3709,7 @@
+ 
+     rsx_dsp_surface sf;
+     rsx_dsp_viewport vp;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    eng_get_surface(&sf);
+     rsx_dsp_get_viewport(&g.rsx, &vp);
+     size_t at = strlen(s_pd.first);
+     at += (size_t)snprintf(s_pd.first + at, sizeof s_pd.first - at,
+@@ -4028,7 +4056,7 @@
+ 
+     rsx_dsp_surface sf;
+     rsx_dsp_viewport vp;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    eng_get_surface(&sf);
+     rsx_dsp_get_viewport(&g.rsx, &vp);
+     const u32 zslot = eng_zdepth_get(sf.zeta_location, sf.zeta_offset,
+                                      sf.clip_w, sf.clip_h);
+@@ -4236,8 +4264,16 @@
+     }
+ }
+ 
++/* R&C patch 8080: CLEAR_SURFACE reads the surface in the clear context (rsx_dsp_get_surface_shifted_ctx). */
++static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask);
+ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+ {
++    s_eng_in_clear = 1;
++    sink_clear_impl(user, r, mask);
++    s_eng_in_clear = 0;
++}
++static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
++{
+     (void)user; (void)r;
+     if (!g.ready) return;
+     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+@@ -4245,14 +4281,14 @@
+     if (!n_targets) return;
+     if (pd_capturing()) {
+         rsx_dsp_surface zs;
+-        rsx_dsp_get_surface(&g.rsx, &zs);
++        eng_get_surface(&zs);
+         pd_note(targets, n_targets,
+                 eng_zdepth_get(zs.zeta_location, zs.zeta_offset, zs.clip_w, zs.clip_h),
+                 NULL, 0, 0);
+     }
+ 
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    eng_get_surface(&sf);
+     if (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G |
+                 RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A)) {
+         const u32 c = rsx_dsp_clear_color(&g.rsx);
+@@ -4341,6 +4377,121 @@
+     }
+ }
+ 
++/* R&C patch 8080 (the engine's side of 7141's present): with the window offset applied, a title's last write into a
++ * display buffer can start inside it (ToD: the 1280x704 resolve at 0xA000 = row 8 of the 1280x720 buffer at 0x0).
++ * Scan-out shows the buffer's memory, so when the newest write inside the buffer is a surface below its base that was
++ * declared through a non-zero window offset (rsx_present_compose_select), the surface of the buffer's size at its base
++ * gets every newer placeable surface copied in at its row and column, oldest first (color_copy_rect), and is
++ * presented. Returns ENG_INVALID to keep eng_present_surface's old choice in every other case (no window offset behind
++ * the newest write, a surface at the base is newest, the newest write is not placeable, LD_WINOFF=0, no copy hook),
++ * so a title that never sets the offset presents as before.
++ *
++ * The engine keeps one surface per guest offset (eng_surface_get), so the display surface is the one at the base:
++ * used as it is when it covers the buffer at its pitch (RGBA8, single sample), else grown to the buffer's size in
++ * place (the old content is a plan source like any other, copied from the old image before it is released) when it is
++ * placeable or holds nothing written; a written surface at the base that cannot be placed (another pitch, format or
++ * sample grid) keeps the old choice, since growing it would drop its content. */
++static u32 eng_rank(const u64* serials, u32 n, u64 v)
++{
++    if (!v) return 0;
++    u32 r = 1;   /* 1 + the distinct smaller serials: write order without the u32 wrap of a 64-bit serial */
++    for (u32 i = 0; i < n; i++) {
++        if (!serials[i] || serials[i] >= v) continue;
++        int dup = 0;
++        for (u32 j = 0; j < i; j++) if (serials[j] == serials[i]) { dup = 1; break; }
++        if (!dup) r++;
++    }
++    return r;
++}
++
++static int eng_present_target_fits(const eng_surface* s, const eng_display_buffer* d)
++{
++    return s->fmt == RSX_BE_FMT_R8G8B8A8 && (s->aa_grid == 0x101u || s->aa_grid == 0u) &&
++           s->w >= d->width && s->h >= d->height && (!s->pitch || s->pitch == d->pitch);
++}
++
++static u32 eng_present_compose(u32 buffer_id)
++{
++    if (!eng_winoff_on() || buffer_id >= 8 || !g.display_buffers[buffer_id].valid) return ENG_INVALID;
++    const eng_display_buffer* d = &g.display_buffers[buffer_id];
++    if (!d->pitch || !d->width || !d->height) return ENG_INVALID;
++    u32 base = ENG_INVALID;
++    for (u32 i = 0; i < g.n_surfaces; i++)
++        if (g.surfaces[i].handle && g.surfaces[i].location == d->location && g.surfaces[i].offset == d->offset) {
++            base = i;
++            break;
++        }
++    const int fits = base != ENG_INVALID && eng_present_target_fits(&g.surfaces[base], d);
++    static rsx_pc_surf ps[ENG_MAX_SURFACES];
++    static rsx_pc_item plan[ENG_MAX_SURFACES];
++    static u32 id[ENG_MAX_SURFACES];
++    static u64 ser[ENG_MAX_SURFACES + 1];
++    u32 n = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        if ((fits && i == base) || !s->handle || s->location != d->location) continue;
++        ps[n].offset = s->offset; ps[n].pitch = s->pitch; ps[n].w = s->w; ps[n].h = s->h;
++        ps[n].bytes = 0u;   /* unknown: the plan takes 4, the display's */
++        ps[n].same_fmt = s->fmt == RSX_BE_FMT_R8G8B8A8 && (s->aa_grid == 0x101u || s->aa_grid == 0u);
++        ps[n].shifted = s->winoff != 0;
++        ser[n] = s->content_serial;
++        id[n++] = i;
++    }
++    ser[n] = fits ? g.surfaces[base].content_serial : 0u;
++    for (u32 k = 0; k < n; k++) ps[k].gen = eng_rank(ser, n + 1u, ser[k]);
++    const u32 dst_gen = eng_rank(ser, n + 1u, ser[n]);
++    const int np = rsx_present_compose_select(d->offset, d->pitch, d->width, d->height, 4u, ps, (int)n, dst_gen, plan,
++                                              (int)ENG_MAX_SURFACES);
++    if (np <= 0) return ENG_INVALID;
++    static u32 logs, refused;
++    u32 dst = fits ? base : ENG_INVALID, grown = 0;
++    if (!fits && base != ENG_INVALID) {
++        const eng_surface* b = &g.surfaces[base];
++        int planned = 0;
++        for (int k = 0; k < np; k++) if (id[plan[k].src] == base) planned = 1;
++        if (!planned && (b->content_serial || b->fmt != RSX_BE_FMT_R8G8B8A8)) {
++            if (PS3_LOG_FIRST(refused, 4))
++                fprintf(stderr, "[rsx engine] winoff present buffer %u: surface %u 0x%08X %ux%u pitch %u at the base"
++                        " cannot be placed; presenting it as before\n", buffer_id, base, b->offset, b->w, b->h, b->pitch);
++            return ENG_INVALID;
++        }
++        u32 row = 0;
++        const void* seed = eng_surface_seed(d->location, d->offset, d->width, d->height, RSX_BE_FMT_R8G8B8A8, &row);
++        grown = g.be->color_target_create(g.be->user, RSX_BE_FMT_R8G8B8A8, d->width, d->height, seed, row);
++        if (!grown) return ENG_INVALID;
++        dst = base;
++    } else if (!fits) {
++        for (int k = 0; k < np; k++) g.surfaces[id[plan[k].src]].last_use = g.frames;   /* not evicted for it */
++        dst = eng_surface_get(d->location, d->offset, d->width, d->height, RSX_BE_FMT_R8G8B8A8, d->pitch, 0x101u);
++        if (dst == ENG_INVALID) return ENG_INVALID;
++        g.surfaces[dst].pitch = d->pitch;
++    }
++    const u32 dst_handle = grown ? grown : g.surfaces[dst].handle;
++    for (int k = 0; k < np; k++) {
++        const eng_surface* s = &g.surfaces[id[plan[k].src]];
++        const int ok = g.be->color_copy_rect(g.be->user, s->handle, 0, 0, dst_handle, plan[k].dx, plan[k].dy,
++                                             plan[k].w, plan[k].h);
++        if (PS3_LOG_FIRST(logs, 16))
++            fprintf(stderr, "[rsx engine] winoff present buffer %u: surface %u 0x%08X %ux%u -> surface %u 0x%08X"
++                    " %ux%u at (%u,%u) %ux%u (%d of %d, oldest first)%s frame=%u\n", buffer_id, id[plan[k].src],
++                    s->offset, s->w, s->h, dst, d->offset, d->width, d->height, plan[k].dx, plan[k].dy, plan[k].w,
++                    plan[k].h, k + 1, np, ok ? "" : " COPY FAILED", g.frames);
++    }
++    eng_surface* t = &g.surfaces[dst];
++    if (grown) {
++        if (t->feedback) { g.be->texture_release(g.be->user, t->feedback); t->feedback = 0; }
++        g.be->color_target_release(g.be->user, t->handle);
++        t->handle = grown;
++        t->w = d->width; t->h = d->height; t->fmt = RSX_BE_FMT_R8G8B8A8; t->aa_grid = 0x101u;
++        t->pitch = d->pitch;
++        eng_cwin_forget(dst);
++    }
++    t->winoff = 0;
++    t->last_use = g.frames;
++    eng_surfaces_wrote(&dst, 1);   /* colour and content serial: windows and gathers of the buffer recopy */
++    return dst;
++}
++
+ /* Resolve a flip's buffer id to a REGISTERED surface rather than whatever is
+  * currently bound: the live target at that instant is often an offscreen
+  * shadow or post-process surface, and copying it presents black despite the
+@@ -4349,6 +4500,9 @@
+ {
+     if (buffer_id < 8 && g.display_buffers[buffer_id].valid) {
+         const eng_display_buffer* d = &g.display_buffers[buffer_id];
++        /* R&C patch 8080: the newest write inside the buffer may start below its base (window offset) */
++        const u32 composed = eng_present_compose(buffer_id);
++        if (composed != ENG_INVALID) return composed;
+         for (u32 i = 0; i < g.n_surfaces; i++)
+             if (g.surfaces[i].handle && g.surfaces[i].location == d->location &&
+                 g.surfaces[i].offset == d->offset)
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -292,6 +292,15 @@
+      * Used for a texture whose rows start inside a live surface (a colour
+      * window). 0 when the backend cannot; NULL keeps the guest-bytes read. */
+     u32 (*color_window)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h);
++    /* Optional (R&C patch 8080). Copy the rectangle (sx, sy, w, h) of colour
++     * target `src` into colour target `dst` at (dx, dy): two targets of the
++     * same storage format, both rectangles inside them, src != dst. Ordered
++     * like color_window (after the draws before it, before the next one).
++     * Returns 1 when copied, 0 when not. The present uses it to compose the
++     * surfaces a window offset put inside a display buffer; a backend that
++     * leaves it NULL keeps the raw surface addresses (no window offset). */
++    int (*color_copy_rect)(void* user, u32 src, u32 sx, u32 sy, u32 dst,
++                           u32 dx, u32 dy, u32 w, u32 h);
+ 
+     /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
+      * a volume of `depth` slices per level, each slice one upload of decoded
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -3122,6 +3122,31 @@
+     return vk_eng_color_copy(user, surface, x, y, w, h);
+ }
+ 
++/* R&C patch 8080: a rectangle of one colour target copied into another at a destination offset (the present's
++ * window-offset compose), in command order like vk_eng_color_copy: one synchronous submission. */
++static int vk_eng_color_copy_rect(void* user, u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h)
++{
++    (void)user;
++    const vk_eng_obj* s = vk_eng_get(src, VK_ENG_COLOR);
++    const vk_eng_obj* d = vk_eng_get(dst, VK_ENG_COLOR);
++    if (!s || !d || src == dst || d->snapshot || s->fmt != d->fmt || !w || !h ||
++        sx >= s->w || sy >= s->h || w > s->w - sx || h > s->h - sy ||
++        dx >= d->w || dy >= d->h || w > d->w - dx || h > d->h - dy) return 0;
++    if (vk_begin()) return 0;
++    vk_barrier_image(s->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    vk_barrier_image(d->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    VkImageCopy c = {
++        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .srcOffset = { (int32_t)sx, (int32_t)sy, 0 },
++        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .dstOffset = { (int32_t)dx, (int32_t)dy, 0 },
++        .extent = { w, h, 1 },
++    };
++    pvkCmdCopyImage(s_vk.cmd, s->im.img, VK_IMAGE_LAYOUT_GENERAL, d->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
++    vk_barrier_image(d->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    return vk_submit_and_wait() ? 0 : 1;
++}
++
+ /* ---- E4: depth snapshots --------------------------------------------------
+  * A depth target read as a texture, which the engine asks for only after a
+  * depth-writing draw. Metal resolves it with a fullscreen pass into R32Float;
+@@ -4706,6 +4731,7 @@
+     .depth_snapshot       = vk_eng_depth_snapshot,
+     .color_snapshot       = vk_eng_color_snapshot,
+     .color_window         = vk_eng_color_window,   /* R&C patch 8061 */
++    .color_copy_rect      = vk_eng_color_copy_rect,   /* R&C patch 8080 */
+     .pipeline_create      = vk_eng_pipeline_create,
+     .pipeline_release     = vk_eng_pipeline_release,
+     .bind_targets         = vk_eng_bind_targets,
+--- a/libs/video/rsx_window_offset.h
++++ b/libs/video/rsx_window_offset.h
+@@ -23,8 +23,8 @@
+  * width (clip width in samples * bytes), not the pitch register. RPCS3 also skips a target whose address it zeroed as
+  * unused; its addresses are absolute, so COLOR_OFFSET 0 (ToD's) is a used target here.
+  *
+- * Only the live-draw (D3D12) path asks for shifted addresses (rsx_dsp_get_surface_shifted); the draw engine keeps
+- * rsx_dsp_get_surface's raw ones until its present composes too (patch 8080).
++ * The live-draw (D3D12) path asks for shifted addresses (rsx_dsp_get_surface_shifted_ctx), and the draw engine does too
++ * since R&C patch 8080, whose present composes with the same rsx_present_compose_select (rsx_draw_engine.c).
+  *
+  * Pure functions so the host test can check the arithmetic, the target rules and the present decision. */
+ #ifndef RSX_WINDOW_OFFSET_H

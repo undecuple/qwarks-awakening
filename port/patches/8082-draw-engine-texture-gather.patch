@@ -1,0 +1,398 @@
+R&C patch 8082 (2026-12-08): draw-engine texture gather across several same-pitch colour surfaces (the engine's side of
+live-draw 7134, with 7142's bytes rule; batch 3A).
+
+Problem: A4O location 1 (the crumbler) binds a 480x352 A8R8G8B8 linear texture C at pitch 1920 whose rows 0-223 are rows
+128-351 of the half-res post surface B and rows 224-351 rows 0-127 of D (same pitch); 7134's header has the evidence
+(draw dumps 2026-11-30). The engine binds a surface only at its base offset; 8061's colour window rightly refuses C (it
+overruns B), so C read guest bytes, which hold local surfaces' pixels only after a store (the draw-engine notes, row 7134).
+Change (rsx_draw_engine.c; 7134's pure rsx_tex_gather.h):
+1. eng_tex_gather, in sink_bind_textures right after the colour window declined: every written colour surface
+   (8080's content_serial) and zeta over the texture's bytes is a writer. Sources (TG_COLOUR) are the RGBA8
+   single-sample surfaces of 4 guest bytes per pixel (8081's gbpp, 7142's rule) and the texture's pitch; every other
+   colour surface (another pitch, format, bytes per pixel or AA) and every zeta (its own pitch and written rows, known
+   in the engine: no ASSUMPTION needed here, unlike 7134) is a writer the plan does not read (TG_OTHER). tg_plan picks
+   per row the newest writer by write order (ranks of the 64-bit serials): a newer non-source writer over a row, or no
+   colour writer, leaves the row to guest memory (no depth-as-colour here, as 7134); no colour row, or one surface
+   serving every row (8061's case), is no gather. More writers than TG_MAX_SRC (16): no gather (the old path), never
+   a gather that dropped one.
+   Before guest rows are read, every dirty surface and zeta over them is stored, oldest first (eng_writeback_dirty;
+   this is also 8054's store of a pitch-skipped surface, which the gather would otherwise bypass). Off __linux__ (no
+   store path there; this engine is not the renderer there) a guest row under a newer writer declines the gather.
+   For that store to leave the newest bytes (refuter 2, 2026-12-08):
+   - D1: eng_surface_to_guest (8054's store, the RGBA8-reinterpreting read) stores through eng_writeback_dirty over the
+     surface's own bytes, so every older dirty writer over them is stored first; a newer surface stored alone could
+     before be overwritten by an older dirty one at the gather's store (measured, probe P4).
+   - D3: eng_writeback_dirty orders surfaces by their content serial (draw, clear, transfer, compose), not the last
+     draw's, so a transfer's newer bytes are not overwritten by an older zeta.
+   - D2 (performance, not changed): each forced store is a GPU wait (with frames in flight, for every frame in
+     flight); counted, with the depth readbacks among them, for the A4O loc-1 GPU run.
+2. The result is an engine-owned RGBA8 colour target of the texture's size (ENG_TGATH_N = 4 kept, LRU, never one this
+   bind handed out): colour bands copied with 8080's color_copy_rect (source row/column -> destination row), guest bands
+   converted (eng_row_convert) and written with color_target_write; rebuilt only when tg_key changes (the plan, each
+   source's id, handle and content serial, and the guest rows' FNV hash, taken once a frame while the plan holds and
+   again after rsx_draw_engine_guest_changed or an engine store over the texture's bytes).
+   Bound through surface_view with the unit's crossbar, as the colour windows.
+Log: '[rsx engine] tex-gather: on|off|on, depth writers ignored (diagnostic) (PS3RECOMP_ENG_TEX_GATHER)' once; the first 16
+builds as '[rsx engine] tex-gather plan tex L:0x.. WxH pitch P: rows a-b surface i 0x.. yN; rows c-d guest[ (newer
+zeta or non-source surface, stored first)]; builds=B binds=N frame=F'; the first 8 declines as '[rsx engine]
+tex-gather: texture L:0x.. WxH pitch P not gathered: <why>'; every 512th bind '[rsx engine] tex-gather: binds=N
+builds=B forced write-backs=W (depth D)' (the plan lines carry write-backs=W (depth D) too).
+Default on with a backend that has color_copy_rect and color_target_write (Vulkan); PS3RECOMP_ENG_TEX_GATHER=0 = old
+path (guest bytes); =2 = 7134's diagnostic (depth writers left out of the plan).
+Not covered (as 7134): depth bytes read as colour and colour surfaces of another pitch or format (their rows are guest
+bytes, stored first), swizzled or non-A8R8G8B8 textures. Mip levels: the gathered target has level 0 only, sampling
+clamps to it (A4O's texture has one level). A zeta's rows are its written region (8022's largest clip since its layout
+changed; the last clip on a build without __linux__, where this engine is not the renderer). On D3D12 7134 measured "=1 never gathers (depth newest), =2 gathers C, no visible
+change" in A4O loc-1 (patch index): the GPU run should look at the [rsx engine] tex-gather lines.
+The idea is the one of RPCS3's texture cache, which builds a texture from the overlapping surfaces it finds (named
+only, not read for this patch, no code copied).
+Host test: port/rc/tests/run_eng_tex_gather_test.sh (test_engp_tex_gather.c, default and PS3RECOMP_ENG_TEX_GATHER=0: A4O
+loc-1's two bands from B and D, the cached gather, rebuild after D is written, a newer zeta leaving rows 300-351 to guest
+memory, a B8 D as no source, one source for every row, no hook; refuter probes P1/P3 and C4: a newer pitch-4096 surface at
+C's base (no gather, 8054 stores it), a newer pitch-3840 surface over D's rows (stored, then guest rows; D not
+copied), guest rows rewritten inside a frame uploaded again, 17 writers declined; refuter 2: P4 (an older dirty source
+stored before a newer other-pitch surface stored alone, never after it), a transfer newer than a zeta over the same
+bytes stays in guest memory, the forced write-backs counted; 13 mutants caught). Refuter
+verdict of 2026-12-08 (C1-C4 fixed or documented here). Not run in the game.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -28,6 +28,7 @@
+ #include "rsx_colour_window.h" /* R&C patch 8061 */
+ #include "rsx_zpass_report.h"  /* R&C patch 8071 (KZ2 8004): outside the guard, every platform builds this */
+ #include "rsx_window_offset.h"  /* R&C patch 8080: outside the guard, Windows builds the engine too */
++#include "rsx_tex_gather.h"    /* R&C patch 8082: outside the guard */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1856,8 +1857,10 @@
+ 
+ /* Re-hash, on their next use rather than next frame, the cached textures that
+  * start inside [offset, offset + bytes): their bytes changed within this one. */
++static void eng_tgath_touch(u32 location, u32 offset, u32 bytes);   /* R&C patch 8082 */
+ static void eng_textures_touch(u32 location, u32 offset, u32 bytes)
+ {
++    eng_tgath_touch(location, offset, bytes);   /* R&C patch 8082: gathered guest rows hash again */
+     for (u32 i = 0; i < g.n_textures; i++) {
+         eng_texture* e = &g.textures[i];
+         if (e->location == location && e->offset >= offset && e->offset - offset < bytes) {
+@@ -1886,6 +1889,9 @@
+     }
+ }
+ 
++#ifdef __linux__
++static u32 eng_writeback_dirty(u32 location, u32 lo, u32 hi);   /* R&C patch 8082 */
++#endif
+ /* Store a colour surface into guest memory, A,R,G,B per pixel at its own
+  * pitch. Returns 0 when it cannot, and the caller samples as before. */
+ static int eng_surface_to_guest(u32 slot)
+@@ -1896,6 +1902,13 @@
+      * stored as 4-byte pixels; rsx_draw_engine_guest_read refuses it (eng_surface_at), so it stays dirty here. */
+     if (s->fmt != RSX_BE_FMT_R8G8B8A8 || eng_surf_bytes(s) != 4u || s->pitch < s->w * 4u || !g.be->readback)
+         return 0;
++#ifdef __linux__
++    /* R&C patch 8082 (refuter 2 D1): stored with every other dirty writer over its bytes, oldest first, so an older
++     * dirty surface stored later (a gather's guest rows) can never land over this newer one. */
++    const u64 end = (u64)s->offset + (u64)s->pitch * s->h;
++    (void)eng_writeback_dirty(s->location, s->offset, end > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)end);
++    return !s->guest_dirty;
++#endif
+     rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
+     s->guest_dirty = 0;
+     eng_textures_touch(s->location, s->offset, s->pitch * s->h);
+@@ -2046,6 +2059,8 @@
+     return 1;
+ }
+ 
++static unsigned long long s_wb_depth_stores;   /* R&C patch 8082: zetas stored by eng_writeback_dirty */
++
+ /* Write back every dirty surface and depth target in `location` that
+  * overlaps [lo, hi) (all of them for hi == 0), oldest write first: two
+  * targets that share bytes must leave the later one in guest memory. */
+@@ -2058,7 +2073,8 @@
+         const eng_surface* s = &g.surfaces[i];
+         if (!s->handle || !s->guest_dirty || s->location != location) continue;
+         if (hi && (s->offset >= hi || s->offset + s->pitch * s->h <= lo)) continue;
+-        q[n].serial = s->color_serial; q[n].slot = i; q[n].depth = 0; n++;
++        /* R&C patch 8082 (refuter 2 D3): the last content write (draw, clear, transfer, compose), not the last draw */
++        q[n].serial = s->content_serial ? s->content_serial : s->color_serial; q[n].slot = i; q[n].depth = 0; n++;
+     }
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+         const eng_zdepth* z = &g.zdepths[i];
+@@ -2073,8 +2089,11 @@
+         q[j] = k;
+     }
+     u32 done = 0;
+-    for (u32 i = 0; i < n; i++)
+-        done += q[i].depth ? eng_zdepth_to_guest(q[i].slot) : eng_surface_writeback(q[i].slot);
++    for (u32 i = 0; i < n; i++) {
++        const int ok = q[i].depth ? eng_zdepth_to_guest(q[i].slot) : eng_surface_writeback(q[i].slot);
++        done += (u32)ok;
++        s_wb_depth_stores += (unsigned long long)(ok && q[i].depth);   /* R&C patch 8082: depth readbacks */
++    }
+     return done;
+ }
+ 
+@@ -2093,6 +2112,7 @@
+ void rsx_draw_engine_guest_changed(u32 location, u32 offset, u32 bytes)
+ {
+     if (!g.ready || !bytes) return;
++    eng_tgath_touch(location, offset, bytes);   /* R&C patch 8082: gathered guest rows hash again */
+     const u32 hi = offset + bytes < offset ? 0xFFFFFFFFu : offset + bytes;
+     for (u32 i = 0; i < g.n_textures; i++) {
+         eng_texture* e = &g.textures[i];
+@@ -3241,6 +3261,236 @@
+     return (t->remap & 0xFFFFu) == 0xAAE4u ? s_cwin[k].tex : 0u;
+ }
+ 
++static u32 eng_rank(const u64* serials, u32 n, u64 v);   /* R&C patch 8080 (eng_present_compose) */
++/* R&C patch 8082 (the engine's side of 7134, with 7142's bytes rule): texture gather. A linear A8R8G8B8 texture whose
++ * rows are not inside one live colour surface but covered, band by band, by several same-pitch colour surfaces (and
++ * maybe plain guest memory) reads on the RSX whatever the newest writer left in each row. A4O location 1 (the
++ * crumbler) binds a 480x352 texture at pitch 1920 whose rows 0-223 are rows 128-351 of one half-res post surface and
++ * rows 224-351 rows 0-127 of the next; the colour window (8061) rightly refuses it (it overruns the first surface) and
++ * the guest bytes of local surfaces are stale. Per row the newest writer (rsx_tex_gather.h: the largest write
++ * serial; a newer depth buffer over the row, or no colour writer, leaves the row to guest memory) serves it: each
++ * colour band is copied from its surface (color_copy_rect), the guest bands are uploaded (color_target_write), into
++ * one engine-owned RGBA8 target per texture, ENG_TGATH_N kept, rebuilt only when the plan, a source's write serial or
++ * image, or the guest rows changed (hashed once a frame, again after rsx_draw_engine_guest_changed or an engine store
++ * over them). Sources: RGBA8 single-sample surfaces of 4 guest bytes per pixel (7142) and the texture's pitch. Every
++ * other written colour surface (another pitch, format, bytes per pixel or AA) and every zeta over the texture's bytes
++ * is a writer only (TG_OTHER, never read as these texels; no depth-as-colour here, as 7134): a newer one leaves its
++ * rows to guest memory. Guest rows are read after every dirty surface and zeta over them is stored, oldest first
++ * (eng_writeback_dirty; it covers 8054's store of a skipped surface). More than TG_MAX_SRC writers: no gather (the
++ * old path), never a dropped writer. Not handled: mip levels (the gathered texture has level 0 only; sampling clamps
++ * to it; A4O's texture has one level); a zeta's rows are its written region (8022's largest clip since its layout
++ * changed; the last clip on a build without __linux__, where this engine is not the renderer).
++ * PS3RECOMP_ENG_TEX_GATHER=0 = old path (guest bytes); =2 = diagnostic, depth writers left out of the plan. The idea
++ * is the one of RPCS3's texture cache (named only, not read for this patch, no code copied). Returns the texture to
++ * bind, or 0. */
++#define ENG_TGATH_N 4
++static struct {
++    u32 tex;                     /* engine-owned RGBA8 colour target, 0 = free */
++    u32 loc, off, w, h, pitch;
++    u64 plan_key, key, guest_hash;
++    u32 guest_frame, used, stamp;
++} s_tgath[ENG_TGATH_N];
++static u32 s_tgath_clock;
++static unsigned long long s_tgath_builds, s_tgath_binds;
++/* refuter 2 D2: stores the gather forced before reading guest rows (each a GPU wait; with frames in flight a wait for
++ * every frame in flight), and how many of them were depth readbacks */
++static unsigned long long s_tgath_wb, s_tgath_wb_depth;
++
++static int eng_tgath_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_TEX_GATHER");
++        on = (e && *e) ? atoi(e) : 1;
++        if (on < 0 || on > 2) on = 1;
++        fprintf(stderr, "[rsx engine] tex-gather: %s (PS3RECOMP_ENG_TEX_GATHER)\n",
++                on == 0 ? "off" : on == 2 ? "on, depth writers ignored (diagnostic)" : "on");
++    }
++    return on;
++}
++
++/* Guest bytes [offset, + bytes) changed: a gathered texture over them hashes its guest rows again at its next bind. */
++static void eng_tgath_touch(u32 location, u32 offset, u32 bytes)
++{
++    const u64 hi = (u64)offset + bytes;
++    for (u32 k = 0; k < ENG_TGATH_N; k++)
++        if (s_tgath[k].tex && s_tgath[k].loc == location && (u64)s_tgath[k].off < hi &&
++            (u64)s_tgath[k].off + (u64)s_tgath[k].pitch * s_tgath[k].h > offset)
++            s_tgath[k].guest_frame = g.frames - 1u;
++}
++
++static u32 eng_tgath_decline(const rsx_dsp_texture* t, const char* why)
++{
++    static u32 logs;
++    if (PS3_LOG_FIRST(logs, 8))
++        fprintf(stderr, "[rsx engine] tex-gather: texture %u:0x%08X %ux%u pitch %u not gathered: %s\n", t->location,
++                t->offset, t->width, t->height, t->pitch, why);
++    return 0;
++}
++
++static void eng_tgath_release_all(void)
++{
++    for (u32 k = 0; k < ENG_TGATH_N; k++)
++        if (s_tgath[k].tex && g.be && g.be->color_target_release) g.be->color_target_release(g.be->user, s_tgath[k].tex);
++    memset(s_tgath, 0, sizeof s_tgath);
++}
++
++static u32 eng_tex_gather(const rsx_dsp_texture* t)
++{
++    if (!g.be->color_copy_rect || !g.be->color_target_write || !eng_tgath_on()) return 0;
++    if ((t->format & 0xBFu) != 0xA5u || t->dimension != 2 || t->cubemap) return 0;   /* A8R8G8B8, linear, 2D */
++    if (!t->width || !t->height || !t->pitch || (u64)t->width * 4u > t->pitch) return 0;
++    const u64 t_end = (u64)t->offset + (u64)t->pitch * t->height;
++    tg_src src[TG_MAX_SRC];
++    u64 res[TG_MAX_SRC], ser[TG_MAX_SRC];
++    u32 n = 0, colour = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        if (!s->handle || s->location != t->location || !s->content_serial) continue;
++        const u32 gp = s->pitch ? s->pitch : s->w * eng_surf_bytes(s);
++        if (!gp || (u64)s->offset >= t_end || (u64)s->offset + (u64)gp * s->h <= t->offset) continue;
++        if (n == TG_MAX_SRC) return eng_tgath_decline(t, "more writers than TG_MAX_SRC");
++        /* 7142: a source has the A8R8G8B8 texture's 4 bytes per pixel (host texel = guest pixel); 7129: and its pitch.
++         * Any other surface still overwrote its bytes: a writer the plan cannot read (TG_OTHER). */
++        const int source = s->fmt == RSX_BE_FMT_R8G8B8A8 && (s->aa_grid == 0x101u || s->aa_grid == 0u) &&
++                           eng_surf_bytes(s) == 4u && gp == t->pitch;
++        src[n].off = s->offset; src[n].pitch = gp; src[n].w = s->w; src[n].h = s->h;
++        src[n].kind = source ? TG_COLOUR : TG_OTHER; src[n].id = i;
++        ser[n] = s->content_serial;
++        /* a re-created or rewritten source changes the key */
++        res[n] = source ? ((u64)s->handle << 40) ^ s->content_serial : 0u;
++        colour += (u32)source;
++        n++;
++    }
++    if (!colour) return 0;
++    for (u32 i = 0; eng_tgath_on() != 2 && i < g.n_zdepths; i++) {
++        const eng_zdepth* z = &g.zdepths[i];
++        if (!z->handle || z->location != t->location || !z->depth_serial) continue;
++        /* the bytes the zeta's writes reach: its guest pitch (or a packed row) over the rows written */
++        const u32 zp = z->pitch ? z->pitch : z->w * (z->zfmt == 1u ? 2u : 4u);
++        const u32 zh = z->used_h ? z->used_h : z->h;
++        if (!zp || (u64)z->offset >= t_end || (u64)z->offset + (u64)zp * zh <= t->offset) continue;
++        if (n == TG_MAX_SRC) return eng_tgath_decline(t, "more writers than TG_MAX_SRC");
++        src[n].off = z->offset; src[n].pitch = zp; src[n].w = z->w; src[n].h = zh;
++        src[n].kind = TG_OTHER; src[n].id = i;
++        ser[n] = z->depth_serial; res[n] = 0;
++        n++;
++    }
++    for (u32 i = 0; i < n; i++) src[i].gen = eng_rank(ser, n, ser[i]);   /* write order, no 32-bit wrap */
++    tg_band b[32];
++    const int nb = tg_plan(t->offset, t->pitch, t->width, t->height, src, n, b, 32);
++    if (nb <= 0) return 0;
++    const u64 plan_key = tg_key(b, nb, src, res, 0);
++    u32 k = ENG_TGATH_N;
++    for (u32 j = 0; j < ENG_TGATH_N; j++)
++        if (s_tgath[j].tex && s_tgath[j].loc == t->location && s_tgath[j].off == t->offset && s_tgath[j].w == t->width &&
++            s_tgath[j].h == t->height && s_tgath[j].pitch == t->pitch) { k = j; break; }
++    /* guest rows: hashed once a frame while the plan holds (the texture cache re-hashes guest bytes per frame too) */
++    int any_guest = 0;
++    for (int i = 0; i < nb; i++) any_guest |= b[i].src < 0;
++    u64 guest_hash = 0;
++    if (any_guest) {
++        /* A guest row holds what its newest writer left there only once that writer is stored: every dirty surface
++         * and zeta over the guest rows, oldest first (a store re-arms the hash through eng_textures_touch). */
++        for (int i = 0; i < nb; i++) {
++            if (b[i].src >= 0) continue;
++#ifdef __linux__
++            const unsigned long long d0 = s_wb_depth_stores;
++            s_tgath_wb += eng_writeback_dirty(t->location, t->offset + b[i].row0 * t->pitch,
++                                              t->offset + (b[i].row0 + b[i].rows) * t->pitch);
++            s_tgath_wb_depth += s_wb_depth_stores - d0;
++#else
++            if (b[i].other >= 0) return eng_tgath_decline(t, "no guest store on this build");
++#endif
++        }
++        if (k < ENG_TGATH_N && s_tgath[k].plan_key == plan_key && s_tgath[k].guest_frame == g.frames) {
++            guest_hash = s_tgath[k].guest_hash;
++        } else {
++            guest_hash = 1469598103934665603ull;
++            for (int i = 0; i < nb; i++)
++                for (u32 r = b[i].row0; b[i].src < 0 && r < b[i].row0 + b[i].rows; r++) {
++                    const u8* row = eng_guest_linear(t->location, t->offset + r * t->pitch, t->width * 4u);
++                    if (!row) return 0;
++                    guest_hash = eng_fnv1a(row, t->width * 4u, guest_hash);
++                }
++            if (!guest_hash) guest_hash = 1;
++        }
++    }
++    const u64 key = tg_key(b, nb, src, res, guest_hash);
++    s_tgath_binds++;
++    if ((s_tgath_binds & 511u) == 0u)   /* refuter 2 D2: measure the forced stores in a game run */
++        fprintf(stderr, "[rsx engine] tex-gather: binds=%llu builds=%llu forced write-backs=%llu (depth %llu)\n",
++                s_tgath_binds, s_tgath_builds, s_tgath_wb, s_tgath_wb_depth);
++    if (k == ENG_TGATH_N || s_tgath[k].key != key) {
++        if (k == ENG_TGATH_N) {
++            /* a free entry, else the least recently used one this bind has not handed out */
++            for (u32 j = 0; j < ENG_TGATH_N; j++) {
++                if (s_tgath[j].tex && s_tgath[j].stamp == s_cwin_stamp) continue;
++                if (k == ENG_TGATH_N || !s_tgath[j].tex || (s_tgath[k].tex && s_tgath[j].used < s_tgath[k].used)) k = j;
++                if (!s_tgath[k].tex) break;
++            }
++            if (k == ENG_TGATH_N) return 0;
++            if (s_tgath[k].tex) g.be->color_target_release(g.be->user, s_tgath[k].tex);
++            memset(&s_tgath[k], 0, sizeof s_tgath[k]);
++            s_tgath[k].tex = g.be->color_target_create(g.be->user, RSX_BE_FMT_R8G8B8A8, t->width, t->height, NULL, 0);
++            if (!s_tgath[k].tex) return 0;
++            s_tgath[k].loc = t->location; s_tgath[k].off = t->offset;
++            s_tgath[k].w = t->width; s_tgath[k].h = t->height; s_tgath[k].pitch = t->pitch;
++        }
++        static u8* rows;
++        static u32 rows_cap;
++        const int rgba = rsx_texture_argb_is_rgba();
++        for (int i = 0; i < nb; i++) {
++            if (b[i].src >= 0) {
++                const eng_surface* s = &g.surfaces[src[b[i].src].id];
++                if (!g.be->color_copy_rect(g.be->user, s->handle, b[i].sx, b[i].sy, s_tgath[k].tex, 0, b[i].row0,
++                                           t->width, b[i].rows)) {
++                    s_tgath[k].key = 0;
++                    return 0;
++                }
++                continue;
++            }
++            const u32 bytes = t->width * 4u * b[i].rows;
++            if (rows_cap < bytes) {
++                u8* nr = (u8*)realloc(rows, bytes);
++                if (!nr) { s_tgath[k].key = 0; return 0; }
++                rows = nr; rows_cap = bytes;
++            }
++            for (u32 r = 0; r < b[i].rows; r++) {
++                const u8* gr = eng_guest_linear(t->location, t->offset + (b[i].row0 + r) * t->pitch, t->width * 4u);
++                if (!gr) { s_tgath[k].key = 0; return 0; }
++                eng_row_convert(rows + (size_t)r * t->width * 4u, gr, t->width, rgba, 0);
++            }
++            g.be->color_target_write(g.be->user, s_tgath[k].tex, 0, b[i].row0, t->width, b[i].rows, rows,
++                                     t->width * 4u);
++        }
++        s_tgath[k].key = key;
++        s_tgath_builds++;
++        static u32 logs;
++        if (PS3_LOG_FIRST(logs, 16)) {
++            fprintf(stderr, "[rsx engine] tex-gather plan tex %u:0x%08X %ux%u pitch %u:", t->location, t->offset,
++                    t->width, t->height, t->pitch);
++            for (int i = 0; i < nb; i++) {
++                if (b[i].src >= 0)
++                    fprintf(stderr, " rows %u-%u surface %u 0x%08X y%u;", b[i].row0, b[i].row0 + b[i].rows - 1u,
++                            src[b[i].src].id, src[b[i].src].off, b[i].sy);
++                else
++                    fprintf(stderr, " rows %u-%u guest%s;", b[i].row0, b[i].row0 + b[i].rows - 1u,
++                            b[i].other >= 0 ? " (newer zeta or non-source surface, stored first)" : "");
++            }
++            fprintf(stderr, " builds=%llu binds=%llu write-backs=%llu (depth %llu) frame=%u\n", s_tgath_builds,
++                    s_tgath_binds, s_tgath_wb, s_tgath_wb_depth, g.frames);
++        }
++    }
++    s_tgath[k].plan_key = plan_key;
++    s_tgath[k].guest_hash = guest_hash;
++    s_tgath[k].guest_frame = g.frames;
++    s_tgath[k].used = ++s_tgath_clock;
++    s_tgath[k].stamp = s_cwin_stamp;
++    if (g.be->surface_view) return g.be->surface_view(g.be->user, s_tgath[k].tex, t->remap & 0xFFFFu, t->format);
++    return (t->remap & 0xFFFFu) == 0xAAE4u ? s_tgath[k].tex : 0u;
++}
++
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+ #ifdef __linux__
+                               u32 current_zslot, int self_snap_ok, u32 tex_used,
+@@ -3430,6 +3680,9 @@
+         if (sampled < 0 && !own && zsrc < 0 && !compressed) {
+             const u32 win = eng_colour_window(&t);
+             if (win) { textures[u] = win; continue; }
++            /* R&C patch 8082: rows spread over several same-pitch surfaces, each from its newest writer */
++            const u32 gat = eng_tex_gather(&t);
++            if (gat) { textures[u] = gat; continue; }
+         }
+         /* R&C patch 8054: the texture reads the bytes a surface of another
+          * pitch left there; store its newest content first, as the RGBA8
+@@ -4681,6 +4934,7 @@
+     for (u32 i = 0; i < g.n_pipelines; i++)
+         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
+     eng_cwin_release_all();   /* R&C patch 8061 */
++    eng_tgath_release_all();  /* R&C patch 8082 */
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
+         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);

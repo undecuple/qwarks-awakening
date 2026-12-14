@@ -1,0 +1,750 @@
+R&C patch 7141 (2026-12-07): NV4097_SET_WINDOW_OFFSET shifts the colour and zeta addresses; the live-draw present
+composes the surfaces inside a display buffer at their rows.
+
+Problem: ToD's bloom/sprite passes read the display buffer as a 1280x704 A8R8G8B8 texture at 0xA000 / 0x442000 (row 8
+of the 1280x720 buffers at 0x0 / 0x438000, pitch 5120), and patch 7005 had to window that read into the 1280x720
+fallback surface at 0x0 that nothing draws into ('[cwin] tex 0xA000 -> surface[0] 0x0 1280x720 at (0,8)',
+'[surf-pitch] reject tex 0xA000 -> surface[3] 0x0 1280x704' after 7129). Cause: no runtime file read method 0x02B8.
+ToD emits it with each render target (func_004ABD28, ppu_recomp_041.cpp:22365/22422/22534-22537, 34 '| 0x2B8'
+sites): its resolve target is declared 1280x704 at COLOR_OFFSET 0x0 and the RSX writes it at COLOR_OFFSET + the
+window offset (evidence: the bloom review of 2026-12-07; RPCS3 reference shot rows 0-7 and 712-719
+black, image rows 8..711, measured there).
+Change (revised after three refuter rounds, D1-; 2026-12-07 and 2026-12-08):
+1. rsx_dispatch.c: new rsx_dsp_get_surface_shifted, used by every live-draw (D3D12) surface read; rsx_dsp_get_surface
+   stays raw, so the draw engine keeps the unshifted addresses until its present composes (the draw-engine notes).
+   Which addresses move (RPCS3's RSXGraphEngine.cpp get_framebuffer_layout, read on GitHub, GPL-2, no code copied;
+   the rules restated in rsx_window_offset.h): a draw moves the colour targets RT_ENABLE makes active; the zeta moves
+   only while depth is in use (stencil test on, STENCIL_TEST_ENABLE 0x0328, with a Z24S8 zeta, or depth test on and able to
+   write or reject: writes on or a compare other than NEVER/ALWAYS, or a depth bounds range narrower than [0, 1]).
+   A CLEAR_SURFACE always moves the active colour targets and the zeta (rsx_dsp_get_surface_shifted_ctx with
+   clear = 1; live draw's LD_GET_SURFACE passes it while sink_clear runs): the cleared zeta is the one later
+   depth-tested draws bind. A swizzled target moves by its packed pitch (clip width in samples * bytes), a
+   linear one by its pitch register. Deliberate difference from RPCS3: RPCS3 binds no colour target for a draw
+   with every colour channel masked off; live draw binds one for every draw (current_surface) and marks it drawn, so
+   leaving it at the unmoved address would make a blank surface at the display buffer's base the newest write and
+   present black. The active colour targets therefore move on every draw, masked or not. Each moved address goes window_y rows plus
+   window_x * bytes per sample * horizontal samples per pixel further (x bits 0-15, y bits 16-31; y not scaled; the
+   window clip changes no address). rsx_window_offset.h holds the bytes tables (colour: B8 1; X1R5G5B5, R5G6B5, G8B8 2;
+   X8R8G8B8, A8R8G8B8, F_X32, X8B8G8R8, A8B8G8R8 4; FP16 8; FP32x4 16; depth: Z16 2, Z24S8 4), the shift, the target
+   rules and the present decision as pure functions. The surface struct carries win_offset and win_shifted (which
+   addresses moved); live draw keeps a per-surface winoff flag at its three colour surface_get sites.
+2. rsx_live_draw.c present, after 6006's match: rsx_present_compose_select decides. It composes only when the newest
+   write inside the display buffer [offset, offset + pitch * height) is a surface below the base that was declared
+   through a non-zero window offset, newer than the buffer's own surface, and placeable (same guest pitch, 4 bytes per
+   pixel, same host format, host row within the pitch, start on a pixel inside the buffer). Then the surface of the
+   buffer's size at its base (created only now, if missing) gets every placeable surface newer than its own last
+   write copied in at its row and column, oldest first, newest on top, clipped to the buffer, and is presented; its
+   colour generation is bumped so 7005 windows and 7134 gathers of it recopy. In every other case (offset-0 titles,
+   a surface at the base is newest, the newest write is not placeable) it returns no surface and 6006's choice
+   stands unchanged (D1).
+3. Once a non-zero window offset actually moved an address this session (rsx_dsp_winoff_seen), 6006's base match picks by
+   the last content write (draw, clear, copy, blit or resolve: ld_surf_content_gen), not only draws and clears, so a
+   resolve into the base counts. A title that never sets the offset, and LD_WINOFF=0, keep the old rule, so
+   such a title presents exactly as before 7141.
+Log: '[winoff] window offset applied to colour and zeta|ignored (LD_WINOFF)' once; '[winoff] 0x.. (x X, y Y): colour0
+0x.. -> 0x.. pitch P (B B/px, aa xN, linear|swizzled), targets 0x.., zeta 0x.. -> 0x..[ (depth unused: not moved)];
+clip WxH at X,Y; window clip ../..' for the first 16 distinct (value, colour 0 offset) pairs; '[winoff] present
+buffer N: surface[i] 0x.. -> surface[j] 0x.. at (x,y) WxH (k of n, oldest first)' for the first 16 copies.
+Default on (a correctness fix). LD_WINOFF=0 = old behaviour (no shift, no composition, 6006's old base match).
+Not changed (perf only): the draw look-ahead compares the whole surface struct; with a window offset set, a
+depth-test toggle changes zeta_offset / win_shifted and ends a look-ahead run early. Measure before changing it.
+ASSUMPTION: ToD's value is 0x00080000 (y = 8) for the resolve/post targets in 0x0 / 0x438000 (strong guess from the
+verdict: the texture reads at row 8 and RPCS3's 8 black rows; the value itself is not logged yet). A colour format
+outside the table moves x by 4 bytes per sample (no title known to need it). An RT_ENABLE value other than
+0, 1, 2, 0x13, 0x17, 0x1F counts as target A alone. A title that draws into the buffer's base after an inner
+resolve (a HUD at 0x0 after the row-8 resolve) presents the base surface alone (6006): whether that drops the
+resolve is a GPU-run check (refuter D3), not modelled here.
+Not changed: the draw engine (raw addresses; its present composing is patch 8080). The [display] swap
+chain 1280x705 line is the hidden Xvfb screen (1280x720 by default in tools/proton-inner.sh): the 1280x720 client
+plus the title bar does not fit, Wine shrinks the client to 705 rows and the present scales the image into it; not a
+guest-side bug (read in code + 158 logged runs; not yet checked with RC_XVFB_SCREEN=1280x768, which should give an
+unscaled 1280x720 client).
+Host test: port/rc/tests/run_winoff_test.sh (test_winoff.c linked with rsx_dispatch.c, default and LD_WINOFF=0:
+the shift, the raw getter's target rules, the clear context (depth test off, y = 8), a fully colour-masked
+draw under y = 8 still moving its targets, the stencil rules (Z24S8 only: 0x0328, not the two-sided
+0x0348), the seen flag, the present decision's keep-6006 and compose cases; static glue checks, including the
+rule's register numbers against live draw's own table; 16 mutants caught, 4 of them in rsx_dispatch.c). Not run in the game yet.
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -46,6 +46,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "ps3emu/log_first.h"
++#include "rsx_window_offset.h"   /* R&C patch 7141 */
+ 
+ #define M_DMA_COLOR1            0x018C
+ #define M_DMA_COLOR0            0x0194
+@@ -66,6 +67,13 @@
+ #define M_COLOR3_PITCH          0x0284
+ #define M_COLOR2_OFFSET         0x0288
+ #define M_COLOR3_OFFSET         0x028C
++#define M_WINDOW_OFFSET         0x02B8  /* R&C patch 7141: x bits 0-15, y bits 16-31 */
++#define M_WINDOW_CLIP_HORIZ     0x02C0  /* 7141: logged only; no address change */
++#define M_WINDOW_CLIP_VERT      0x02C4
++#define M_STENCIL_TEST_ENABLE   0x0328  /* 7141: depth-in-use rule (0x0348 is TWO_SIDED_STENCIL_TEST_ENABLE) */
++#define M_DEPTH_BOUNDS_TEST_ENABLE 0x0380
++#define M_DEPTH_BOUNDS_MIN      0x0384
++#define M_DEPTH_BOUNDS_MAX      0x0388
+ #define M_VIEWPORT_HORIZ        0x0A00
+ #define M_VIEWPORT_VERT         0x0A04
+ #define M_VIEWPORT_TRANSLATE    0x0A20
+@@ -583,6 +591,77 @@
+     out->zeta_offset   = rsx_dsp_reg(rsx, M_ZETA_OFFSET);
+     out->zeta_pitch    = rsx_dsp_reg(rsx, M_ZETA_PITCH);
+     out->zeta_location = dma_to_location(rsx_dsp_reg(rsx, M_DMA_ZETA));
++
++    out->win_offset = 0;
++    out->win_shifted = 0;
++}
++
++static int s_winoff_seen;   /* R&C patch 7141: a non-zero window offset moved an address this session */
++int rsx_dsp_winoff_seen(void) { return s_winoff_seen; }
++
++/* R&C patch 7141: the surface with NV4097_SET_WINDOW_OFFSET applied (rsx_window_offset.h): the colour targets and the
++ * zeta a draw (clear = 0) or a clear (clear = 1) uses start window_y rows (their pitch; a swizzled target's packed
++ * pitch) plus window_x samples further. For the live-draw path only; the draw engine keeps rsx_dsp_get_surface's raw
++ * addresses until its present composes. LD_WINOFF=0 = raw addresses (old behaviour). */
++void rsx_dsp_get_surface_shifted(const rsx_dispatch* rsx, rsx_dsp_surface* out)
++{
++    rsx_dsp_get_surface_shifted_ctx(rsx, out, 0);
++}
++
++void rsx_dsp_get_surface_shifted_ctx(const rsx_dispatch* rsx, rsx_dsp_surface* out, int clear)
++{
++    rsx_dsp_get_surface(rsx, out);
++    const u32 winoff = rsx_dsp_reg(rsx, M_WINDOW_OFFSET);
++    out->win_offset = winoff;
++    if (!winoff || !rsx_dsp_winoff_on()) return;
++    const u32 cb = rsx_surface_color_bytes(out->color_format);
++    const u32 db = rsx_surface_depth_bytes(out->depth_format);
++    const u32 c0 = out->color_offset[0], z0 = out->zeta_offset;
++    /* every draw and clear moves the active colour targets, colour writes masked or not (rsx_window_offset.h: a
++     * deliberate difference from RPCS3, live draw binds a colour target for every draw) */
++    const u32 active = rsx_rt_active_mask(out->color_target);
++    for (u32 i = 0; i < 4; i++) {
++        if (!((active >> i) & 1u)) continue;
++        const u32 pitch = rsx_window_target_pitch(out->raster_type, out->color_pitch[i], out->clip_w, cb);
++        out->color_offset[i] += rsx_window_offset_shift(winoff, pitch, cb, out->aa_sx);
++        out->win_shifted |= 1u << i;
++    }
++    float bmin, bmax;
++    { const u32 a = rsx_dsp_reg(rsx, M_DEPTH_BOUNDS_MIN), b = rsx_dsp_reg(rsx, M_DEPTH_BOUNDS_MAX);
++      memcpy(&bmin, &a, 4); memcpy(&bmax, &b, 4); }
++    if (clear || rsx_depth_in_use(out->depth_format, (int)(rsx_dsp_reg(rsx, M_DEPTH_TEST_ENABLE) & 1u), (int)(rsx_dsp_reg(rsx, M_DEPTH_WRITE_ENABLE) & 1u),
++                         rsx_dsp_reg(rsx, M_DEPTH_FUNC), (int)(rsx_dsp_reg(rsx, M_STENCIL_TEST_ENABLE) & 1u),
++                         (int)(rsx_dsp_reg(rsx, M_DEPTH_BOUNDS_TEST_ENABLE) & 1u), bmin, bmax)) {
++        const u32 zp = rsx_window_target_pitch(out->raster_type, out->zeta_pitch, out->clip_w, db);
++        out->zeta_offset += rsx_window_offset_shift(winoff, zp, db, out->aa_sx);
++        out->win_shifted |= 0x10u;
++    }
++    if (out->win_shifted) s_winoff_seen = 1;   /* an address actually moved */
++    /* [winoff]: the first 16 distinct (value, colour 0 offset) pairs. */
++    static u32 seen_v[16], seen_c[16], n_seen;
++    u32 k = 0;
++    while (k < n_seen && (seen_v[k] != winoff || seen_c[k] != c0)) k++;
++    if (k == n_seen && n_seen < 16u) {
++        seen_v[n_seen] = winoff; seen_c[n_seen] = c0; n_seen++;
++        const u32 wc_h = rsx_dsp_reg(rsx, M_WINDOW_CLIP_HORIZ), wc_v = rsx_dsp_reg(rsx, M_WINDOW_CLIP_VERT);
++        fprintf(stderr, "[winoff] 0x%08X (x %u, y %u): colour0 0x%X -> 0x%X pitch %u (%u B/px, aa x%u, %s), "
++                "targets 0x%X, zeta 0x%X -> 0x%X%s; clip %ux%u at %u,%u; window clip 0x%08X/0x%08X\n",
++                winoff, winoff & 0xFFFFu, winoff >> 16, c0, out->color_offset[0], out->color_pitch[0], cb,
++                out->aa_sx, out->raster_type == 2u ? "swizzled" : "linear", out->color_target, z0, out->zeta_offset,
++                (out->win_shifted & 0x10u) ? "" : " (depth unused: not moved)", out->clip_w, out->clip_h,
++                out->clip_x, out->clip_y, wc_h, wc_v);
++    }
++}
++
++int rsx_dsp_winoff_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_WINOFF");
++        on = (e && e[0] == '0') ? 0 : 1;
++        fprintf(stderr, "[winoff] window offset %s (LD_WINOFF)\n", on ? "applied to colour and zeta" : "ignored");
++    }
++    return on;
+ }
+ 
+ void rsx_dsp_get_viewport(const rsx_dispatch* rsx, rsx_dsp_viewport* out)
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -217,8 +217,19 @@
+      * above are already multiplied by it; the viewport and scissor registers
+      * stay in pixels, so consumers scale them by aa_sx/aa_sy. */
+     u32 antialias, aa_sx, aa_sy;
++    /* R&C patch 7141: NV4097_SET_WINDOW_OFFSET value and which addresses rsx_dsp_get_surface_shifted moved
++     * (bit i colour target i, bit 4 zeta); 0 from rsx_dsp_get_surface. */
++    u32 win_offset, win_shifted;
+ } rsx_dsp_surface;
+ void rsx_dsp_get_surface(const rsx_dispatch* rsx, rsx_dsp_surface* out);
++/* R&C patch 7141: the surface with NV4097_SET_WINDOW_OFFSET applied (live draw only; rsx_dsp_get_surface stays raw
++ * for the draw engine), and the LD_WINOFF switch (default on; 0 = raw addresses). */
++void rsx_dsp_get_surface_shifted(const rsx_dispatch* rsx, rsx_dsp_surface* out);
++/* the same for a draw (clear = 0) or a CLEAR_SURFACE (clear = 1: the colour targets and the zeta always move); 1 once a
++ * non-zero window offset moved an address this session */
++void rsx_dsp_get_surface_shifted_ctx(const rsx_dispatch* rsx, rsx_dsp_surface* out, int clear);
++int rsx_dsp_winoff_seen(void);
++int rsx_dsp_winoff_on(void);
+ 
+ /* Viewport: offset/size in window coords + scale/translate transform */
+ typedef struct rsx_dsp_viewport {
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -399,6 +399,7 @@
+     rsx_ui_provenance ui; /* always-on scheduled UI-transform ownership */
+     ID3D12Resource* fb_tex;   /* feedback copy, see surface_feedback_srv */
+     u32 pitch;                /* guest row pitch of colour target 0 (bytes), 0 = unknown */
++    u32 winoff;               /* R&C patch 7141: last declared through a non-zero window offset (gates the present compose) */
+     /* Top-left windows of the surface for smaller aliasing textures (see surface_window). */
+     struct { ID3D12Resource* tex; ID3D12Resource* src; u32 w, h, wgen, used; } swin[LD_SWIN_PER];
+     u32 swin_wgen;            /* bumped by every write into the surface; a window older than it is recopied */
+@@ -648,6 +649,10 @@
+ } ld_state;
+ 
+ static ld_state g;
++/* R&C patch 7141: live draw reads the surface with the window offset applied; inside CLEAR_SURFACE (sink_clear) the
++ * clear context, where the zeta and the colour targets always move. */
++static int g_ld_in_clear;
++#define LD_GET_SURFACE(out) rsx_dsp_get_surface_shifted_ctx(&g.rsx, (out), g_ld_in_clear)
+ 
+ /* R&C patch 2178: sampled render surfaces stay in PIXEL_SHADER_RESOURCE between draws (rsx_surf_keep.h has the
+  * rules). Opt-in (rebased from 2174 on 2026-11-30): LD_SURF_KEEP=1 = on; unset or any other value = the old
+@@ -2066,7 +2071,7 @@
+     rs->alpha_func = rsx_dsp_reg(&g.rsx, M_ALPHA_FUNC);
+     rs->alpha_ref_raw = rsx_dsp_reg(&g.rsx, M_ALPHA_REF);
+     rsx_dsp_surface alpha_surface;
+-    rsx_dsp_get_surface(&g.rsx, &alpha_surface);
++    LD_GET_SURFACE(&alpha_surface);
+     rs->alpha_ref_format = alpha_surface.color_format;
+     rs->rt_fp16 = alpha_surface.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16;
+     rs->rt_x32 = alpha_surface.color_format == LD_SURFACE_FMT_F_X32;
+@@ -6619,6 +6624,13 @@
+                                                           : DXGI_FORMAT_R8G8B8A8_UNORM;
+ }
+ 
++#include "rsx_window_offset.h"   /* R&C patch 7141 */
++/* R&C patch 7141: guest bytes per pixel of a live surface, by its host format (FP16 8, everything else 4). */
++static u32 ld_surf_bytes(const surface_t* s)
++{
++    return s->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
++}
++
+ static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+                        DXGI_FORMAT want_fmt)
+ {
+@@ -7795,11 +7807,14 @@
+ static u32 current_surface(void)
+ {
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    LD_GET_SURFACE(&sf);
+     const u32 slot = surface_get(sf.color_location[0], sf.color_offset[0],
+                                  sf.clip_w, sf.clip_h,
+                                  ld_color_dxgi(sf.color_format));
+-    if (slot != LD_INVALID_SURFACE) g.surfaces[slot].pitch = sf.color_pitch[0];
++    if (slot != LD_INVALID_SURFACE) {
++        g.surfaces[slot].pitch = sf.color_pitch[0];
++        g.surfaces[slot].winoff = sf.win_shifted & 1u;   /* R&C patch 7141 */
++    }
+     return slot;
+ }
+ 
+@@ -11139,7 +11154,7 @@
+ {
+     g_ld_feat_draws++;
+     { const u32 pk = rsx_dsp_reg(&g.rsx, 0x1FEC);
+-      if (pk) { rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf);
++      if (pk) { rsx_dsp_surface sf; LD_GET_SURFACE(&sf);
+                 ld_feat_row_add(4, pk & 0xFFu, fp_ctrl & 0xFFFFu, (rsx_dsp_reg(&g.rsx, 0x0208) & 0x1Fu) << 8 | (sf.color_target & 0xFFu),
+                                 0, sf.color_offset[0], sf.color_format); } }
+     if (rsx_dsp_reg(&g.rsx, 0x1FEC)) g_ld_feat_pk_fec++;
+@@ -11148,7 +11163,7 @@
+ }
+ static void ld_feat_unit(const rsx_dsp_texture* t, int zalias)
+ {
+-    rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf);
++    rsx_dsp_surface sf; LD_GET_SURFACE(&sf);
+     const u32 base = t->format & 0x9Fu, r16 = t->remap & 0xFFFFu;
+     const u32 rm = r16 ? r16 : 0xAAE4u;
+     if (((base >= 0x90u && base <= 0x94u) || base == 0x9Cu) && rm != 0xAAE4u)
+@@ -11219,7 +11234,7 @@
+     (void)r;
+     ld_ahead_ctx* c = (ld_ahead_ctx*)user;
+     g_ld_ahead.draws++; c->draws++;
+-    rsx_dsp_surface sf; memset(&sf, 0, sizeof sf); rsx_dsp_get_surface(&g.rsx, &sf);
++    rsx_dsp_surface sf; memset(&sf, 0, sizeof sf); LD_GET_SURFACE(&sf);
+     if (memcmp(&sf, &c->sf, sizeof sf)) {   /* another target: its formats are not the bound ones */
+         if (!c->first_other) c->first_other = c->draws;
+         return;
+@@ -11262,7 +11277,7 @@
+     const rsx_fp_constant_block fpc = g.fp_constants;
+     const float alpha_ref = g.fp_alpha_ref;
+     ld_ahead_ctx c; memset(&c, 0, sizeof c);
+-    rsx_dsp_get_surface(&g.rsx, &c.sf);
++    LD_GET_SURFACE(&c.sf);
+     rsx_dispatch_sink s; memset(&s, 0, sizeof s);
+     s.user = &c; s.end = ld_ahead_end;
+     g.rsx.sink = s;
+@@ -11581,7 +11596,7 @@
+     xi.wpos_aa = 0;   /* patch 2088 */
+     if (ld_wpos_aa_on()) {
+         rsx_dsp_surface wsf;
+-        rsx_dsp_get_surface(&g.rsx, &wsf);
++        LD_GET_SURFACE(&wsf);
+         if (wsf.aa_sx != 1u || wsf.aa_sy != 1u) xi.wpos_aa = wsf.aa_sx | (wsf.aa_sy << 8);
+     }
+     u64 kl_pre_rs = 0;
+@@ -11599,7 +11614,7 @@
+             rsx_dsp_texture t;
+             rsx_dsp_surface sf;
+             rsx_dsp_get_texture(&g.rsx, 0, &t);
+-            rsx_dsp_get_surface(&g.rsx, &sf);
++            LD_GET_SURFACE(&sf);
+             if (sf.color_offset[0] == 0x880000u && t.enabled && t.location == 1u && t.offset == 0x5121E00u &&
+                 t.format == TEX_FMT_DXT45 && t.dimension == 2u && !t.cubemap && t.width == 128u && t.height == 128u) {
+                 done = 1;
+@@ -13645,7 +13660,7 @@
+ {
+     if (!ld_target_trace_enabled()) return;
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    LD_GET_SURFACE(&sf);
+     const rsx_tt_current current = {
+         sf.color_location[0], sf.color_offset[0], sf.color_pitch[0],
+         sf.color_format, sf.clip_x, sf.clip_y, sf.clip_w, sf.clip_h};
+@@ -13719,7 +13734,7 @@
+         return;
+ 
+     rsx_dsp_surface rsx_surface;
+-    rsx_dsp_get_surface(&g.rsx, &rsx_surface);
++    LD_GET_SURFACE(&rsx_surface);
+     u32 target = LD_INVALID_SURFACE;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         if (g.surfaces[i].location == rsx_surface.color_location[0] &&
+@@ -14344,7 +14359,7 @@
+             FILE* f = fopen(path, "w");
+             if (f) {
+                 render_state_t rsi; decode_render_state(&rsi);
+-                rsx_dsp_surface sfi; rsx_dsp_get_surface(&g.rsx, &sfi);
++                rsx_dsp_surface sfi; LD_GET_SURFACE(&sfi);
+                 rsx_dsp_viewport vpi; rsx_dsp_get_viewport(&g.rsx, &vpi);
+                 fprintf(f, "draw frame=%u idx=%u surf=%08X prim=%u\n", frame, idx, surf, prim);
+                 fprintf(f, "target loc=%u off=%08X pitch=%u fmt=%u ct=%X clip=%ux%u\n", sfi.color_location[0],
+@@ -14454,7 +14469,7 @@
+     rsx_dsp_viewport vp;
+     rsx_dsp_get_viewport(&g.rsx, &vp);
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    LD_GET_SURFACE(&sf);
+ 
+     u32 seen_vtex = 0, seen_vtxfmt = 0;
+     for (u32 i = 0; i < 32; i++)
+@@ -15206,7 +15221,7 @@
+     const int dexp = (ctrl & 0xEu) && rs->depth_write;
+     if (!g_zp_n_notes && !dexp) return;
+     if (!ld_zp_active()) { g_zp_n_notes = 0; return; }
+-    rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf);
++    rsx_dsp_surface sf; LD_GET_SURFACE(&sf);
+     {   /* one line per (shader control, colour target) per frame */
+         static u32 seen_frame = ~0u, n_seen = 0; static u64 seen[64];
+         const u64 key = (u64)ctrl << 32 | sf.color_offset[0];
+@@ -16112,7 +16127,7 @@
+         return 0;
+ 
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    LD_GET_SURFACE(&sf);
+     if (sf.color_offset[0] != 0x880000u) return 0;
+     render_state_t rs;
+     decode_render_state(&rs);
+@@ -16868,7 +16883,7 @@
+     u32 n_mrt = 1;
+     {
+         rsx_dsp_surface msf;
+-        rsx_dsp_get_surface(&g.rsx, &msf);
++        LD_GET_SURFACE(&msf);
+         const u32 want = ld_rt_count(msf.color_target);
+         for (u32 r = 1; r < want; r++) {
+             const u32 s = surface_get(msf.color_location[r], msf.color_offset[r],
+@@ -16876,6 +16891,7 @@
+                                       ld_color_dxgi(msf.color_format));
+             if (s == LD_INVALID_SURFACE || s == target) break;
+             g.surfaces[s].pitch = msf.color_pitch[r];
++            g.surfaces[s].winoff = (msf.win_shifted >> r) & 1u;   /* R&C patch 7141 */
+             mrt[n_mrt++] = s;
+         }
+     }
+@@ -16886,7 +16902,7 @@
+       if (target != last_target) { ld_trace_target("draw", target, 0); last_target = target; } }
+     rsx_dsp_surface sf;
+     rsx_dsp_viewport vp;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
++    LD_GET_SURFACE(&sf);
+     rsx_dsp_get_viewport(&g.rsx, &vp);
+     const u32 current_zslot = g.depth
+         ? zdepth_get(sf.zeta_location, sf.zeta_offset, sf.clip_w, sf.clip_h)
+@@ -17702,7 +17718,7 @@
+     ld_set_stencil_refs();
+     {
+         rsx_dsp_surface bsf;
+-        rsx_dsp_get_surface(&g.rsx, &bsf);
++        LD_GET_SURFACE(&bsf);
+         ld_set_blend_factor(bsf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16);
+     }
+     /* Depth bounds range (dynamic; the enable is in the PSO). Patch 2006. */
+@@ -17935,7 +17951,9 @@
+ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+ {
+     LDW_T0(clear_t0);   /* patch 2029 */
++    g_ld_in_clear = 1;   /* R&C patch 7141 */
+     sink_clear_impl(user, r, mask);
++    g_ld_in_clear = 0;
+     LDW_ADD(RSX_PERF_W_CLEAR_T, clear_t0);
+ }
+ static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
+@@ -17982,7 +18000,7 @@
+     D3D12_RECT crect; UINT n_crect = 0;
+     { static int off = -1; if (off < 0) off = getenv("LD_CLEAR_NO_SCISSOR") ? 1 : 0;
+       rsx_dsp_surface csf;
+-      rsx_dsp_get_surface(&g.rsx, &csf);
++      LD_GET_SURFACE(&csf);
+       if (!off && csf.clip_w && csf.clip_h) {
+           LONG l = 0, t = 0, r = (LONG)csf.clip_w, b = (LONG)csf.clip_h;
+           if (g.rsx.seen[M_SCISSOR_HORIZONTAL >> 2] || g.rsx.seen[M_SCISSOR_VERTICAL >> 2]) {
+@@ -18044,7 +18062,7 @@
+                             fprintf(stderr, "[clear-mrt] clears reach every bound colour target: %s\n",
+                                     a_only ? "off (LD_CLEAR_MRT_A_ONLY=1)" : "on"); }
+           rsx_dsp_surface msf;
+-          rsx_dsp_get_surface(&g.rsx, &msf);
++          LD_GET_SURFACE(&msf);
+           const u32 want = a_only ? 1u : ld_rt_count(msf.color_target);
+           u32 mrt_off[4] = { 0, 0, 0, 0 }, n_mrt = 1;
+           for (u32 rt = 1; rt < want; rt++) {
+@@ -18052,6 +18070,7 @@
+                                         msf.clip_w, msf.clip_h, ld_color_dxgi(msf.color_format));
+               if (s == LD_INVALID_SURFACE || s == target) break;
+               g.surfaces[s].pitch = msf.color_pitch[rt];
++              g.surfaces[s].winoff = (msf.win_shifted >> rt) & 1u;   /* R&C patch 7141 */
+               g.list->lpVtbl->ClearRenderTargetView(g.list, rtv_handle(LD_SWAP_BUFFERS + s), col,
+                                                     n_crect, n_crect ? &crect : NULL);
+               ld_surface_note_write(s, LD_SURFACE_WRITE_CLEAR);
+@@ -18083,7 +18102,7 @@
+     }
+     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
+         rsx_dsp_surface sf;
+-        rsx_dsp_get_surface(&g.rsx, &sf);
++        LD_GET_SURFACE(&sf);
+         const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
+                                      sf.clip_w, sf.clip_h);
+         D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_handle(zslot);
+@@ -20887,7 +20906,7 @@
+     if (!g.ready || !g.vertex_diag_dir[0])
+         return;
+     rsx_dsp_surface state_surface;
+-    rsx_dsp_get_surface(&g.rsx, &state_surface);
++    LD_GET_SURFACE(&state_surface);
+     u32 current = LD_INVALID_SURFACE;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         if (g.surfaces[i].location == state_surface.color_location[0] &&
+@@ -20985,6 +21004,96 @@
+     fflush(stderr);
+ }
+ 
++/* R&C patch 7141: generation of a surface's last content write (draw, clear, copy, blit, resolve; creation is not
++ * content). */
++static u32 ld_surf_content_gen(const surface_t* s)
++{
++    u32 g0 = s->last_draw_generation;
++    if (s->last_clear_generation > g0) g0 = s->last_clear_generation;
++    if (s->last_copy_generation > g0) g0 = s->last_copy_generation;
++    if (s->last_blit_generation > g0) g0 = s->last_blit_generation;
++    if (s->last_resolve_generation > g0) g0 = s->last_resolve_generation;
++    return g0;
++}
++
++/* R&C patch 7141: with the window offset applied, a title's last write into a display buffer can start inside it
++ * (ToD: the 1280x704 resolve at 0xA000 = row 8 of the 1280x720 buffer at 0x0). Scan-out shows the buffer's memory,
++ * so when the newest write inside the buffer is a surface below its base that was declared through a non-zero window
++ * offset (rsx_present_compose_select), the surface of the buffer's own size at its base gets every newer placeable
++ * surface copied in at its row and column, oldest first, and is presented. Rows nothing wrote keep what that surface
++ * held (black for a new one). Returns LD_INVALID_SURFACE to keep 6006's choice in every other case (no window offset
++ * behind the newest write, a surface at the base is newest, the newest write is not placeable, LD_WINOFF=0), so a
++ * title that never sets the offset presents as before. */
++static u32 ld_present_compose(const display_buffer_t* db, u32 buffer_id)
++{
++    if (!rsx_dsp_winoff_on() || !db->pitch || !db->width || !db->height) return LD_INVALID_SURFACE;
++    /* the display surface, if it exists (found, not created: creation waits for a decision to compose) */
++    u32 dst = LD_INVALID_SURFACE;
++    for (u32 i = 0; i < g.n_surfaces; i++)
++        if (g.surfaces[i].tex && g.surfaces[i].location == db->location && g.surfaces[i].offset == db->offset &&
++            g.surfaces[i].w == db->width && g.surfaces[i].h == db->height &&
++            g.surfaces[i].fmt == DXGI_FORMAT_R8G8B8A8_UNORM) { dst = i; break; }
++    static rsx_pc_surf ps[MAX_SURFACES];
++    static rsx_pc_item plan[MAX_SURFACES];
++    static u32 id[MAX_SURFACES];
++    int n = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const surface_t* s = &g.surfaces[i];
++        if (i == dst || !s->tex || s->location != db->location) continue;
++        ps[n].offset = s->offset; ps[n].pitch = s->pitch; ps[n].w = s->w; ps[n].h = s->h;
++        ps[n].bytes = ld_surf_bytes(s); ps[n].gen = ld_surf_content_gen(s);
++        ps[n].same_fmt = s->fmt == DXGI_FORMAT_R8G8B8A8_UNORM; ps[n].shifted = s->winoff != 0;
++        id[n++] = i;
++    }
++    const u32 dst_gen = dst != LD_INVALID_SURFACE ? ld_surf_content_gen(&g.surfaces[dst]) : 0u;
++    const int np = rsx_present_compose_select(db->offset, db->pitch, db->width, db->height, 4u, ps, n, dst_gen, plan,
++                                              (int)MAX_SURFACES);
++    if (np <= 0) return LD_INVALID_SURFACE;
++    if (dst == LD_INVALID_SURFACE) {
++        dst = surface_get(db->location, db->offset, db->width, db->height, DXGI_FORMAT_R8G8B8A8_UNORM);
++        if (dst == LD_INVALID_SURFACE) return LD_INVALID_SURFACE;   /* a new slot: the sources' ids stay valid */
++    }
++    surface_t* d = &g.surfaces[dst];
++    if (!d->pitch) d->pitch = db->pitch;
++    static u32 n_log;
++    D3D12_RESOURCE_BARRIER b[2] = {0};
++    for (int q = 0; q < 2; q++) {
++        b[q].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b[q].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    }
++    for (int k = 0; k < np; k++) {
++        const surface_t* s = &g.surfaces[id[plan[k].src]];
++        b[0].Transition.pResource = s->tex;
++        b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        b[1].Transition.pResource = d->tex;
++        b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
++        g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++        D3D12_TEXTURE_COPY_LOCATION sl = {0}, dl = {0};
++        sl.pResource = s->tex; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        dl.pResource = d->tex; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        D3D12_BOX box = { 0, 0, 0, plan[k].w, plan[k].h, 1 };
++        g.list->lpVtbl->CopyTextureRegion(g.list, &dl, plan[k].dx, plan[k].dy, 0, &sl, &box);
++        b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++        if (n_log < 16) {
++            n_log++;
++            fprintf(stderr, "[winoff] present buffer %u: surface[%u] 0x%X %ux%u -> surface[%u] 0x%X %ux%u at (%u,%u) "
++                    "%ux%u (%d of %d, oldest first) frame=%u\n", buffer_id, id[plan[k].src], s->offset, s->w, s->h,
++                    dst, d->offset, d->w, d->h, plan[k].dx, plan[k].dy, plan[k].w, plan[k].h, k + 1, np, g_ld_frames);
++        }
++    }
++    const rsx_ui_provenance ui_source = g.surfaces[id[plan[np - 1].src]].ui;
++    ld_surface_note_write(dst, LD_SURFACE_WRITE_COPY);
++    ld_ui_inherit(dst, &ui_source, 0);
++    d->colour_gen = ++g_ld_cw_gen;   /* windows and gathers of the buffer recopy */
++    return dst;
++}
++
+ static void ld_present_body(u32 buffer_id)
+ {
+     if (!g.ready) return;
+@@ -21085,11 +21194,18 @@
+         for (u32 i = 0; i < g.n_surfaces; i++) {
+             if (g.surfaces[i].location == display->location &&
+                 g.surfaces[i].offset == display->offset) {
+-                const u32 gen = g.surfaces[i].last_draw_generation > g.surfaces[i].last_clear_generation
++                /* R&C patch 7141: once a non-zero window offset moved an address this session, by the last content
++                 * write (a copy, blit or resolve counts too); a title that never sets it (and LD_WINOFF=0) keeps the
++                 * old rule, draws and clears only */
++                const u32 gen = rsx_dsp_winoff_on() && rsx_dsp_winoff_seen() ? ld_surf_content_gen(&g.surfaces[i])
++                              : g.surfaces[i].last_draw_generation > g.surfaces[i].last_clear_generation
+                                     ? g.surfaces[i].last_draw_generation : g.surfaces[i].last_clear_generation;
+                 if (target == LD_INVALID_SURFACE || gen > best_gen) { target = i; best_gen = gen; }
+             }
+         }
++        /* R&C patch 7141: the newest write inside the buffer may start below its base (window offset) */
++        const u32 composed = ld_present_compose(display, buffer_id);
++        if (composed != LD_INVALID_SURFACE) target = composed;
+     }
+     if (target == LD_INVALID_SURFACE && buffer_id < 8 &&
+         g.display_buffers[buffer_id].valid && g.display_buffers[buffer_id].resolve_src > 0 &&
+--- /dev/null
++++ b/libs/video/rsx_window_offset.h
+@@ -0,0 +1,182 @@
++/* R&C patch 7141: NV4097_SET_WINDOW_OFFSET (method 0x02B8) and the display buffer it lands in.
++ *
++ * The RSX adds the window offset to the colour and zeta addresses of every draw and clear: the address a render
++ * target's pixel (0, 0) goes to is COLOR_OFFSET + window_y * pitch + window_x * bytes per sample column, where a
++ * horizontally antialiased surface (any mode but CENTER_1) has two sample columns per pixel, so x counts double; y
++ * moves whole pitch rows and is not scaled (RPCS3 RSXGraphEngine.cpp get_framebuffer_layout, read on GitHub, GPL-2,
++ * not copied: the rule is restated here). The window clip register changes no address. Register layout: x in bits
++ * 0-15, y in bits 16-31.
++ *
++ * Ratchet & Clank Future: Tools of Destruction emits 0x2B8 with each render target (func_004ABD28): its resolve
++ * target is declared 1280x704 at COLOR_OFFSET 0x0 inside the 1280x720 display buffer and really starts at row 8
++ * (0xA000 = 8 * 5120). Before this patch the port drew it at 0x0, and the bloom pass that reads 0xA000 as a 1280x704
++ * texture found no surface there (bloom review, 2026-12-07).
++ *
++ * Which targets move (RPCS3's rule, restated): a draw moves only the colour targets the RT_ENABLE selector makes
++ * active; the zeta moves only while depth is in use (rsx_depth_in_use). Deliberate difference: RPCS3 leaves the
++ * colour targets of a draw with every colour channel masked off unbound (no address); live draw binds a colour target
++ * for every draw (current_surface) and marks it as drawn, so leaving it at the unmoved address would make a blank
++ * surface at the display buffer's base the newest write and present black (refuter 2026-12-08). The active
++ * targets therefore move on every draw, masked or not. A clear (CLEAR_SURFACE) always moves the active colour targets and the zeta:
++ * the cleared target must be the one later draws bind, whatever the draw state left behind, and a clear writes only
++ * what its mask names, so moving the other address too changes nothing. A swizzled target's row pitch is its packed
++ * width (clip width in samples * bytes), not the pitch register. RPCS3 also skips a target whose address it zeroed as
++ * unused; its addresses are absolute, so COLOR_OFFSET 0 (ToD's) is a used target here.
++ *
++ * Only the live-draw (D3D12) path asks for shifted addresses (rsx_dsp_get_surface_shifted); the draw engine keeps
++ * rsx_dsp_get_surface's raw ones until its present composes too (patch 8080).
++ *
++ * Pure functions so the host test can check the arithmetic, the target rules and the present decision. */
++#ifndef RSX_WINDOW_OFFSET_H
++#define RSX_WINDOW_OFFSET_H
++
++#include <stdint.h>
++
++/* Guest bytes per pixel (per sample) of a SET_SURFACE_FORMAT colour format (bits 0-4), 0 = not a known format.
++ * CELL_GCM_SURFACE_* values: X1R5G5B5 Z/O 1-2, R5G6B5 3, X8R8G8B8 Z/O 4-5, A8R8G8B8 8, B8 9, G8B8 0xA, F_W16Z16Y16X16
++ * 0xB, F_W32Z32Y32X32 0xC, F_X32 0xD, X8B8G8R8 Z/O 0xE-0xF, A8B8G8R8 0x10. */
++static inline uint32_t rsx_surface_color_bytes(uint32_t color_format)
++{
++    switch (color_format & 0x1Fu) {
++    case 0x9u:                                   return 1u;    /* B8 */
++    case 0x1u: case 0x2u: case 0x3u: case 0xAu:  return 2u;    /* X1R5G5B5 Z/O, R5G6B5, G8B8 */
++    case 0x4u: case 0x5u: case 0x8u: case 0xDu:
++    case 0xEu: case 0xFu: case 0x10u:            return 4u;    /* X8R8G8B8 Z/O, A8R8G8B8, F_X32, X8B8G8R8 Z/O, A8B8G8R8 */
++    case 0xBu:                                   return 8u;    /* F_W16Z16Y16X16 */
++    case 0xCu:                                   return 16u;   /* F_W32Z32Y32X32 */
++    default:                                     return 0u;
++    }
++}
++
++/* Guest bytes per sample of a SET_SURFACE_FORMAT depth format (bits 5-7): Z16 1 -> 2, Z24S8 2 -> 4; 0 = unknown. */
++static inline uint32_t rsx_surface_depth_bytes(uint32_t depth_format)
++{
++    return depth_format == 1u ? 2u : depth_format == 2u ? 4u : 0u;
++}
++
++/* Byte shift of a target of guest pitch `pitch` and `texel_bytes` per sample by window offset register value
++ * `winoff` (x bits 0-15, y bits 16-31). `aa_sx` is the horizontal sample count per pixel (1, or 2 for every
++ * antialiased mode). ASSUMPTION: an unknown format (texel_bytes 0) moves x by 4 bytes per sample, the common case;
++ * no title is known to combine one with a non-zero x. */
++static inline uint32_t rsx_window_offset_shift(uint32_t winoff, uint32_t pitch, uint32_t texel_bytes, uint32_t aa_sx)
++{
++    const uint32_t x = winoff & 0xFFFFu, y = winoff >> 16;
++    if (!texel_bytes) texel_bytes = 4u;
++    if (!aa_sx) aa_sx = 1u;
++    return pitch * y + texel_bytes * aa_sx * x;
++}
++
++/* Mask of the colour targets the RT_ENABLE selector makes active (bit i = target i): 0 none, 1 A, 2 B, 0x13 A+B,
++ * 0x17 A+B+C, 0x1F A+B+C+D. ASSUMPTION: any other value is treated as A alone (no title known to write one). */
++static inline uint32_t rsx_rt_active_mask(uint32_t sel)
++{
++    switch (sel) {
++    case 0x00u: return 0x0u;
++    case 0x02u: return 0x2u;
++    case 0x13u: return 0x3u;
++    case 0x17u: return 0x7u;
++    case 0x1Fu: return 0xFu;
++    default:    return 0x1u;
++    }
++}
++
++/* Row pitch the window offset's y moves by: a swizzled target (raster type 2) is packed, so its rows are the clip
++ * width in samples times the bytes per sample; a linear target uses its pitch register. */
++static inline uint32_t rsx_window_target_pitch(uint32_t raster_type, uint32_t reg_pitch, uint32_t width_samples,
++                                               uint32_t texel_bytes)
++{
++    return raster_type == 2u ? width_samples * (texel_bytes ? texel_bytes : 4u) : reg_pitch;
++}
++
++/* Whether the zeta is in use for a draw: the stencil test is on and the zeta has a stencil (Z24S8, depth format 2;
++ * Z16 has none), or the depth test is on and it can change or reject a sample (depth writes on, or a compare other
++ * than NEVER 0x200 / ALWAYS 0x207), or a depth bounds test with a range narrower than [0, 1] is on. */
++static inline int rsx_depth_in_use(uint32_t depth_format, int depth_test, int depth_write, uint32_t depth_func,
++                                   int stencil_test, int bounds_test, float bounds_min, float bounds_max)
++{
++    if (stencil_test && depth_format == 2u) return 1;
++    if (bounds_test && (bounds_min > 0.0f || bounds_max < 1.0f)) return 1;
++    if (!depth_test) return 0;
++    if (!depth_write && (depth_func == 0x200u || depth_func == 0x207u)) return 0;
++    return 1;
++}
++
++/* Present composition. A display buffer [off, off + pitch * h) can hold several live surfaces (ToD: the stale
++ * 1280x720 surface at the buffer's base and this frame's 1280x704 resolve at row 8). Scan-out shows the buffer's
++ * memory, i.e. each surface's pixels at its own row and column, the newest write on top. A surface is placed only
++ * when its host rows are the buffer's rows: same guest pitch (or, pitch unknown, w * bytes == the buffer's pitch),
++ * the display's bytes per pixel, its host row within the pitch, starting on a pixel inside the buffer. */
++typedef struct {
++    uint32_t offset;    /* guest offset (same location as the buffer; the caller checks it) */
++    uint32_t pitch;     /* guest row pitch, 0 = unknown */
++    uint32_t w, h;      /* host size (samples) */
++    uint32_t bytes;     /* guest bytes per pixel, 0 = unknown (treated as 4) */
++    uint32_t gen;       /* generation of its last content write (draw, clear, copy); 0 = never written */
++    int same_fmt;       /* host format equals the display surface's */
++    int shifted;        /* last declared through a non-zero window offset */
++} rsx_pc_surf;
++typedef struct {
++    int src;            /* index into the caller's array */
++    uint32_t dx, dy;    /* destination pixel in the display buffer */
++    uint32_t w, h;      /* copied size, clipped to the buffer */
++} rsx_pc_item;
++
++/* Fills `out` (at most `max` items) with the surfaces to copy into the display surface, oldest first so the newest
++ * lands on top. Only surfaces written after `base_gen` (the display surface's own last write) are listed: an older
++ * one is already under it. Returns the count. */
++static inline int rsx_present_compose_plan(uint32_t d_off, uint32_t d_pitch, uint32_t d_w, uint32_t d_h,
++                                           uint32_t d_bytes, const rsx_pc_surf* s, int n, uint32_t base_gen,
++                                           rsx_pc_item* out, int max)
++{
++    int k = 0;
++    if (!d_pitch || !d_w || !d_h || !d_bytes) return 0;
++    const uint64_t end = (uint64_t)d_off + (uint64_t)d_pitch * d_h;
++    for (int i = 0; i < n && k < max; i++) {
++        const uint32_t b = s[i].bytes ? s[i].bytes : 4u;
++        const uint32_t gp = s[i].pitch ? s[i].pitch : s[i].w * b;
++        if (!s[i].same_fmt || !s[i].gen || s[i].gen <= base_gen || !s[i].w || !s[i].h) continue;
++        if (b != d_bytes || gp != d_pitch || (uint64_t)s[i].w * b > d_pitch) continue;
++        if (s[i].offset < d_off || (uint64_t)s[i].offset >= end) continue;
++        const uint32_t d = s[i].offset - d_off;
++        if ((d % d_pitch) % b) continue;                       /* not on a pixel */
++        const uint32_t x = (d % d_pitch) / b, y = d / d_pitch;
++        if (x >= d_w || y >= d_h) continue;
++        rsx_pc_item it;
++        it.src = i; it.dx = x; it.dy = y;
++        it.w = x + s[i].w > d_w ? d_w - x : s[i].w;
++        it.h = y + s[i].h > d_h ? d_h - y : s[i].h;
++        /* insertion by generation, oldest first; equal generations keep the caller's order */
++        int j = k;
++        while (j > 0 && s[out[j - 1].src].gen > s[i].gen) { out[j] = out[j - 1]; j--; }
++        out[j] = it;
++        k++;
++    }
++    return k;
++}
++
++/* The present decision. `s` holds every live surface in the buffer's location except the display surface itself (the
++ * one of the buffer's size at its base, last written at `dst_gen`, 0 when it does not exist). Compose only when the
++ * newest write inside the buffer is a surface that starts below the base AND was declared through a non-zero window
++ * offset, and that surface is placeable; otherwise return 0 and the caller keeps 6006's choice (titles that
++ * never set the offset present exactly as before). Returns the plan count. */
++static inline int rsx_present_compose_select(uint32_t d_off, uint32_t d_pitch, uint32_t d_w, uint32_t d_h,
++                                             uint32_t d_bytes, const rsx_pc_surf* s, int n, uint32_t dst_gen,
++                                             rsx_pc_item* out, int max)
++{
++    if (!d_pitch || !d_h) return 0;
++    const uint64_t end = (uint64_t)d_off + (uint64_t)d_pitch * d_h;
++    int newest = -1;
++    for (int i = 0; i < n; i++) {
++        if (s[i].offset < d_off || (uint64_t)s[i].offset >= end) continue;
++        if (newest < 0 || s[i].gen > s[newest].gen) newest = i;
++    }
++    if (newest < 0 || s[newest].gen <= dst_gen) return 0;      /* the display surface is the newest write */
++    if (s[newest].offset == d_off) return 0;                   /* a surface at the base is newest: 6006 */
++    if (!s[newest].shifted) return 0;                          /* no window offset behind it */
++    const int k = rsx_present_compose_plan(d_off, d_pitch, d_w, d_h, d_bytes, s, n, dst_gen, out, max);
++    for (int j = 0; j < k; j++)
++        if (out[j].src == newest) return k;
++    return 0;                                                  /* the newest write is not placeable: keep 6006 */
++}
++
++#endif

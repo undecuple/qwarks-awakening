@@ -1,0 +1,335 @@
+R&C patch 8060 (2026-12-07): the Vulkan engine samples any BORDER colour exactly (VK_EXT_custom_border_color).
+
+Problem: the draw engine reduces SET_TEXTURE_BORDER_COLOR to four classes (transparent black, opaque black, opaque
+white, other), and the Vulkan backend clamps class 3 ("other") to the edge texel, because Vulkan 1.0 has only the
+standard border colours. The D3D12 live draw (KZ3 2004) gives the sampler the register's colour as is. Any other
+colour therefore read the edge texel outside 0..1 on Linux. VK_EXT_custom_border_color takes any colour, but on this
+backend's Vulkan 1.0 instance it needs VK_KHR_get_physical_device_properties2 on the instance first
+(VUID-vkCreateDevice-ppEnabledExtensionNames-01387, the lesson of KZ2 8014).
+Change:
+- Instance: VK_KHR_get_physical_device_properties2 is enabled when the loader offers it, beside SDL's surface
+  extensions and on the retry without them (KZ2 8014's code, from the user's own Killzone 2 port: s_vk.inst_props2).
+- Device: VK_EXT_custom_border_color is enabled when props2 is on and the device reports customBorderColors and
+  customBorderColorWithoutFormat (the engine's samplers are cached apart from the views they meet, so a sampler
+  without a format is the only fit); maxCustomBorderColorSamplers is read and kept. The device-extension list is
+  built at run time (swapchain when windowed, then this one).
+- Engine: rsx_be_sampler_desc gains border_argb, the raw ARGB word for class 3 when a wrap is BORDER, else 0
+  (rsx_border_color.h); fragment and vertex units set it.
+- Vulkan sampler: a non-zero border_argb (with the extension on and a custom sampler left under the device limit)
+  makes a VK_BORDER_COLOR_FLOAT_CUSTOM_EXT sampler with the colour as RGBA in 0..1 (R [23:16], G [15:8], B [7:0],
+  A [31:24], as 2004) and keeps the BORDER address mode; the colour is a third sampler-cache key (0 for every other
+  sampler, so they key as before).
+Log: "[RSX vulkan] custom border colour: on (up to N samplers)" or "off (why)" once at device creation; the first
+colour that falls back (extension off, or the device's custom-sampler limit reached) is logged once.
+Default: on where the device offers the extension. PS3RECOMP_VK_CUSTOM_BORDER=0 = old (class 3 clamps to the edge).
+Fallback: without the extension class 3 keeps the engine's edge clamp. The brief asked for the nearest standard
+colour; the engine's own comment (eng_border_class) chose the edge texel as nearer than black for the colours seen
+(a video title's chroma planes border at 0x80), so the fallback is unchanged rather than moved without a measurement.
+ASSUMPTION: a view with a non-identity component mapping (remap, crossbar) applies it to a custom border colour or not
+depending on the implementation (VK_EXT_border_color_swizzle is not used); the colour is given in the guest's RGBA
+order, which is what an identity view sees.
+ASSUMPTION (as the engine before): depth formats never take class 3 (eng_border_class maps them to 1.0 white or 0).
+Not changed: the Metal backend (class 3 still clamps there).
+Mirrors: KZ3 2004 (D3D12 live draw, border-colour part; 8056 carried its filter part); KZ2 8014 (instance props2).
+Engine-side, general.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_border.c: class/wrap gating for every wrap
+combination, ARGB to RGBA). The Vulkan device and sampler set-up is read in code and compiled only; not run on a GPU
+or in a game (GPU held by KZ3 until 2026-12-08 23:56).
+
+--- /dev/null
++++ b/libs/video/rsx_border_color.h
+@@ -0,0 +1,33 @@
++/* R&C patch 8060: SET_TEXTURE_BORDER_COLOR as an exact sampler border colour (the draw engine's side of KZ3 2004).
++ *
++ * The engine reduces the border colour to four classes (rsx_be_sampler_desc.border: 0 transparent black, 1 opaque
++ * black, 2 opaque white, 3 any other colour). Vulkan 1.0 can express only the first three; a backend with
++ * VK_EXT_custom_border_color can take class 3 exactly. The D3D12 live draw (KZ3 2004) reads the register as ARGB8
++ * unorm: R = [23:16], G = [15:8], B = [7:0], A = [31:24]. The colour matters only when a wrap mode is BORDER (4), so
++ * it is kept (and keys a sampler) only then and only for class 3; every other sampler keeps key 0, as before.
++ * Pure functions so a host test can check them. */
++#ifndef RSX_BORDER_COLOR_H
++#define RSX_BORDER_COLOR_H
++
++#include <stdint.h>
++
++/* The colour a sampler needs beyond its class: the raw ARGB word for class 3 with a BORDER wrap on any axis, else 0
++ * (0 = no custom colour; class 3 never holds 0, which is class 0). */
++static inline uint32_t rsx_border_custom_argb(uint8_t border_class, uint32_t argb,
++                                              uint8_t wrap_s, uint8_t wrap_t, uint8_t wrap_r)
++{
++    if ((border_class & 3u) != 3u) return 0u;
++    if ((wrap_s & 0xFu) != 4u && (wrap_t & 0xFu) != 4u && (wrap_r & 0xFu) != 4u) return 0u;
++    return argb;
++}
++
++/* ARGB8 as float RGBA in 0..1, the order a host border colour takes. */
++static inline void rsx_border_argb_to_rgba(uint32_t argb, float rgba[4])
++{
++    rgba[0] = (float)((argb >> 16) & 0xFFu) / 255.0f;
++    rgba[1] = (float)((argb >> 8) & 0xFFu) / 255.0f;
++    rgba[2] = (float)(argb & 0xFFu) / 255.0f;
++    rgba[3] = (float)((argb >> 24) & 0xFFu) / 255.0f;
++}
++
++#endif
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -80,6 +80,10 @@
+      * that leaves either unread gets the old behaviour (no anisotropy, no bias). */
+     u8  aniso;
+     float lod_bias;
++    /* R&C patch 8060: SET_TEXTURE_BORDER_COLOR (ARGB8) when border is 3 and a wrap is BORDER, else 0
++     * (rsx_border_color.h). A backend with a custom border colour samples it exactly; others keep class 3's edge
++     * clamp. */
++    u32 border_argb;
+ #endif
+ } rsx_be_sampler_desc;
+ 
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -24,6 +24,7 @@
+ #include "rsx_tex_1d.h"       /* R&C patch 8053: outside the guard, Windows builds the engine too */
+ #include "rsx_surf_pitch.h"   /* R&C patch 8054 */
+ #include "rsx_sampler_filter.h" /* R&C patch 8056 */
++#include "rsx_border_color.h"  /* R&C patch 8060 */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -3087,6 +3088,11 @@
+         mask |= 1u << u;
+         eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
+         samplers[u].border = eng_border_class(t.format, t.border_color);
++#ifdef __linux__
++        /* R&C patch 8060: the exact colour for a backend that can take it. */
++        samplers[u].border_argb = rsx_border_custom_argb(samplers[u].border, t.border_color, samplers[u].wrap_s,
++                                                         samplers[u].wrap_t, samplers[u].wrap_r);
++#endif
+ 
+         int sampled = -1, own = 0, surface_at = -1;
+         /* DXT data is never a render target's output: no surface colour
+@@ -3260,6 +3266,11 @@
+         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
+         eng_decode_sampler(vt.filter, vt.wrap, vt.control0, &samplers[u]);
+         samplers[u].border = eng_border_class(vt.format, vt.border_color);
++#ifdef __linux__
++        /* R&C patch 8060: the exact colour for a backend that can take it. */
++        samplers[u].border_argb = rsx_border_custom_argb(samplers[u].border, vt.border_color, samplers[u].wrap_s,
++                                                         samplers[u].wrap_t, samplers[u].wrap_r);
++#endif
+         /* A vertex unit has no crossbar, so its remap is the identity. */
+         textures[u] = eng_texture_slot(vt.location, vt.offset, vt.format,
+                                        vt.width, vt.height, vt.mipmaps,
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -52,6 +52,7 @@
+ #include "rsx_draw_engine.h"
+ #include "rsx_first_frame.h"    /* patch 8021 (2199's first-frame line) */
+ #include "rsx_vk_depth_bias.h"  /* R&C patch 8052 */
++#include "rsx_border_color.h"   /* R&C patch 8060 */
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+ #include "vulkan/rsx_vk_fallback_frag.spv.h"
+ 
+@@ -228,6 +229,10 @@
+     SDL_Window*      window;
+     const char*      inst_exts[16];
+     u32              inst_ext_count;
++    int              inst_props2;     /* VK_KHR_get_physical_device_properties2 on the instance (R&C 8060, as KZ2 8014) */
++    int              custom_border_ok;/* VK_EXT_custom_border_color enabled, without a format (R&C 8060) */
++    u32              custom_border_max;  /* maxCustomBorderColorSamplers (R&C 8060) */
++    u32              custom_border_used; /* live samplers with a custom border colour (R&C 8060) */
+     VkSurfaceKHR     surface;
+     VkSwapchainKHR   swapchain;
+     VkExtent2D       sc_extent;
+@@ -3135,7 +3140,7 @@
+ } s_e2;
+ 
+ #define VK_ENG_SAMP_CACHE 256   /* patch 8007: was 64, the key now holds border, aniso and bias too */
+-static struct { u64 key, key2; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];
++static struct { u64 key, key2; u32 key3; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];   /* key3: R&C 8060 border colour */
+ static u32 s_esamp_count;
+ 
+ static void vk_eng_drop_framebuffers(void)
+@@ -3568,6 +3573,7 @@
+     memset(&s_e2, 0, sizeof s_e2);
+     for (u32 i = 0; i < s_esamp_count; i++) pvkDestroySampler(s_vk.device, s_esamp[i].s, NULL);
+     s_esamp_count = 0;
++    s_vk.custom_border_used = 0;   /* R&C patch 8060 */
+ }
+ 
+ /* Constants are kept in ordinary memory laid out like the shared UBO (vertex
+@@ -3760,15 +3766,28 @@
+                   | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32);
+     /* Patch 8007: border colour class, anisotropy ratio and LOD bias (all 32 bits of it). */
+     const u64 key2 = (u64)(d->border & 3u) | ((u64)(d->aniso > 16u ? 16u : d->aniso) << 2) | ((u64)bb << 8);
++    /* R&C patch 8060: the exact border colour (class 3 with a BORDER wrap, rsx_border_color.h) when the device
++     * takes a custom one and has a custom-colour sampler left; 0 otherwise, so other samplers key as before. */
++    u32 key3 = s_vk.custom_border_ok ? d->border_argb : 0u;
+     for (u32 i = 0; i < s_esamp_count; i++)
+-        if (s_esamp[i].key == key && s_esamp[i].key2 == key2) return s_esamp[i].s;
++        if (s_esamp[i].key == key && s_esamp[i].key2 == key2 && s_esamp[i].key3 == key3) return s_esamp[i].s;
+     if (s_esamp_count >= VK_ENG_SAMP_CACHE) return s_vk.sampler;
++    if (key3 && s_vk.custom_border_used >= s_vk.custom_border_max) key3 = 0u;   /* device limit: old edge clamp */
++    if (d->border_argb && !key3) {
++        static int warned;
++        if (!warned) {
++            warned = 1;
++            VK_LOG("engine: border colour 0x%08X not expressible (%s); BORDER clamps to the edge texel\n",
++                   d->border_argb, s_vk.custom_border_ok ? "custom border colour samplers used up"
++                                                         : "custom border colour off");
++        }
++    }
+     float min_lod = d->min_lod, max_lod = d->mip_present ? d->max_lod : d->min_lod;
+     if (max_lod < min_lod) max_lod = min_lod;
+     /* BORDER wrap colour classes (rsx_be_sampler_desc.border): 0 transparent black, 1 opaque black, 2 opaque
+      * white; 3 (any other colour) clamps to the edge texel instead, as the other backends do. */
+     VkSamplerAddressMode am[3] = { vk_gcm_wrap(d->wrap_s), vk_gcm_wrap(d->wrap_t), vk_gcm_wrap(d->wrap_r) };
+-    if ((d->border & 3u) == 3u)
++    if ((d->border & 3u) == 3u && !key3)
+         for (u32 k = 0; k < 3; k++)
+             if (am[k] == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) am[k] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+     const VkBorderColor bc = (d->border & 3u) == 1u ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+@@ -3786,10 +3805,21 @@
+         .anisotropyEnable = aniso > 1.0f, .maxAnisotropy = aniso,
+         .minLod = min_lod, .maxLod = max_lod,
+         .borderColor = bc };
++    /* R&C patch 8060: class 3 as its own colour (KZ3 2004 reads the register as ARGB8 unorm). The extension is
++     * enabled without a format (customBorderColorWithoutFormat), so one sampler serves any view. */
++    VkSamplerCustomBorderColorCreateInfoEXT cbc = {
++        .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT, .format = VK_FORMAT_UNDEFINED };
++    if (key3) {
++        rsx_border_argb_to_rgba(key3, cbc.customBorderColor.float32);
++        sci.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
++        sci.pNext = &cbc;
++    }
+     VkSampler smp;
+     if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) return s_vk.sampler;
++    if (key3) s_vk.custom_border_used++;
+     s_esamp[s_esamp_count].key = key;
+     s_esamp[s_esamp_count].key2 = key2;
++    s_esamp[s_esamp_count].key3 = key3;
+     s_esamp[s_esamp_count++].s = smp;
+     return smp;
+ }
+@@ -4281,17 +4311,42 @@
+                               .apiVersion = VK_API_VERSION_1_0 };
+     VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                                 .pApplicationInfo = &app };
+-    if (s_vk.windowed) {
+-        ci.enabledExtensionCount   = s_vk.inst_ext_count;
+-        ci.ppEnabledExtensionNames = s_vk.inst_exts;
++    /* R&C patch 8060 (the approach of KZ2 8014): a device extension that
++     * extends the physical-device queries (VK_EXT_custom_border_color here)
++     * needs VK_KHR_get_physical_device_properties2 on a 1.0 instance
++     * (VUID-vkCreateDevice-ppEnabledExtensionNames-01387). Enabled when the
++     * loader offers it, beside SDL's surface extensions and on the retry
++     * without them; s_vk.inst_props2 says whether it is on. */
++    const char* exts[17];
++    u32 n_exts = 0, props2_at = 0;
++    if (s_vk.windowed)
++        for (u32 i = 0; i < s_vk.inst_ext_count; i++) exts[n_exts++] = s_vk.inst_exts[i];
++    {
++        PFN_vkEnumerateInstanceExtensionProperties enum_ext = (PFN_vkEnumerateInstanceExtensionProperties)
++            pvkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
++        u32 cnt = 0;
++        VkExtensionProperties props[256];
++        if (enum_ext && enum_ext(NULL, &cnt, NULL) == VK_SUCCESS) {
++            if (cnt > 256) cnt = 256;
++            if (enum_ext(NULL, &cnt, props) >= 0)
++                for (u32 i = 0; i < cnt; i++)
++                    if (!strcmp(props[i].extensionName, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
++                        props2_at = n_exts + 1u;
++                        exts[n_exts++] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
++                        break;
++                    }
++        }
+     }
++    ci.enabledExtensionCount   = n_exts;
++    ci.ppEnabledExtensionNames = n_exts ? exts : NULL;
+     VkResult ir = pvkCreateInstance(&ci, NULL, &s_vk.instance);
+     if (ir != VK_SUCCESS && s_vk.windowed) {
+         vk_window_drop("vkCreateInstance with the surface extensions failed");
+-        ci.enabledExtensionCount = 0;
+-        ci.ppEnabledExtensionNames = NULL;
++        ci.enabledExtensionCount   = props2_at ? 1u : 0u;
++        ci.ppEnabledExtensionNames = props2_at ? &exts[props2_at - 1u] : NULL;
+         ir = pvkCreateInstance(&ci, NULL, &s_vk.instance);
+     }
++    s_vk.inst_props2 = ir == VK_SUCCESS && props2_at;
+     if (ir != VK_SUCCESS) { VK_LOG("vkCreateInstance failed (VkResult %d)\n", (int)ir); return -1; }
+     if (vk_load_instance_functions()) return -1;
+     if (s_vk.windowed) {
+@@ -4315,7 +4370,9 @@
+     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                     .queueFamilyIndex = s_vk.queue_family,
+                                     .queueCount = 1, .pQueuePriorities = &prio };
+-    static const char* dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
++    const char* dev_exts[4];
++    u32 n_dev_exts = 0;
++    if (s_vk.windowed) dev_exts[n_dev_exts++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+     /* DXT (BC1-3) is how PS3 titles ship most textures; Vulkan gates it
+      * behind a feature, enabled only when the device reports it. */
+     VkPhysicalDeviceFeatures have, want;
+@@ -4340,10 +4397,61 @@
+      * have their own); without it every target takes target A's. */
+     want.independentBlend = have.independentBlend;
+     s_vk.indep_blend_ok = have.independentBlend ? 1 : 0;
++    /* R&C patch 8060: SET_TEXTURE_BORDER_COLOR other than transparent black,
++     * opaque black and opaque white needs VK_EXT_custom_border_color (the
++     * D3D12 live draw sets any colour, KZ3 2004). Taken only with props2 on
++     * the instance, customBorderColors and customBorderColorWithoutFormat
++     * (samplers are cached apart from the views they meet); without it such a
++     * colour clamps to the edge texel as before. PS3RECOMP_VK_CUSTOM_BORDER=0
++     * leaves it off (A/B). */
++    VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc_feat = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT };
++    {
++        const char* e = getenv("PS3RECOMP_VK_CUSTOM_BORDER");
++        const char* why = NULL;
++        PFN_vkGetPhysicalDeviceFeatures2KHR feat2 = s_vk.inst_props2 ? (PFN_vkGetPhysicalDeviceFeatures2KHR)
++            pvkGetInstanceProcAddr(s_vk.instance, "vkGetPhysicalDeviceFeatures2KHR") : NULL;
++        PFN_vkGetPhysicalDeviceProperties2KHR props2 = s_vk.inst_props2 ? (PFN_vkGetPhysicalDeviceProperties2KHR)
++            pvkGetInstanceProcAddr(s_vk.instance, "vkGetPhysicalDeviceProperties2KHR") : NULL;
++        s_vk.custom_border_ok = 0;
++        s_vk.custom_border_max = 0;
++        if (e && e[0] == '0') why = "PS3RECOMP_VK_CUSTOM_BORDER=0";
++        else if (!feat2 || !props2) why = "no VK_KHR_get_physical_device_properties2";
++        else if (!vk_has_device_extension(s_vk.phys, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME))
++            why = "no VK_EXT_custom_border_color";
++        else {
++            VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
++                                             .pNext = &cbc_feat };
++            feat2(s_vk.phys, &f2);
++            VkPhysicalDeviceCustomBorderColorPropertiesEXT cbc_prop = {
++                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT };
++            VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++                                               .pNext = &cbc_prop };
++            props2(s_vk.phys, &p2);
++            if (!cbc_feat.customBorderColors || !cbc_feat.customBorderColorWithoutFormat)
++                why = "customBorderColors or customBorderColorWithoutFormat not supported";
++            else if (!cbc_prop.maxCustomBorderColorSamplers)
++                why = "maxCustomBorderColorSamplers is 0";
++            else {
++                s_vk.custom_border_ok = 1;
++                s_vk.custom_border_max = cbc_prop.maxCustomBorderColorSamplers;
++            }
++        }
++        cbc_feat.pNext = NULL;
++        cbc_feat.customBorderColors = cbc_feat.customBorderColorWithoutFormat =
++            s_vk.custom_border_ok ? VK_TRUE : VK_FALSE;
++        if (s_vk.custom_border_ok) {
++            dev_exts[n_dev_exts++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
++            VK_LOG("custom border colour: on (up to %u samplers)\n", s_vk.custom_border_max);
++        } else {
++            VK_LOG("custom border colour: off (%s); other BORDER colours clamp to the edge texel\n", why);
++        }
++    }
+     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++                               .pNext = s_vk.custom_border_ok ? &cbc_feat : NULL,
+                                .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+-                               .enabledExtensionCount = s_vk.windowed ? 1u : 0u,
+-                               .ppEnabledExtensionNames = s_vk.windowed ? dev_exts : NULL,
++                               .enabledExtensionCount = n_dev_exts,
++                               .ppEnabledExtensionNames = n_dev_exts ? dev_exts : NULL,
+                                .pEnabledFeatures = &want };
+     VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+     if (vk_load_device_functions()) return -1;

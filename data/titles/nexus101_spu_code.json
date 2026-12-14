@@ -4,8 +4,8 @@
   "size": 38100,
   "entry": "0x3050",
   "file_offset": "0xd0b880",
-  "code_end": "0xb270",
-  "note": "ELF32 SPU without section headers (shnum 0); size = the end of the program header table at 0x94d4. code_end: one past the last function's `bi $lr` at 0xb26c; ASCII and shufb data follow up to the text segment end 0xc350 (read off the disassembly; ACiT's .rodata starts 0x10c0 before its text end, Nexus's 0x10e0)"
+  "code_end": "0xb290",
+  "note": "ELF32 SPU without section headers (shnum 0); size = the end of the program header table at 0x94d4. code_end: one past the last function's `bi $lr` at 0xb28c (the function at 0xb260: a stqd prologue to 0xb270, lqd epilogue, bi at 0xb28c; the first lift set 0xb270, which cut it, fixed 2026-12-10 after the patch 7154 warning); ASCII and shufb data follow up to the text segment end 0xc350 (read off the disassembly; ACiT's .rodata starts 0x10c0 before its text end, Nexus's 0x10e0)"
  },
  "raw_job_binaries_in_ebooot": {
   "count": 2,

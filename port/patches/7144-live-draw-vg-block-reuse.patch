@@ -1,0 +1,404 @@
+R&C patch 7144 (2026-12-09): reuse of an uploaded GPU-fetch vertex block (LD_VG_REUSE, default off).
+
+Problem: RC2's in-level cutscene (one run at t=243-278 s; a second test machine's newgame run of 2026-11-27 at t=240-267 s) draws about
+10,000 times per flip, every draw on KZ3 patch 2076's GPU fetch, and uploads about 640 MB of raw vertex block per flip
+([vtx-gpu] block=632-654 MB per frame, 1,650 elements and 64 KB per draw): the 256 MB vertex ring wraps 2-3 times per
+flip, each wrap a submit plus a full GPU drain (flush "other" 4-4.6 per flip), and the GPU reads the bytes from the
+upload heap. ASSUMPTION (not yet measured, LD_VG_REUSE=3 counts it): consecutive draws read the same vertex arrays
+(about 20 methods per draw = one 4x4 constant load plus the draw), so their blocks repeat.
+Change: a GPU-fetch draw whose attribute rows equal those of one of the last 8 blocks uploaded in the same vertex-ring
+lap (format, default, stride, host address of element 0) and whose element ranges lie inside that block's ranges binds
+that block (t20) and uploads none (rsx_vg_reuse.h: rule and proof; the lim clamp never fires for the draw's own
+elements). Kept blocks are forgotten at every walker pass start and park wait slice (g_gcm_walk_pass, cellGcmSys.c),
+on any method of a subchannel other than 0, any channel method other than NOP, NV4097 0x1D70/0x1D74 semaphore releases
+and GET_REPORT, on every vertex-ring reset (g_vgr_epoch) and frame-slot switch; a block is kept only after its draw
+committed its ring bytes; never with LD_VB_DEVICE or inline vertices.
+Switch: LD_VG_REUSE=1 on, =2 on and every reuse compares the guest bytes with a host copy of the block first
+(a difference is counted, logged and uploaded fresh), =3 count only (no behaviour change). [vg-reuse] every 60 frames.
+Host test: port/rc/tests/run_vg_reuse_test.sh (9,564 accepted pairs, 24.3 M floats bit-identical through the reused
+and the fresh block and the CPU fetch; 0 of 18,000 changed arrays accepted; mutants without the range or the address
+check fail). Not run in the game. MinGW -fsyntax-only clean (no new warning).
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 745f33e8..c8c80b79 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2303,6 +2303,10 @@ static HANDLE s_park_wake_ev = NULL;
+ static volatile u32 s_park_idle_io = 0xFFFFFFFFu;
+ static volatile u32 s_park_idle_word;
+ static volatile LONG s_park_put_wakes;   /* PUTs that covered a published park (the in-pass waits of 1087 included) */
++/* R&C patch 7144: advanced at the start of every FIFO walker pass and before every park wait slice, i.e. whenever other
++ * threads may have written guest memory the walk reads; live draw forgets kept GPU-fetch blocks when it moves
++ * (LD_VG_REUSE). Walker thread only. */
++volatile unsigned g_gcm_walk_pass;
+ static int gcm_park_wake_wait(u32 park_io)
+ {
+     static int s_ms = -1;
+@@ -2330,6 +2334,7 @@ static int gcm_park_wake_wait(u32 park_io)
+     if (s_slices == 0 && rsx_live_draw_enabled()) rsx_live_draw_submit_pending();
+     s_slices++;
+     __atomic_store_n(&s_park_wake_io, park_io, __ATOMIC_RELEASE);
++    g_gcm_walk_pass++;   /* R&C patch 7144 */
+     if (vm_read32(ea) == s_word) WaitForSingleObject(s_park_wake_ev, 1);   /* not patched between fetch and publish */
+     __atomic_store_n(&s_park_wake_io, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+     return 1;
+@@ -3512,6 +3517,7 @@ static int gcm_report_hold(void)
+  * RSX-thread profiles, so each is read once and cached, like the other knobs. */
+ static void gcm_rsx_process_fifo_unlocked(void)
+ {
++    g_gcm_walk_pass++;   /* R&C patch 7144: other threads ran since the last pass */
+     { static unsigned _n = 0; static unsigned long long _t0 = 0;
+       extern unsigned long long ps3_ms_now(void);
+       _n++;
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index d39c4bb8..4323d907 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -118,6 +118,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include "rsx_restart_cuts.h"
+ #include "rsx_vertex_compact.h"
+ #include "rsx_vtx_gpu.h"   /* KZ3 patch 2076 */
++#include "rsx_vg_reuse.h"  /* R&C patch 7144 */
+ #include "rsx_upload_ring.h"   /* KZ3 patch 2142: a texture level that does not fit submits the list first */
+ #include "rsx_cb_ring.h"       /* R&C patch 2176: vertex-constant ring without a drain, block reuse */
+ static int ld_vtx_gpu_on(void);   /* patch 2076, defined with the draw context */
+@@ -3506,6 +3507,9 @@ static ID3D12Resource* ld_vbd_ib(u32 off, u64 bytes)
+     else { if (off < g.ib_lo) g.ib_lo = off; if (off + (u32)bytes > g.ib_hi) g.ib_hi = off + (u32)bytes; }
+     return g.ibd;
+ }
++/* R&C patch 7144: the vertex ring's lap. Every site that sets g.vb_used back to 0 advances it, so a GPU-fetch block
++ * kept for reuse (LD_VG_REUSE) is only bound again inside the lap that wrote it. */
++static u32 g_vgr_epoch = 1;
+ static void ld_flush_body(ld_flush_reason reason)
+ {
+     g_ld_unsubmitted = 0;
+@@ -3570,7 +3574,7 @@ static void ld_flush_body(ld_flush_reason reason)
+           ld_fx_add(LD_FX_LIST, fx); }
+         ld_fx_frame_end();
+         g.upload_used = 0;
+-        g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0;
++        g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; g_vgr_epoch++;   /* R&C 7144 */
+         g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */ g.smp_ring_used = 0;
+         ld_rb_drain();   /* patch 2027: frame N-1 is done */
+         return;
+@@ -12024,6 +12028,121 @@ static int ld_vtx_gpu_on(void)
+     }
+     return g_vg.on;
+ }
++/* R&C patch 7144: LD_VG_REUSE (default 0 = off). A GPU-fetch draw whose attribute rows match a block uploaded earlier in
++ * the same vertex-ring lap and whose element ranges lie inside that block's (rsx_vg_reuse.h has the rule and the proof)
++ * binds that block (t20) instead of uploading its own. 1 = on, 2 = on and every reuse compares the guest bytes with a host
++ * copy of the block first (a difference is counted, logged and uploaded fresh), 3 = count only (decides, never reuses).
++ * The guest bytes are assumed unchanged between the upload and the reuse unless one of these comes between them, each of
++ * which forgets every kept block: a FIFO walker pass boundary or a park wait (other threads ran; g_gcm_walk_pass), a method
++ * on a subchannel other than 0 (M2MF, the 2D objects), a channel method other than NOP (reference, semaphores, notify),
++ * NV4097 back-end / texture semaphore releases and GET_REPORT. ASSUMPTION: NV4097 sits on subchannel 0 (else nothing is
++ * ever reused, visible as reused=0 in the line); a render-target write-back into a range a kept block holds (render to
++ * vertex buffer) is not tracked. Off with LD_VB_DEVICE (patch 2053: the block lives in the device copy). Kept: the last
++ * LD_VGR_WAYS uploads. [vg-reuse] every 60 frames while LD_VG_REUSE is set. */
++extern volatile unsigned g_gcm_walk_pass;   /* cellGcmSys.c (R&C 7144) */
++#define LD_VGR_WAYS 8u
++typedef struct ld_vgr_entry {
++    rsx_vgr_key k; rsx_vg_draw d;
++    u32 off;             /* the block's offset in the vertex ring (g.vb) */
++    u32 epoch, pass;     /* g_vgr_epoch and g_gcm_walk_pass at the upload */
++    const u8* mapped;    /* g.vb_mapped at the upload (frame slot) */
++    u8* shadow; u32 shadow_cap;   /* LD_VG_REUSE=2: host copy of the block */
++    int valid;
++} ld_vgr_entry;
++static struct {
++    int mode, cur_ok; u32 next, n_valid;
++    ld_vgr_entry e[LD_VGR_WAYS];
++    rsx_vgr_key cur;
++    unsigned long long draws, hits, hit_bytes, up_bytes, inval_method, verify_bad, frames;
++} g_vgr = { .mode = -1 };
++static int ld_vgr_mode(void)
++{
++    if (g_vgr.mode < 0) {
++        const char* e = getenv("LD_VG_REUSE");
++        g_vgr.mode = (e && *e >= '1' && *e <= '3' && !e[1]) ? *e - '0' : 0;
++        if (e && *e)
++            fprintf(stderr, "[vg-reuse] LD_VG_REUSE=%s: %s\n", e,
++                    g_vgr.mode == 1 ? "on" : g_vgr.mode == 2 ? "on, verify every reuse" :
++                    g_vgr.mode == 3 ? "count only (never reuses)" : "off (1, 2 or 3)");
++    }
++    return g_vgr.mode;
++}
++static void ld_vgr_forget(void)
++{
++    for (u32 i = 0; i < LD_VGR_WAYS; i++) g_vgr.e[i].valid = 0;
++    g_vgr.n_valid = 0;
++}
++/* A method that may change guest memory or let the guest change it (see above). */
++static inline void ld_vgr_method(u32 method)
++{
++    if (!g_vgr.n_valid) return;
++    const u32 c = method & 0x1FFCu;
++    if (((method >> 13) & 7u) != 0u || (c < 0x0200u && c != 0x0100u) || c == 0x1D70u || c == 0x1D74u || c == 0x1800u) {
++        ld_vgr_forget();
++        g_vgr.inval_method++;
++    }
++}
++/* The kept block this GPU-fetch draw can bind (index), or -1. Mode 3 counts and returns -1. */
++static int ld_vgr_find(void)
++{
++    g_vgr.draws++;
++    g_vgr.cur_ok = 0;
++    if (g.vbd || dc.inl || !dc.n_verts) return -1;
++    rsx_vgr_key_build(&dc.fetch_plan, &dc.vg_d, &g_vgr.cur);
++    g_vgr.cur_ok = 1;
++    if (!g_vgr.n_valid) return -1;
++    for (u32 i = 0; i < LD_VGR_WAYS; i++) {
++        ld_vgr_entry* en = &g_vgr.e[i];
++        if (!en->valid) continue;
++        if (en->epoch != g_vgr_epoch || en->pass != g_gcm_walk_pass || en->mapped != g.vb_mapped) {
++            en->valid = 0; g_vgr.n_valid--; continue;
++        }
++        if (!rsx_vgr_covers(&en->k, &g_vgr.cur)) continue;
++        if (g_vgr.mode == 2 && (!en->shadow || !rsx_vgr_bytes_same(&g_vgr.cur, &en->d, en->shadow))) {
++            if (g_vgr.verify_bad++ < 8)
++                fprintf(stderr, "[vg-reuse] verify: frame %u guest bytes changed since the upload (way %u, block %u B):"
++                                " uploading fresh\n", g_ld_frames, i, en->d.block_bytes);
++            en->valid = 0; g_vgr.n_valid--;
++            return -1;
++        }
++        g_vgr.hits++; g_vgr.hit_bytes += 256u + dc.vg_d.block_bytes;
++        return g_vgr.mode == 3 ? -1 : (int)i;
++    }
++    return -1;
++}
++/* After this draw's own block was written at ring offset off (g_vgr.cur is its key, from ld_vgr_find). */
++static void ld_vgr_store(u32 off)
++{
++    g_vgr.up_bytes += 256u + dc.vg_d.block_bytes;
++    if (!g_vgr.cur_ok || g.vbd || dc.inl) return;
++    g_vgr.cur_ok = 0;
++    ld_vgr_entry* en = &g_vgr.e[g_vgr.next];
++    g_vgr.next = (g_vgr.next + 1u) % LD_VGR_WAYS;
++    if (!en->valid) g_vgr.n_valid++;
++    en->k = g_vgr.cur; en->d = dc.vg_d; en->off = off;
++    en->epoch = g_vgr_epoch; en->pass = g_gcm_walk_pass; en->mapped = g.vb_mapped;
++    en->valid = 1;
++    if (g_vgr.mode == 2) {
++        if (en->shadow_cap < dc.vg_d.block_bytes) {
++            u8* n = (u8*)realloc(en->shadow, dc.vg_d.block_bytes);
++            if (!n) { en->valid = 0; g_vgr.n_valid--; return; }
++            en->shadow = n; en->shadow_cap = dc.vg_d.block_bytes;
++        }
++        rsx_vg_write_block(&dc.vg_d, en->shadow);
++    }
++}
++static void ld_vgr_frame(void)   /* at each flip, from ld_vg_frame */
++{
++    if (g_vgr.mode <= 0) return;
++    if (++g_vgr.frames < 60) return;
++    const double n = (double)g_vgr.frames;
++    fprintf(stderr, "[vg-reuse] frame=%u mode=%d per-frame: gpu-fetch draws=%.1f reused=%.1f (%s) reused-block=%.1fKB"
++                    " uploaded-block=%.1fKB forget-by-method=%.1f verify-bad=%llu\n",
++            g_ld_frames, g_vgr.mode, g_vgr.draws / n, g_vgr.hits / n, g_vgr.mode == 3 ? "would be" : "bound",
++            g_vgr.hit_bytes / n / 1024.0, g_vgr.up_bytes / n / 1024.0, g_vgr.inval_method / n, g_vgr.verify_bad);
++    g_vgr.draws = g_vgr.hits = g_vgr.hit_bytes = g_vgr.up_bytes = g_vgr.inval_method = g_vgr.frames = 0;
++}
++
+ /* R&C patch 7012 (diagnostic, default off): LD_VTX_GPU_VERIFY=1 decodes every GPU-fetch draw on the CPU twice -- through
+  * the shared decode in rsx_vtx_gpu.h compiled as C over the block the walker uploads, and through the CPU fetch
+  * (rsx_vertex_fetch_many) -- and logs the first draws whose floats differ (`[vtx-gpu-verify]`). The host test
+@@ -12094,6 +12213,7 @@ static void ld_vg_verify(const rsx_vertex_layout_plan* layout)
+ 
+ static void ld_vg_frame(void)   /* at each flip */
+ {
++    ld_vgr_frame();   /* R&C patch 7144 */
+     if (g_vg.on <= 0) return;
+     if (++g_vg.frames < 60) return;
+     const double n = (double)g_vg.frames;
+@@ -13815,7 +13935,7 @@ static int ld_movie_composite_ui_enabled(void)
+ 
+ static void ld_movie_reset_rings(void)
+ {
+-    g.vb_used = 0;
++    g.vb_used = 0; g_vgr_epoch++;   /* R&C 7144 */
+     g.ib_used = 0;
+     g.cb_used = 0;
+     g.ps_cb_used = 0;
+@@ -16633,9 +16753,11 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     const void* vertex_data = vc_hit ? (const void*)vc_hit->data : ld_vertex_compact_payload()
+         ? (const void*)dc.compact_verts : (const void*)dc.verts;
+     const u64 draw_payload_bytes = (u64)uploaded_vertices * vertex_stride;
++    /* R&C patch 7144: a kept block that serves this draw (LD_VG_REUSE); then no block of its own goes into the ring */
++    int vgr_way = (dc.vg && ld_vgr_mode()) ? ld_vgr_find() : -1;
+     /* patch 2076: the draw's block follows the payload at the next 256-byte offset of the ring (the ring offset
+      * stays 4-aligned: payload 4 n, padding <= 252, block a multiple of 16; 256 + block bounds it) */
+-    const u64 draw_vb_bytes = draw_payload_bytes + (dc.vg ? 256u + (u64)dc.vg_d.block_bytes : 0u);
++    u64 draw_vb_bytes = draw_payload_bytes + (dc.vg && vgr_way < 0 ? 256u + (u64)dc.vg_d.block_bytes : 0u);
+     const u64 draw_ib_bytes = indexed ? (u64)n_tri * sizeof(u32) : 0;
+     const u64 vb_capacity = VERT_BUFFER_SIZE;
+     if (draw_vb_bytes > vb_capacity || draw_ib_bytes > INDEX_BUFFER_SIZE) {
+@@ -16656,7 +16778,17 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+          * safe to submit/wait and reuse every transient draw ring here.
+          */
+         ld_flush(LD_FLUSH_VERTEX_RING);
+-        g.vb_used = 0;
++        g.vb_used = 0; g_vgr_epoch++;   /* R&C 7144 */
++        if (vgr_way >= 0) {   /* R&C 7144: the kept block went with the ring lap: upload this draw's own */
++            vgr_way = -1;
++            draw_vb_bytes = draw_payload_bytes + 256u + (u64)dc.vg_d.block_bytes;
++            if (draw_vb_bytes > vb_capacity) {
++                g_ld_current_pso.valid = 0;
++                live_draw_csv_emit(prim, n_tri, "drop_vbring_oversize");
++                g_ld_stats.group_drop_ring++;
++                return;
++            }
++        }
+         g.ib_used = 0;
+         g.cb_used = 0;
+         g.ps_cb_used = 0;
+@@ -16674,9 +16806,15 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             (size_t)draw_payload_bytes);
+     VDP_ADD(VDP_RING, rg_t0);
+     u32 vg_block_off = 0;   /* patch 2076: from g.vb_used */
+-    if (dc.vg) {
++    u8* vg_block_host = NULL;   /* R&C 7144: the bound block's bytes (this draw's own or a kept one) */
++    u32 vgr_store_off = 0xFFFFFFFFu;   /* R&C 7144: kept only once the draw commits its ring bytes (below) */
++    if (dc.vg && vgr_way >= 0) {   /* R&C 7144: bind the kept block (vg_block_va below) */
++        vg_block_host = g.vb_mapped + g_vgr.e[vgr_way].off;
++    } else if (dc.vg) {
+         vg_block_off = (u32)((((u64)g.vb_used + draw_payload_bytes + 255u) & ~(u64)255u) - g.vb_used);
+-        rsx_vg_write_block(&dc.vg_d, g.vb_mapped + g.vb_used + vg_block_off);
++        vg_block_host = g.vb_mapped + g.vb_used + vg_block_off;
++        rsx_vg_write_block(&dc.vg_d, vg_block_host);
++        if (g_vgr.mode > 0) vgr_store_off = g.vb_used + vg_block_off;   /* R&C 7144 */
+     }
+     if (vd_hit) {
+         /* patch 2092: bound below */
+@@ -17759,7 +17897,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                                                                          : g.vb;   /* 2053; R&C 7013 */
+     vbv.BufferLocation = vd_hit ? g_vd.va + vc_hit->dev_off   /* patch 2092 */
+                                 : vb_src->lpVtbl->GetGPUVirtualAddress(vb_src) + g.vb_used;
+-    const D3D12_GPU_VIRTUAL_ADDRESS vg_block_va = vbv.BufferLocation + vg_block_off;   /* R&C 7013: the ring, always */
++    const D3D12_GPU_VIRTUAL_ADDRESS vg_block_va = vgr_way >= 0   /* R&C 7144: a kept block lives in g.vb (no LD_VB_DEVICE) */
++        ? g.vb->lpVtbl->GetGPUVirtualAddress(g.vb) + g_vgr.e[vgr_way].off
++        : vbv.BufferLocation + vg_block_off;   /* R&C 7013: the ring, always */
+     vbv.StrideInBytes = vertex_stride;
+     vbv.SizeInBytes = (u32)draw_payload_bytes;   /* patch 2076: the block after it is not vertex data */
+     if (dc.vg_direct) {   /* R&C patch 7013: element = index + BaseVertexLocation (= base index) via the identity table */
+@@ -17818,7 +17958,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         ld_glow_gpu_draw(slots[0], smp_slots[0], table);
+         if (ld_glow_tc_active())
+             ld_glow_tc_draw(prim, indexed, n_tri, target, smp_slots[0], &sf, &vp, &dvp, &sc,
+-                            vp_layout, glow_tc_cb, dc.vg ? g.vb_mapped + g.vb_used + vg_block_off : NULL);
++                            vp_layout, glow_tc_cb, dc.vg ? vg_block_host : NULL);
+     }
+     if (oq_pred < 0) {
+         /* conditional render: the report says 0 samples, the RSX skips the draw */
+@@ -17949,6 +18089,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     g.vb_used += (u32)draw_vb_bytes;
+     g.ib_used += (u32)draw_ib_bytes;
+     }
++    if (vgr_store_off != 0xFFFFFFFFu && !vd_hit) ld_vgr_store(vgr_store_off);   /* R&C 7144: the block is in the ring for good */
+     ld_profile_note_ring_highwater();
+ }
+ 
+@@ -19440,6 +19581,7 @@ void rsx_live_draw_set_display_buffer(
+ 
+ void rsx_live_draw_method(u32 method, u32 arg)
+ {
++    ld_vgr_method(method);   /* R&C patch 7144: forget kept GPU-fetch blocks at guest-visible writes */
+     /* Bounded ingress trace for the a010 live-vs-capture comparison.  Keep the
+      * raw method (including its FIFO subchannel bits) visible: if an SPU-built
+      * command list binds NV4097 on a different subchannel, feeding the raw
+@@ -22299,7 +22441,7 @@ static void ld_present_body(u32 buffer_id)
+ #endif
+ 
+     /* new frame: reset per-frame ring cursors */
+-    g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0;
++    g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; g_vgr_epoch++;   /* R&C 7144 */
+     g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */ g.smp_ring_used = 0;
+ #if !defined(YZ_PERF_CLEAN)
+     g_ld_frame_vertex_constant_ring_recycles = 0;
+diff --git a/libs/video/rsx_vg_reuse.h b/libs/video/rsx_vg_reuse.h
+new file mode 100644
+index 00000000..a9791c46
+--- /dev/null
++++ b/libs/video/rsx_vg_reuse.h
+@@ -0,0 +1,82 @@
++/*
++ * R&C patch 7144: reuse of an uploaded GPU-fetch vertex block (LD_VG_REUSE, default off; KZ3 patch 2076's blocks).
++ *
++ * A GPU-fetch draw uploads a block: the 512-byte attribute table and the raw guest bytes of every attribute's element
++ * range [stable_first, stable_last] (rsx_vtx_gpu.h). Many draws in a row read the same vertex arrays (same guest
++ * pointers, strides and formats) and differ only in constants or index ranges. Such a draw can bind the block an
++ * earlier draw uploaded instead of uploading its own, when for every attribute row:
++ *   - the format (type | n << 4) and the default float4 are equal (bit for bit), and for an enabled row
++ *   - the stride and the host address of element 0 (stable_base - stable_first * stride) are equal, and
++ *   - the new element range lies inside the uploaded one.
++ * Proof: the uploaded row's base maps element e of that attribute to the block offset of host address
++ * ptr0 + e * stride for every e of the uploaded range (rsx_vg_plan: base = span dst - span src + ptr0), and its lim is
++ * the uploaded range's last element. Every element the new draw reads lies in its own range, hence in the uploaded
++ * one: the clamp never fires and the bytes read are the bytes a fresh block would hold, as long as the guest bytes did
++ * not change since the upload. That last condition is the caller's (live draw: the block's ring lap, no walker pass
++ * boundary, no guest-visible write method in between; LD_VG_REUSE=2 also compares the guest bytes on every reuse).
++ * Host test: port/rc/tests/run_vg_reuse_test.sh (decodes every reference through both blocks, bit for bit).
++ */
++#ifndef PS3RECOMP_RSX_VG_REUSE_H
++#define PS3RECOMP_RSX_VG_REUSE_H
++
++#include "rsx_vtx_gpu.h"
++
++typedef struct rsx_vgr_attr {
++    uintptr_t ptr0;      /* host address of element 0 (may lie outside guest memory; only compared) */
++    u32 first, last;     /* element range of the block (enabled rows) */
++    u32 stride, fmt;     /* fmt as the table row: 0 = the row's default */
++    u32 elem_size;       /* bytes of one element (for the verify compare) */
++    float dflt[4];
++} rsx_vgr_attr;
++typedef struct rsx_vgr_key { rsx_vgr_attr a[RSX_DSP_NUM_VERTEX_ATTR]; } rsx_vgr_key;
++
++/* The key of a draw whose plan p gave RSX_VG_OK with table d (rsx_vg_plan). */
++static inline void rsx_vgr_key_build(const rsx_vertex_fetch_plan* p, const rsx_vg_draw* d, rsx_vgr_key* k)
++{
++    memset(k, 0, sizeof *k);
++    for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++) {
++        const rsx_vg_attr* t = &d->table[a];
++        rsx_vgr_attr* o = &k->a[a];
++        o->fmt = t->fmt;
++        memcpy(o->dflt, t->dflt, sizeof o->dflt);
++        if (!t->fmt) continue;
++        const rsx_vertex_fetch_attr* f = &p->attr[a];
++        o->stride = f->stride;
++        o->first = f->stable_first;
++        o->last = f->stable_last;
++        o->elem_size = f->elem_size;
++        o->ptr0 = (uintptr_t)f->stable_base - (uintptr_t)f->stable_first * (uintptr_t)f->stride;
++    }
++}
++
++/* 1 when the block uploaded for `up` decodes every element of `cur` as a fresh block of `cur` would (same guest
++ * bytes assumed). */
++static inline int rsx_vgr_covers(const rsx_vgr_key* up, const rsx_vgr_key* cur)
++{
++    for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++) {
++        const rsx_vgr_attr* u = &up->a[a];
++        const rsx_vgr_attr* c = &cur->a[a];
++        if (u->fmt != c->fmt || memcmp(u->dflt, c->dflt, sizeof u->dflt)) return 0;
++        if (!c->fmt) continue;
++        if (u->stride != c->stride || u->ptr0 != c->ptr0 || u->elem_size != c->elem_size) return 0;
++        if (c->first < u->first || c->last > u->last) return 0;
++    }
++    return 1;
++}
++
++/* LD_VG_REUSE=2: 1 when the guest bytes of `cur`'s ranges still equal what the uploaded block holds. `blk` is a host
++ * copy of the uploaded block (table at 0) and `up_d` its table. */
++static inline int rsx_vgr_bytes_same(const rsx_vgr_key* cur, const rsx_vg_draw* up_d, const u8* blk)
++{
++    for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++) {
++        const rsx_vgr_attr* c = &cur->a[a];
++        if (!c->fmt) continue;
++        const u64 n = (u64)(c->last - c->first) * c->stride + c->elem_size;
++        const u8* src = (const u8*)(c->ptr0 + (uintptr_t)c->first * (uintptr_t)c->stride);
++        const u32 at = up_d->table[a].base + c->first * c->stride;   /* u32 arithmetic, as the shader */
++        if (memcmp(blk + at, src, (size_t)n)) return 0;
++    }
++    return 1;
++}
++
++#endif /* PS3RECOMP_RSX_VG_REUSE_H */

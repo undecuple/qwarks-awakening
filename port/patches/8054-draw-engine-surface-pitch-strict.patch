@@ -1,0 +1,130 @@
+R&C patch 8054 (2026-12-07): the draw engine binds a colour surface for a linear texture only at the texture's pitch.
+
+Problem: sink_bind_textures takes the colour surface at a texture's base offset (location + offset only) and samples
+its host image. A linear (LN) texture names its own row pitch; a surface of another guest pitch at that offset lays
+the bytes out in other rows, so binding its image squeezes the whole surface into the texture's coordinates. A4O
+location 4 (Octonok Cay): the post-fx pool at 0x01AC8180 holds the 2016x2016 shadow-pass surface (pitch 4032) and is
+read as 256x176 R5G6B5 pitch 512 and 480x352 A8R8G8B8 pitch 1920 (7129's run 2026-11-25 on D3D12). The engine keeps
+one surface per offset (eng_surface_get replaces it in place), so the stale-larger-surface case is rarer than in live
+draw, but a texture of another pitch at a surface's offset still got the surface.
+Change: for a linear texture with a non-zero pitch, a surface whose guest pitch is known and differs is skipped
+(rsx_surf_pitch.h); the texture then reads the guest bytes, as any texture with no surface at its offset does. Before
+that read, a skipped RGBA8 surface that is not a target of this draw is stored to guest memory when it has unstored
+draws (eng_surface_to_guest, the same store the RGBA8-reinterpreting read already makes), so the bytes are its newest
+content; other formats and a bound target read the guest bytes as they are. The skipped surface still counts against
+a zeta at the same address (rsx_zeta_read_takes_depth). Swizzled textures and unknown (0) pitches keep the old match.
+Log: "[rsx engine] surf-pitch: on|off" once, then the first 16 skips with both sizes and pitches.
+Default: on. PS3RECOMP_ENG_SURF_PITCH_STRICT=0 = old match (A/B).
+ASSUMPTION (as 7129): a surface pitch of 0 (unknown) stays a candidate.
+Not ported: 7129's second half (ld_colour_window sub-rectangle checks): the engine has no colour window yet (7005 is
+missing, vulkan-families.md).
+Mirrors: R&C 7129 (D3D12 live draw). RPCS3's surface store (only pitch-compatible surfaces serve a texture) read on
+GitHub, no code copied.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_surf_pitch.c: the A4O cases and the full truth table).
+Not run in a game.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -21,6 +21,7 @@
+ #ifdef __linux__
+ #include "rsx_zeta_rules.h"   /* patch 8022 */
+ #endif
+ #include "rsx_tex_1d.h"       /* R&C patch 8053: outside the guard, Windows builds the engine too */
++#include "rsx_surf_pitch.h"   /* R&C patch 8054 */
+ 
+ #include <stdio.h>
+@@ -3020,6 +3021,19 @@
+     return ENG_INVALID;
+ }
+ 
++/* R&C patch 8054: PS3RECOMP_ENG_SURF_PITCH_STRICT=0 (read once) binds a colour
++ * surface at a linear texture's base offset whatever its pitch (the old match). */
++static int eng_surf_pitch_strict(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_SURF_PITCH_STRICT");
++        on = !(e && *e && atoi(e) == 0);
++        fprintf(stderr, "[rsx engine] surf-pitch: %s (PS3RECOMP_ENG_SURF_PITCH_STRICT)\n", on ? "on" : "off");
++    }
++    return on;
++}
++
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+ #ifdef __linux__
+                               u32 current_zslot, int self_snap_ok, u32 tex_used,
+@@ -3054,10 +3068,24 @@
+         const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
+                                base_fmt == RSX_TEX_FMT_DXT23 ||
+                                base_fmt == RSX_TEX_FMT_DXT45;
++        int pitch_skip = -1;   /* R&C patch 8054: the surface at this offset, of another pitch */
+         for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
+             if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
+                 g.surfaces[i].offset != t.offset)
+                 continue;
++            /* R&C patch 8054 (7129): a linear texture whose pitch differs from
++             * the surface's known guest pitch reads the bytes, not the host
++             * image (rsx_surf_pitch.h). */
++            if (eng_surf_pitch_strict() &&
++                rsx_surface_pitch_mismatch(t.format, t.pitch, g.surfaces[i].pitch)) {
++                static u32 logs;
++                if (PS3_LOG_FIRST(logs, 16))
++                    fprintf(stderr, "[rsx engine] surf-pitch: texture %u:0x%08X %ux%u pitch %u skips"
++                            " surface %u %ux%u pitch %u\n", t.location, t.offset, t.width, t.height,
++                            t.pitch, i, g.surfaces[i].w, g.surfaces[i].h, g.surfaces[i].pitch);
++                pitch_skip = (int)i;
++                continue;
++            }
+             surface_at = (int)i;
+             g.surfaces[i].last_use = g.frames;
+             /* A current attachment requires an ordered immutable copy; it
+@@ -3067,6 +3095,9 @@
+             sampled = (int)i;
+             break;
+         }
++        /* R&C patch 8054: the skipped surface still wrote these bytes, so it
++         * still counts against a zeta at the same address. */
++        if (surface_at < 0 && pitch_skip >= 0) surface_at = pitch_skip;
+         /* The depth at this address, when it was written after any colour
+          * there: a depth-only pass names its zeta as a colour target too. */
+         int zsrc = -1;
+@@ -3169,6 +3200,15 @@
+                 }
+             if (textures[u]) continue;
+         }
++        /* R&C patch 8054: the texture reads the bytes a surface of another
++         * pitch left there; store its newest content first, as the RGBA8
++         * reinterpreting read above does (RGBA8 only; a bound target is left
++         * to the guest bytes, since storing it would split its pass). */
++        if (pitch_skip >= 0 && zsrc < 0) {
++            int bound = 0;
++            for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == (u32)pitch_skip) bound = 1;
++            if (!bound) (void)eng_surface_to_guest((u32)pitch_skip);
++        }
+         textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                        t.width, t.height, t.mipmaps, t.pitch,
+                                        (int)t.cubemap, t.remap & 0xFFFFu,
+--- /dev/null
++++ b/libs/video/rsx_surf_pitch.h
+@@ -0,0 +1,21 @@
++/* R&C patch 8054: pitch-strict colour-surface lookup for texture binds (the draw engine's side of 7129).
++ *
++ * A linear (LN) texture names its own row pitch; a colour surface at the same base offset whose guest pitch is known
++ * and differs lays the same bytes out in other rows, so the host image cannot stand in for the texture: sampling it
++ * squeezes the whole surface into the texture's coordinates. Such a surface is not the texture's source; the bytes
++ * are (RPCS3's surface store serves a texture only from pitch-compatible surfaces; read, no code copied).
++ * A swizzled texture has no row pitch to compare, and a pitch of 0 (unknown) on either side keeps the old match.
++ * Pure function so a host test can check it. */
++#ifndef RSX_SURF_PITCH_H
++#define RSX_SURF_PITCH_H
++
++#include <stdint.h>
++
++/* 1 when a colour surface of guest pitch `surface_pitch` at the texture's base offset must not serve a texture of
++ * SET_TEXTURE_FORMAT byte `tex_format` (LN = 0x20) and pitch `tex_pitch`. */
++static inline int rsx_surface_pitch_mismatch(uint32_t tex_format, uint32_t tex_pitch, uint32_t surface_pitch)
++{
++    return (tex_format & 0x20u) && tex_pitch && surface_pitch && tex_pitch != surface_pitch;
++}
++
++#endif

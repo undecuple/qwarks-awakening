@@ -3,6 +3,27 @@
 All notable user-facing changes, newest first, in the style of [Keep a Changelog](https://keepachangelog.com/). The
 project is early work, not playable yet: see [RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
 
+## [Unreleased]
+
+### [Launcher]
+- A folder holding the contents of a disc's `PS3_GAME` folder (`PARAM.SFO`, `USRDIR`, ...) is accepted as the game files
+  under any folder name, not only when it is called `PS3_GAME`. Before, such a folder named for example after the game
+  was taken for an update ("The disc you chose is an update, not a game") or not found at all
+  ([#58](https://github.com/undecuple/qwarks-awakening/issues/58)). Updates are recognised as before.
+- A scan no longer leaves out an ISO it cannot read without a word: the Library page lists each skipped image with the
+  reason (cannot be opened, not a readable disc image, no `PS3_GAME/PARAM.SFO`, still encrypted). Choosing such an
+  image by hand also says why.
+- The texts for the Collection's games name each game's own program, `RC1.ppu.elf`, `RC2.ppu.elf` and `RC3.ppu.elf`,
+  instead of `EBOOT.elf` (the Add drawer, the game details, the Files page and the program checks).
+
+### [All games]
+- When a game cannot load its program it now says why: the file cannot be opened (with its path), it is still
+  encrypted, or it is not a PS3 game program. Before, every cause showed "could not load the game program (the build
+  may be incomplete: see the log)" ([#59](https://github.com/undecuple/qwarks-awakening/issues/59)).
+- Started without the launcher, a game finds its files next to a program in `<folder>/USRDIR/` as well as in
+  `<folder>/PS3_GAME/USRDIR/`; from anywhere else it uses the program's own folder and writes a warning to its log.
+  Checked with host tests only; not yet confirmed in a game run.
+
 ## [0.4.2] - 2026-12-02 (early-work release)
 
 Summary: *All 4 One* runs faster and draws its fourth location without ghost frames, scripted runs from saves reach its first eight locations, and the games move to ps3recomp 0.19.0; the launcher handles the Collection's discs and follows your desktop's scale.

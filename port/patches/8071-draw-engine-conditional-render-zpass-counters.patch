@@ -1,0 +1,880 @@
+R&C patch 8071 (2026-12-07): ZPASS sample counters and conditional rendering (NV4097 SET_RENDER_ENABLE mode 2) in the
+draw engine, with occlusion queries and VK_EXT_conditional_rendering in the Vulkan backend (KZ2 patch 8004, carried).
+
+Problem: the draw engine (rsx_draw_engine.c, the native Linux path) had no report handling: SET_ZPASS_PIXEL_COUNT_ENABLE
+(0x17CC), CLEAR_REPORT_VALUE (0x17C8) and GET_REPORT (0x1800) reached rsx_dispatch's report sink (KZ3 2025's hunk,
+already in the tree) but only rsx_live_draw.c set it, and every draw under SET_RENDER_ENABLE (2 << 24) | offset ran.
+A title that tests a proxy per light, shadow cascade or object and draws it only when the proxy was seen drew
+everything, and the Vulkan backend had no query pool (docs/in-progress/vulkan-families.md row 2025).
+Change (KZ2 8004's design, see its header in the kz2-vulkan branch; summary):
+1. libs/video/rsx_zpass_report.h (new, pure C): report slots keyed by offset (NEVER: no counted draw since the clear,
+   so 0; COUNTER: a host counter's total; ALWAYS: unknown), the running count since a clear as a chain of counters,
+   and the decision per draw: draw, skip, or let the GPU decide.
+2. rsx_draw_engine.h: four optional backend members, all or none, OUTSIDE the __linux__ block (Windows builds the
+   engine too): zpass_begin(prev), zpass_end, zpass_result (never waits) and set_render_condition.
+3. rsx_draw_engine.c: sink.report feeds the bookkeeping; a draw whose report is known to be 0 is dropped at the top
+   of sink_end before any fetch; right before the backend draws, a counter is opened when samples are counted and
+   the draw's condition handed over. Log every 256 presents: "[rsx engine] cond-render: ... unseen=".
+4. rsx_vulkan_backend.c: a counter is a run of occlusion queries (2048 per command buffer), one segment per command
+   buffer, begun outside the draw's render pass; every submission is waited on, so segments are read right there
+   (vkGetQueryPoolResults without WAIT) and folded into their counters. A draw whose condition is one segment still
+   in the open command buffer (VK_DRAW_BATCH=1) runs under VK_EXT_conditional_rendering (the query copied into a
+   predicate word on the GPU); a known count is decided on the CPU; anything else is drawn. occlusionQueryPrecise
+   is enabled where offered. The extension is taken only with 8060's instance VK_KHR_get_physical_device_properties2
+   (s_vk.inst_props2, KZ2 8014's rule; R&C 8070 carried the same hunk and was dropped, folded into 8060); it is
+   appended to 8060's run-time device extension list and its feature struct chained behind 8060's. Log: "[RSX vulkan] zpass: ... lost-to-dropped-draws=".
+R&C additions to KZ2 8004:
+ - On only with a backend that has all four zpass members. A backend without them (Metal today) keeps the walker's
+   0xFFFF for every report and runs every conditional draw exactly as before (cellGcmSys.c GET_REPORT unchanged
+   here; 8072 adds the engine's values behind the same gate). KZ2 8004 left the bookkeeping on there, so a
+   no-query backend could skip a draw whose report had no counted draw since the clear.
+ - A counted draw the host drops (sink_end's early returns: no pipeline, no target, fetch failure; or the backend's:
+   format or target mismatch, descriptor failure) would leave the count short and could turn a visible object into
+   a 0 the title culls by (the ToD flicker class, R&C 7017). Now the engine makes the count since the clear unknown
+   (rsx_zr_unseen: "visible" until the next CLEAR_REPORT_VALUE) and the backend marks the open counter lost. A draw
+   the condition itself dropped is not one (the RSX skips it too).
+Default: on with the Vulkan backend. PS3RECOMP_ENG_COND_RENDER=0: off (no counting, every draw runs, the walker's
+value). PS3RECOMP_VK_COND_RENDER=0: the extension stays off (CPU decisions only).
+ASSUMPTION: the engine renders at the guest's sample grid, so a host count equals the RSX's (as KZ3 2027).
+Mirrors: KZ2 patch 8004 (kz2-vulkan branch, Project Helghast port, round V4-b), from KZ3 patch 2025 (D3D12 live draw,
+undecuple, MIT). Behaviour follows RPCS3 (GPL-2.0), its ZPASS report and conditional rendering handling; read, not
+copied. KZ2 2173 (chunk segments) is not needed: this backend has no frames in flight.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_zpass_cond.c: NEVER/known-0/known-50 chain/pending/
+lost/no-count backend/unseen rule; a mutation of the unseen rule fails it). The engine part builds in
+test_engp_stencil_back.c's engine link. The query and predicate recording is read in code only. Not run in a game
+(GPU held by KZ3 until 2026-12-08 23:56); first to check: ToD (about 290 ZPASS reports per frame, CPU culling) and
+the character-flicker case on lavapipe.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -26,6 +26,7 @@
+ #include "rsx_sampler_filter.h" /* R&C patch 8056 */
+ #include "rsx_border_color.h"  /* R&C patch 8060 */
+ #include "rsx_colour_window.h" /* R&C patch 8061 */
++#include "rsx_zpass_report.h"  /* R&C patch 8071 (KZ2 8004): outside the guard, every platform builds this */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -3814,10 +3815,110 @@
+                 what, rc[0], rc[1], rc[2], rc[3], w, h);
+ }
+ 
++/* ---- ZPASS reports and conditional rendering (R&C patch 8071) -----------
++ *
++ * Carried from KZ2 patch 8004 (kz2-vulkan; D3D12 reference KZ3 patch 2025).
++ * The report bookkeeping is rsx_zpass_report.h's; the samples are counted
++ * by the backend (zpass_begin and friends). A draw under SET_RENDER_ENABLE
++ * mode 2 whose report is known to be 0 is dropped here, before anything is
++ * fetched; one whose count is still on the GPU goes to the backend with the
++ * counter as its condition. On only with a backend that counts (all four
++ * zpass members): a backend without them (Metal today, no queries) keeps the
++ * walker's "visible" for every report and runs every draw, exactly as
++ * before. PS3RECOMP_ENG_COND_RENDER=0 turns it off on any backend: every
++ * draw runs and no samples are counted (the log still counts GET_REPORTs
++ * and conditional draws, as "unconditional"). */
++static rsx_zr_state s_zr;
++static int s_zr_on = -1;
++static int s_zr_draw;      /* this sink_end passed the condition with samples counted */
++
++static int eng_zr_on(void)
++{
++    if (s_zr_on < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_COND_RENDER");
++        const int be_counts = g.be && g.be->zpass_begin && g.be->zpass_end &&
++                              g.be->zpass_result && g.be->set_render_condition;
++        s_zr_on = !(e && e[0] == '0') && be_counts;
++        fprintf(stderr, "[rsx engine] conditional rendering %s\n",
++                s_zr_on ? "on" : (be_counts ? "off (PS3RECOMP_ENG_COND_RENDER=0)"
++                                            : "off (the backend counts no samples: reports stay \"visible\")"));
++    }
++    return s_zr_on;
++}
++
++static int eng_zr_result(void* user, u32 counter, u64* samples)
++{
++    (void)user;
++    if (!g.be->zpass_result) return -1;
++    return g.be->zpass_result(g.be->user, counter, samples);
++}
++
++/* CLEAR_REPORT_VALUE, SET_ZPASS_PIXEL_COUNT_ENABLE, GET_REPORT in FIFO order. */
++static void sink_report(void* user, const rsx_dispatch* r, u32 method, u32 arg)
++{
++    (void)user; (void)r;
++    if (!g.ready) return;
++    if (!eng_zr_on()) { if (method == RSX_ZR_M_GET_REPORT) s_zr.n_reports++; return; }   /* counted for the log */
++    const u32 close = rsx_zr_method(&s_zr, method, arg);
++    if (close) g.be->zpass_end(g.be->user, close);
++}
++
++/* At the top of a draw: RSX_ZR_SKIP drops it. */
++static int eng_zr_condition(u32* counter)
++{
++    *counter = 0;
++    if (!eng_zr_on()) {   /* off: every draw runs; a conditional one is counted for the log */
++        if ((rsx_dsp_reg(&g.rsx, RSX_ZR_M_RENDER_ENABLE) >> 24) == 2u) s_zr.n_always++;
++        return RSX_ZR_DRAW;
++    }
++    return rsx_zr_condition(&s_zr, rsx_dsp_reg(&g.rsx, RSX_ZR_M_RENDER_ENABLE),
++                            eng_zr_result, NULL, counter);
++}
++
++/* Right before the backend draws: open a counter if samples are counted,
++ * and hand over the draw's condition (0: none). */
++static void eng_zr_before_draw(u32 counter)
++{
++    s_zr_draw = 0;   /* reached the backend */
++    if (!eng_zr_on()) return;
++    u32 prev = 0;
++    if (rsx_zr_needs_counter(&s_zr, &prev))
++        rsx_zr_opened(&s_zr, g.be->zpass_begin(g.be->user, prev));
++    g.be->set_render_condition(g.be->user, counter);
++}
++
++void rsx_draw_engine_debug_cond_stats(u64 out[8])
++{
++    out[0] = s_zr.n_reports; out[1] = s_zr.n_counters; out[2] = s_zr.n_skip_never;
++    out[3] = s_zr.n_skip_zero; out[4] = s_zr.n_drawn_visible; out[5] = s_zr.n_gpu;
++    out[6] = s_zr.n_always; out[7] = s_zr.n_unseen;
++}
++
++static void sink_end_draw(void* user, const rsx_dispatch* r);
++
++/* R&C patch 8071: a draw that passed its condition while samples are counted
++ * and was then dropped before the backend (any early return of
++ * sink_end_draw) makes the count since the clear unknown (rsx_zr_unseen):
++ * its report reads "visible", never a count short of the dropped draw. */
+ static void sink_end(void* user, const rsx_dispatch* r)
+ {
++    s_zr_draw = 0;
++    sink_end_draw(user, r);
++    if (s_zr_draw) {
++        s_zr_draw = 0;
++        const u32 close = rsx_zr_unseen(&s_zr);
++        if (close) g.be->zpass_end(g.be->user, close);
++    }
++}
++
++static void sink_end_draw(void* user, const rsx_dispatch* r)
++{
+     (void)user; (void)r;
+     if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
++    /* SET_RENDER_ENABLE: the RSX skips a draw whose report is 0. */
++    u32 zr_counter = 0;
++    if (eng_zr_condition(&zr_counter) == RSX_ZR_SKIP) return;
++    s_zr_draw = s_zr_on == 1 && s_zr.counting;
+     eng_arena_reset();
+     /* Mixed geometry sources have no defined concatenation here. Reject the
+      * whole group instead of drawing partial/misordered geometry. */
+@@ -4046,6 +4147,7 @@
+     }
+ 
+     const u32 uploaded = indexed ? dc.n_verts : n_draw;
++    eng_zr_before_draw(zr_counter);   /* R&C patch 8071 */
+     g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
+                indexed ? g.indices : NULL, indexed ? n_draw : 0);
+ #ifdef __linux__
+@@ -4214,6 +4316,14 @@
+     g.last_present_surface = target;
+     g.be->present(g.be->user, g.surfaces[target].handle);
+     g.frames++;
++    if ((g.frames & 255u) == 0 && s_zr.n_reports) {   /* R&C patch 8071 */
++        u64 c[8]; rsx_draw_engine_debug_cond_stats(c);
++        fprintf(stderr, "[rsx engine] cond-render: frames=%u reports=%llu counters=%llu skipped-never=%llu "
++                "skipped-zero=%llu drawn-visible=%llu gpu=%llu unconditional=%llu unseen=%llu\n", g.frames,
++                (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
++                (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5],
++                (unsigned long long)c[6], (unsigned long long)c[7]);
++    }
+     g.last_guest_draws = g.guest_draws;
+     g.guest_draws = 0;
+ }
+@@ -4286,7 +4396,9 @@
+     sink.inline_array     = sink_inline_array;
+     sink.immediate_vertex = sink_immediate_vertex;
+     sink.flip             = sink_flip;
++    sink.report           = sink_report;   /* R&C patch 8071 */
+     rsx_dispatch_init(&g.rsx, &sink);
++    rsx_zr_reset(&s_zr);   /* R&C patch 8071 */
+     g.ready = 1;
+     /* Display buffers the title registered before the backend came up. */
+     cellGcm_replay_display_buffers_to_engine();
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -340,6 +340,26 @@
+     /* Dynamic NV4097 blend constants for the next draw. */
+     void (*set_blend_color)(void* user, rsx_be_format fmt, u32 color, u32 color2);
+ #endif
++
++    /* R&C patch 8071 (KZ2 patch 8004). Optional, all four or none: ZPASS
++     * sample counters and conditional rendering (rsx_zpass_report.h).
++     * zpass_begin opens a counter: the samples that pass the depth and
++     * stencil tests in every draw from now until zpass_end count into it,
++     * and its total includes the total of `prev` (0: nothing), so one
++     * running count can be cut by several GET_REPORTs. 0 means the backend
++     * cannot count now. zpass_result never waits: 1 when the total is known
++     * (*samples set), 0 while some of it is still on the GPU, -1 when it is
++     * lost for good (the counter was recycled, or a draw counted into it
++     * never reached the GPU). set_render_condition makes the following
++     * draws run only when the counter's total is not 0 (decided on the GPU
++     * when the backend can, else drawn), 0 makes them unconditional again.
++     * Left NULL (outside __linux__ on purpose: every platform builds the
++     * engine), reports keep the walker's "visible" and every draw runs, as
++     * before. */
++    u32  (*zpass_begin)(void* user, u32 prev);
++    void (*zpass_end)(void* user, u32 counter);
++    int  (*zpass_result)(void* user, u32 counter, u64* samples);
++    void (*set_render_condition)(void* user, u32 counter);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+@@ -431,6 +451,14 @@
+  * 8-bit-per-channel one. */
+ u32  rsx_draw_engine_readback_center(void);
+ 
++/* R&C patch 8071: conditional rendering counters since init: GET_REPORTs,
++ * counters opened, draws skipped because no draw was counted since the
++ * clear, skipped because the counted total was 0, drawn because it was not,
++ * handed to the backend to decide on the GPU, drawn because the report is
++ * unknown to the host, counted draws that never reached the backend (their
++ * report becomes unknown). */
++void rsx_draw_engine_debug_cond_stats(u64 out[8]);
++
+ /* ---- pieces the engine exposes for its own tests ------------------------ */
+ /*
+  * These are the neutral parts the unit tests in libs/video/tests exercise
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -106,7 +106,9 @@
+     X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) X(vkCmdSetBlendConstants) \
+     X(vkCmdSetDepthBias) /* R&C patch 8052 */ \
+     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
+-    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage)
++    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage) \
++    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) \
++    X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkGetQueryPoolResults) X(vkCmdCopyQueryPoolResults)
+ /* Window-system entry points, loaded only when a window was requested, so a
+  * headless run never depends on a driver that can present. */
+ #define VK_WSI_INSTANCE_FNS(X) \
+@@ -467,6 +469,11 @@
+  * results flushes them first, so everything else keeps the invariant that
+  * all earlier work has completed. */
+ static u32 s_eb_pending;
++static void vk_zp_before_end(void);   /* ZPASS segments (see vk_eng_zpass_begin) */
++static void vk_zp_after_wait(void);
++static void vk_zp_discard(void);
++static void vk_zp_release(void);
++static void vk_zp_log(void);
+ static void vk_eng_flush(void);
+ static int vk_eb_active(void);       /* batching decided on and on */
+ static u32 vk_eb_max(void);
+@@ -602,6 +609,7 @@
+ static int vk_begin(void)
+ {
+     if (s_eb_pending) vk_eng_flush();
++    vk_zp_discard();   /* nothing of an unsubmitted buffer survives the reset */
+     VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
+     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+@@ -615,12 +623,14 @@
+ 
+ static int vk_submit_and_wait(void)
+ {
++    vk_zp_before_end();
+     VK_CHECK(pvkEndCommandBuffer(s_vk.cmd), "vkEndCommandBuffer");
+     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
+     VK_CHECK(pvkResetFences(s_vk.device, 1, &s_vk.fence), "vkResetFences");
+     VK_CHECK(vk_queue_submit(&si, s_vk.fence), "vkQueueSubmit");
+     VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
++    vk_zp_after_wait();
+     return 0;
+ }
+ 
+@@ -2491,6 +2501,7 @@
+     for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) vk_eng_release(user, i);
+     vk_eng_snapshot_pool_drain();
+     vk_eb_release();
++    vk_zp_release();
+     vk_destroy_buffer(&s_rb_stage);
+     vk_destroy_buffer(&s_up_stage);
+ }
+@@ -2664,6 +2675,7 @@
+     pthread_mutex_unlock(&s_vk.present_mu);
+     s_g.last_draws = s_g.draws;
+     s_g.draws = 0;
++    vk_zp_log();
+ }
+ 
+ /* Pixels a 2D transfer put into guest memory, pushed into the colour target
+@@ -4005,6 +4017,263 @@
+         VK_LOG("draw batching: %llu draws in %llu submissions\n", s_eb.draws, s_eb.flushes);
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * ZPASS counters and conditional rendering (rsx_draw_backend.zpass_begin,
++ * zpass_end, zpass_result, set_render_condition; rsx_zpass_report.h).
++ * R&C patch 8071, carried from KZ2 patch 8004 (kz2-vulkan branch).
++ *
++ * A counter is a run of occlusion queries ("segments") of one pool. A query
++ * must begin and end in one command buffer, so a counter that stays open
++ * across a submission gets one segment per command buffer: the first draw
++ * counted into it there resets a query and begins it outside the render
++ * pass, and the query stays active over the following draws' passes until
++ * zpass_end or the end of the command buffer. Every submission is waited on
++ * (vk_submit_and_wait), so its segments' counts are read there with no
++ * further wait and folded into their counters; the query indices then start
++ * again at 0 for the next command buffer.
++ *
++ * A draw whose condition counter is known goes or is dropped on the CPU.
++ * One whose count is a single segment still in the open command buffer
++ * (draw batching, VK_DRAW_BATCH=1, where the proxy and the lights share a
++ * submission) is drawn under VK_EXT_conditional_rendering: the query's count
++ * is copied into a predicate word on the GPU (vkCmdCopyQueryPoolResults with
++ * WAIT, a GPU-side wait) and the draw is discarded there when it is 0.
++ * Anything else (no extension, several segments still pending, a lost
++ * counter) is drawn: the old behaviour, the visible answer.
++ * PS3RECOMP_VK_COND_RENDER=0 keeps the extension off (CPU decisions only).
++ * When submissions stop being waited on (frames in flight), the fold moves to
++ * the fence that retires the command buffer and the query indices to a ring.
++ * -------------------------------------------------------------------------*/
++#define VK_ZP_COUNTERS 1024u   /* live counters (power of 2); older ones are lost */
++#define VK_ZP_QUERIES  2048u   /* segments per command buffer */
++#define VK_ZP_PRED     1024u   /* predicate words per command buffer */
++#define VK_ZP_CHAIN    32u     /* longest chain a total is followed through */
++
++typedef struct {
++    u32 serial, prev;   /* handle; the counter whose total this one includes */
++    u64 known;          /* folded segments                                    */
++    u32 unfolded;       /* segments recorded and not read yet                 */
++    u32 last_q;         /* the newest of them                                 */
++    u8  lost;
++} vk_zp_counter;
++
++static struct {
++    int on;             /* -1 undecided, 0 off, 1 on */
++    int precise;        /* occlusionQueryPrecise enabled */
++    int cond_ok;        /* VK_EXT_conditional_rendering enabled */
++    PFN_vkCmdBeginConditionalRenderingEXT begin_cond;
++    PFN_vkCmdEndConditionalRenderingEXT   end_cond;
++    VkQueryPool pool;
++    vk_buffer   pred;   /* VK_ZP_PRED u32 predicate words */
++    u32 next;           /* last serial handed out */
++    vk_zp_counter c[VK_ZP_COUNTERS];
++    u32 open;           /* the counter draws count into now, 0 none */
++    int active;         /* open's query is active in s_vk.cmd */
++    u32 active_q;
++    struct { u32 q, counter; } seg[VK_ZP_QUERIES];
++    u32 nseg;
++    u32 pred_counter[VK_ZP_PRED];   /* which counter each predicate word holds */
++    u32 npred;
++    u32 cond;           /* set_render_condition */
++    int reached;        /* R&C 8071: this draw was recorded or dropped by its condition */
++    unsigned long long n_segments, n_gpu, n_gpu_copies, n_cpu_skip, n_cpu_draw, n_pending_draw, n_lost;
++    unsigned long long n_dropped;   /* R&C 8071: counters lost to a draw this backend dropped */
++} s_zp = { .on = -1 };
++
++static int vk_zp_on(void)
++{
++    if (s_zp.on >= 0) return s_zp.on;
++    s_zp.on = 0;
++    VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                 .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = VK_ZP_QUERIES };
++    if (!s_vk.device || pvkCreateQueryPool(s_vk.device, &qi, NULL, &s_zp.pool) != VK_SUCCESS) {
++        VK_LOG("zpass: no occlusion query pool, reports stay unknown\n");
++        return 0;
++    }
++    if (s_zp.cond_ok && vk_create_device_buffer(&s_zp.pred, VK_ZP_PRED * 4u,
++            VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))
++        s_zp.cond_ok = 0;
++    VK_LOG("zpass: %u occlusion queries per submission (%s), conditional rendering %s\n", VK_ZP_QUERIES,
++           s_zp.precise ? "precise" : "not precise", s_zp.cond_ok ? "on the GPU (VK_EXT_conditional_rendering)"
++                                                                  : "on the CPU only");
++    s_zp.on = 1;
++    return 1;
++}
++
++static void vk_zp_release(void)
++{
++    if (s_zp.pool) pvkDestroyQueryPool(s_vk.device, s_zp.pool, NULL);
++    vk_destroy_buffer(&s_zp.pred);
++    /* What the device was created with stays; the rest starts again. */
++    const int precise = s_zp.precise, cond_ok = s_zp.cond_ok;
++    PFN_vkCmdBeginConditionalRenderingEXT b = s_zp.begin_cond;
++    PFN_vkCmdEndConditionalRenderingEXT e = s_zp.end_cond;
++    memset(&s_zp, 0, sizeof s_zp);
++    s_zp.on = -1; s_zp.precise = precise; s_zp.cond_ok = cond_ok; s_zp.begin_cond = b; s_zp.end_cond = e;
++}
++
++static vk_zp_counter* vk_zp_get(u32 serial)
++{
++    if (!serial) return NULL;
++    vk_zp_counter* c = &s_zp.c[serial & (VK_ZP_COUNTERS - 1u)];
++    return c->serial == serial ? c : NULL;
++}
++
++/* A counter's total over its chain: -1 unknown for good, else the known part
++ * in *known and the segments still pending in *pending (*q the query of one
++ * of them). */
++static int vk_zp_total(u32 serial, u64* known, u32* pending, u32* q)
++{
++    *known = 0; *pending = 0; *q = 0;
++    for (u32 d = 0; serial; d++) {
++        const vk_zp_counter* c = vk_zp_get(serial);
++        if (!c || c->lost || d >= VK_ZP_CHAIN) return -1;
++        *known += c->known;
++        if (c->unfolded) { *pending += c->unfolded; *q = c->last_q; }
++        serial = c->prev;
++    }
++    return 0;
++}
++
++static u32 vk_eng_zpass_begin(void* user, u32 prev)
++{
++    (void)user;
++    if (!vk_zp_on()) return 0;
++    if (++s_zp.next == 0) s_zp.next = 1;
++    vk_zp_counter* c = &s_zp.c[s_zp.next & (VK_ZP_COUNTERS - 1u)];
++    memset(c, 0, sizeof *c);
++    c->serial = s_zp.next;
++    c->prev = prev;
++    if (prev && !vk_zp_get(prev)) c->lost = 1;   /* chained to something already gone */
++    if (s_zp.active) { pvkCmdEndQuery(s_vk.cmd, s_zp.pool, s_zp.active_q); s_zp.active = 0; }
++    s_zp.open = c->serial;
++    return c->serial;
++}
++
++static void vk_eng_zpass_end(void* user, u32 counter)
++{
++    (void)user;
++    if (!counter || counter != s_zp.open) return;
++    if (s_zp.active) { pvkCmdEndQuery(s_vk.cmd, s_zp.pool, s_zp.active_q); s_zp.active = 0; }
++    s_zp.open = 0;
++}
++
++static int vk_eng_zpass_result(void* user, u32 counter, u64* samples)
++{
++    (void)user;
++    u64 known; u32 pending, q;
++    if (vk_zp_total(counter, &known, &pending, &q) < 0) return -1;
++    if (pending) return 0;
++    *samples = known;
++    return 1;
++}
++
++static void vk_eng_set_render_condition(void* user, u32 counter) { (void)user; s_zp.cond = counter; }
++
++/* The command buffer is about to end: no query may stay active in it. */
++static void vk_zp_before_end(void)
++{
++    if (s_zp.active) { pvkCmdEndQuery(s_vk.cmd, s_zp.pool, s_zp.active_q); s_zp.active = 0; }
++}
++
++/* The submission completed: read its segments, never waiting. */
++static void vk_zp_after_wait(void)
++{
++    for (u32 i = 0; i < s_zp.nseg; i++) {
++        vk_zp_counter* c = vk_zp_get(s_zp.seg[i].counter);
++        if (!c) continue;
++        u64 r[2] = { 0, 0 };
++        const VkResult vr = pvkGetQueryPoolResults(s_vk.device, s_zp.pool, s_zp.seg[i].q, 1, sizeof r, r, sizeof r,
++                                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
++        if (vr == VK_SUCCESS && r[1]) c->known += r[0];
++        else { c->lost = 1; s_zp.n_lost++; }
++        if (c->unfolded) c->unfolded--;
++    }
++    s_zp.nseg = 0;
++    s_zp.npred = 0;
++}
++
++/* The command buffer is reset without a submission: its segments are gone. */
++static void vk_zp_discard(void)
++{
++    if (!s_zp.nseg && !s_zp.active) return;
++    for (u32 i = 0; i < s_zp.nseg; i++) {
++        vk_zp_counter* c = vk_zp_get(s_zp.seg[i].counter);
++        if (c) { c->lost = 1; s_zp.n_lost++; }
++    }
++    s_zp.nseg = 0; s_zp.npred = 0; s_zp.active = 0;
++}
++
++/* Before a draw records anything: 0 drop it (its count is known to be 0),
++ * 1 draw it. */
++static int vk_zp_draw_allowed(void)
++{
++    if (!s_zp.cond) return 1;
++    u64 known; u32 pending, q;
++    const int r = vk_zp_total(s_zp.cond, &known, &pending, &q);
++    if (r == 0 && !pending && !known) { s_zp.n_cpu_skip++; return 0; }
++    return 1;
++}
++
++/* Recorded right before the draw's render pass begins (outside it): its
++ * condition and its own counting. Returns 1 when conditional rendering was
++ * begun, to be ended after the pass. */
++static int vk_zp_before_pass(VkCommandBuffer cb)
++{
++    int cond = 0;
++    s_zp.reached = 1;
++    if (s_zp.cond) {
++        u64 known; u32 pending, q;
++        const int r = vk_zp_total(s_zp.cond, &known, &pending, &q);
++        if (r < 0 || known) s_zp.n_cpu_draw++;
++        else if (pending == 1 && s_zp.cond_ok && !(s_zp.active && s_zp.active_q == q)) {
++            u32 k = 0;
++            while (k < s_zp.npred && s_zp.pred_counter[k] != s_zp.cond) k++;
++            if (k == s_zp.npred && k < VK_ZP_PRED) {
++                pvkCmdCopyQueryPoolResults(cb, s_zp.pool, q, 1, s_zp.pred.buf, (VkDeviceSize)k * 4u, 4u,
++                                           VK_QUERY_RESULT_WAIT_BIT);
++                VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                                       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++                                       .dstAccessMask = VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT };
++                pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                      VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, 0, 1, &mb, 0, NULL, 0, NULL);
++                s_zp.pred_counter[s_zp.npred++] = s_zp.cond;
++                s_zp.n_gpu_copies++;
++            }
++            if (k < s_zp.npred) {
++                VkConditionalRenderingBeginInfoEXT ci = { .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
++                                                          .buffer = s_zp.pred.buf, .offset = (VkDeviceSize)k * 4u };
++                s_zp.begin_cond(cb, &ci);
++                s_zp.n_gpu++;
++                cond = 1;
++            } else s_zp.n_pending_draw++;
++        } else s_zp.n_pending_draw++;
++    }
++    if (s_zp.open && !s_zp.active) {
++        vk_zp_counter* c = vk_zp_get(s_zp.open);
++        if (c && s_zp.nseg < VK_ZP_QUERIES) {
++            const u32 q = s_zp.nseg;
++            pvkCmdResetQueryPool(cb, s_zp.pool, q, 1);
++            pvkCmdBeginQuery(cb, s_zp.pool, q, s_zp.precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
++            s_zp.seg[s_zp.nseg].q = q; s_zp.seg[s_zp.nseg].counter = c->serial; s_zp.nseg++;
++            c->unfolded++; c->last_q = q;
++            s_zp.active = 1; s_zp.active_q = q;
++            s_zp.n_segments++;
++        } else if (c) { c->lost = 1; s_zp.n_lost++; s_zp.open = 0; }
++    }
++    return cond;
++}
++
++static void vk_zp_log(void)
++{
++    static u32 n = 0;
++    if (s_zp.on == 1 && (++n & 255u) == 0)
++        VK_LOG("zpass: presents=%u segments=%llu gpu-conditional=%llu predicate-copies=%llu cpu-skipped=%llu "
++               "drawn-visible=%llu drawn-pending=%llu lost=%llu lost-to-dropped-draws=%llu\n", n, s_zp.n_segments,
++               s_zp.n_gpu, s_zp.n_gpu_copies, s_zp.n_cpu_skip, s_zp.n_cpu_draw, s_zp.n_pending_draw, s_zp.n_lost,
++               s_zp.n_dropped);
++}
++
+ static VkDeviceSize vk_eb_take(VkDeviceSize* head, VkDeviceSize cap, VkDeviceSize bytes, VkDeviceSize align)
+ {
+     const VkDeviceSize at = (*head + align - 1u) / align * align;
+@@ -4073,15 +4342,35 @@
+     return set;
+ }
+ 
++static void vk_eng_draw_rec(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
++                            u32 stride, const u32* indices, u32 index_count);
++
++/* R&C patch 8071: a draw dropped here (no pipeline, a target or format it
++ * cannot draw) while a ZPASS counter is open leaves that counter short of
++ * its samples: the counter is lost, so its reports read "visible"
++ * (zpass_result -1) rather than a count the title would cull by. A draw the
++ * condition dropped (vk_zp_draw_allowed) is not one: the RSX skips it too. */
+ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
+                         u32 stride, const u32* indices, u32 index_count)
+ {
++    s_zp.reached = 0;
++    vk_eng_draw_rec(user, topology, vertices, vertex_count, stride, indices, index_count);
++    if (!s_zp.reached && s_zp.open) {
++        vk_zp_counter* c = vk_zp_get(s_zp.open);
++        if (c && !c->lost) { c->lost = 1; s_zp.n_lost++; s_zp.n_dropped++; }
++    }
++}
++
++static void vk_eng_draw_rec(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
++                            u32 stride, const u32* indices, u32 index_count)
++{
+     (void)user;
+     s_e2.last_draw_color_writes = -1;
+     if (!s_e2.pipeline || !vertices || !vertex_count || !stride) return;
+     if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) return;
+     vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
+     if (!P->used || stride != P->stride) return;
++    if (!vk_zp_draw_allowed()) { s_zp.reached = 1; return; }   /* SET_RENDER_ENABLE: its report is 0 (R&C 8071) */
+ 
+     /* Targets: every member of a set is target A's size (engine contract). */
+     const u32 n = s_eng_bound.nrt;
+@@ -4191,6 +4480,7 @@
+     VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                   .renderPass = rp, .framebuffer = fb,
+                                   .renderArea = { { 0, 0 }, { w, h } } };
++    const int zp_cond = vk_zp_before_pass(s_vk.cmd);   /* outside the pass */
+     pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+     pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+     VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+@@ -4226,6 +4516,7 @@
+         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
+     pvkCmdEndRenderPass(s_vk.cmd);
++    if (zp_cond) s_zp.end_cond(s_vk.cmd);   /* R&C patch 8071 */
+     if (!batched) {
+         if (!vk_submit_and_wait()) s_e2.last_draw_color_writes = (int)P->color_writes;
+         return;
+@@ -4287,6 +4578,10 @@
+ #endif
+     .depth_readback       = vk_eng_depth_readback,
+     .color_target_write   = vk_eng_color_target_write,
++    .zpass_begin          = vk_eng_zpass_begin,   /* R&C patch 8071 (KZ2 8004) */
++    .zpass_end            = vk_eng_zpass_end,
++    .zpass_result         = vk_eng_zpass_result,
++    .set_render_condition = vk_eng_set_render_condition,
+     /* Every draw and every upload submits and waits, so an upload runs after
+      * each earlier draw that sampled the old bytes has completed. */
+     .texture_upload_ordered = 1,
+@@ -4464,14 +4759,39 @@
+             VK_LOG("custom border colour: off (%s); other BORDER colours clamp to the edge texel\n", why);
+         }
+     }
++    /* R&C patch 8071: conditional rendering (SET_RENDER_ENABLE decided on the
++     * GPU, see vk_eng_zpass_begin). Its feature is required wherever the
++     * extension is offered; it needs props2 on the instance (8060, KZ2 8014).
++     * PS3RECOMP_VK_COND_RENDER=0 leaves it off. Appended to the device
++     * extensions and chained behind 8060's feature struct. */
++    VkPhysicalDeviceConditionalRenderingFeaturesEXT crf = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
++        .conditionalRendering = VK_TRUE };
++    { const char* e = getenv("PS3RECOMP_VK_COND_RENDER");
++      s_zp.cond_ok = !(e && e[0] == '0') && s_vk.inst_props2 &&
++                     vk_has_device_extension(s_vk.phys, VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME); }
++    if (s_zp.cond_ok) {
++        dev_exts[n_dev_exts++] = VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME;
++        cbc_feat.pNext = &crf;
++    }
++    /* Exact ZPASS counts: a title reads them back (a corona's fade), not
++     * only whether they are 0. Without it a count is only "0 or not". */
++    want.occlusionQueryPrecise = have.occlusionQueryPrecise;
++    s_zp.precise = have.occlusionQueryPrecise ? 1 : 0;
+     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+-                               .pNext = s_vk.custom_border_ok ? &cbc_feat : NULL,
++                               .pNext = s_vk.custom_border_ok ? (const void*)&cbc_feat
++                                      : s_zp.cond_ok ? (const void*)&crf : NULL,
+                                .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+                                .enabledExtensionCount = n_dev_exts,
+                                .ppEnabledExtensionNames = n_dev_exts ? dev_exts : NULL,
+                                .pEnabledFeatures = &want };
+     VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+     if (vk_load_device_functions()) return -1;
++    if (s_zp.cond_ok) {
++        s_zp.begin_cond = (PFN_vkCmdBeginConditionalRenderingEXT)pvkGetDeviceProcAddr(s_vk.device, "vkCmdBeginConditionalRenderingEXT");
++        s_zp.end_cond = (PFN_vkCmdEndConditionalRenderingEXT)pvkGetDeviceProcAddr(s_vk.device, "vkCmdEndConditionalRenderingEXT");
++        if (!s_zp.begin_cond || !s_zp.end_cond) s_zp.cond_ok = 0;
++    }
+     if (s_vk.windowed && vk_load_wsi_device_functions())
+         vk_window_drop("the driver has no swapchain functions");
+     pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
+--- /dev/null
++++ b/libs/video/rsx_zpass_report.h
+@@ -0,0 +1,200 @@
++/*
++ * ps3recomp - NV4097 ZPASS report bookkeeping, apart from any host API
++ *
++ * The RSX counts the samples that pass the depth and stencil tests while
++ * SET_ZPASS_PIXEL_COUNT_ENABLE (0x17CC) is on, CLEAR_REPORT_VALUE (0x17C8)
++ * type 1 zeroes that count, and GET_REPORT (0x1800, (type << 24) | offset)
++ * stores it at an offset of the report area. SET_RENDER_ENABLE (0x1E98) in
++ * mode 2 ((2 << 24) | offset) then makes every following draw conditional:
++ * the RSX skips it when the count stored at that offset is 0. A title tests a
++ * proxy (one colour-masked draw per light or cascade) and draws the light's
++ * shadow map and the light itself only when the proxy was seen.
++ *
++ * This is the part of that the draw engine keeps itself: which report offset
++ * holds what, and what a draw does under the condition. The host counts the
++ * samples in "counters" a backend provides (rsx_draw_backend.zpass_begin):
++ * a counter collects the samples of the draws issued while it is open, and
++ * its total includes the total of the counter it was chained to, so the
++ * running count since a clear stays one value however often a GET_REPORT
++ * cuts it. A counter's total is asked for without ever waiting
++ * (zpass_result: known, still on the GPU, or lost).
++ *
++ * A draw counted while samples are counted that never reaches the host
++ * (the engine or the backend drops it: no pipeline, an unsupported format)
++ * would leave the count short; rsx_zr_unseen then makes the count since the
++ * clear unknown, so the report reads "visible" instead of a wrong 0 the
++ * title culls by (R&C patch 8071).
++ *
++ * Carried by R&C patch 8071 from KZ2 patch 8004 (kz2-vulkan branch; the
++ * D3D12 reference is KZ3 patch 2025, Project Helghast, undecuple, MIT).
++ * Behaviour follows RPCS3 (GPL-2.0), its ZPASS report and conditional
++ * rendering handling; read, not copied.
++ */
++#ifndef PS3RECOMP_RSX_ZPASS_REPORT_H
++#define PS3RECOMP_RSX_ZPASS_REPORT_H
++
++#include <stddef.h>
++#include "ps3emu/ps3types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_ZR_M_CLEAR_REPORT   0x17C8u
++#define RSX_ZR_M_ZPASS_ENABLE   0x17CCu
++#define RSX_ZR_M_GET_REPORT     0x1800u
++#define RSX_ZR_M_RENDER_ENABLE  0x1E98u
++#define RSX_ZR_REPORT_ZPASS     1u        /* CLEAR_REPORT_VALUE / GET_REPORT type */
++#define RSX_ZR_SLOTS            1024u     /* report offsets remembered (power of 2) */
++/* The chain when a counted draw reached the host and no counter could be
++ * opened for it: the count since the clear is unknown. */
++#define RSX_ZR_UNKNOWN          0xFFFFFFFFu
++
++/* What a report offset holds. */
++enum {
++    RSX_ZR_FREE = 0,
++    RSX_ZR_ALWAYS,    /* unknown to the host (another report type): draw  */
++    RSX_ZR_NEVER,     /* no counted draw since the clear: the count is 0  */
++    RSX_ZR_COUNTER    /* the total of `counter`                            */
++};
++
++/* What a draw does (rsx_zr_condition). */
++enum {
++    RSX_ZR_DRAW = 0,  /* unconditionally                                   */
++    RSX_ZR_SKIP,      /* not at all: the count is known to be 0            */
++    RSX_ZR_GPU        /* only if the counter's total is not 0, decided on
++                       * the GPU (or drawn when the backend cannot)        */
++};
++
++typedef struct rsx_zr_slot {
++    u32 off;
++    u8  used, state;
++    u32 counter;
++} rsx_zr_slot;
++
++/* A counter's total, never waiting: 1 known (*samples set), 0 still on the
++ * GPU, -1 lost (the host recycled it). */
++typedef int (*rsx_zr_result_fn)(void* user, u32 counter, u64* samples);
++
++typedef struct rsx_zr_state {
++    rsx_zr_slot slot[RSX_ZR_SLOTS];
++    int counting;     /* SET_ZPASS_PIXEL_COUNT_ENABLE                     */
++    u32 open;         /* the counter collecting draws now, 0 none          */
++    u32 chain;        /* the newest counter since the clear, 0 none: the
++                       * running count is its total                        */
++    u64 n_reports, n_counters, n_skip_never, n_skip_zero, n_drawn_visible,
++        n_gpu, n_always;
++    u64 n_unseen;     /* R&C patch 8071: counted draws the host dropped    */
++} rsx_zr_state;
++
++static inline void rsx_zr_reset(rsx_zr_state* s)
++{
++    u8* p = (u8*)s;
++    for (size_t i = 0; i < sizeof *s; i++) p[i] = 0;
++}
++
++static inline int rsx_zr_slot_find(rsx_zr_state* s, u32 off, int create)
++{
++    off &= 0xFFFFFFu;
++    u32 h = (off * 2654435761u) >> 22;   /* 10 bits = RSX_ZR_SLOTS */
++    for (u32 i = 0; i < RSX_ZR_SLOTS; i++, h = (h + 1u) & (RSX_ZR_SLOTS - 1u)) {
++        rsx_zr_slot* e = &s->slot[h];
++        if (e->used && e->off == off) return (int)h;
++        if (!e->used) {
++            if (!create) return -1;
++            e->used = 1; e->off = off; e->state = RSX_ZR_FREE; e->counter = 0;
++            return (int)h;
++        }
++    }
++    return -1;
++}
++
++/* A report method in FIFO order. Returns the counter the caller must close
++ * on the host now (zpass_end), or 0. */
++static inline u32 rsx_zr_method(rsx_zr_state* s, u32 method, u32 arg)
++{
++    u32 close = 0;
++    if (method == RSX_ZR_M_ZPASS_ENABLE) {
++        s->counting = arg != 0;
++        if (!s->counting) { close = s->open; s->open = 0; }
++        return close;
++    }
++    if (method == RSX_ZR_M_CLEAR_REPORT) {
++        if (arg == RSX_ZR_REPORT_ZPASS) { close = s->open; s->open = 0; s->chain = 0; }
++        return close;
++    }
++    if (method != RSX_ZR_M_GET_REPORT) return 0;
++    /* The count goes on after a GET_REPORT: the next counted draw opens a
++     * counter chained to this one. */
++    close = s->open; s->open = 0;
++    s->n_reports++;
++    const int i = rsx_zr_slot_find(s, arg, 1);
++    if (i < 0) return close;
++    rsx_zr_slot* e = &s->slot[i];
++    if ((arg >> 24) != RSX_ZR_REPORT_ZPASS) { e->state = RSX_ZR_ALWAYS; e->counter = 0; }
++    else if (!s->chain)                    { e->state = RSX_ZR_NEVER;  e->counter = 0; }
++    else if (s->chain == RSX_ZR_UNKNOWN)   { e->state = RSX_ZR_ALWAYS; e->counter = 0; }
++    else                                   { e->state = RSX_ZR_COUNTER; e->counter = s->chain; }
++    return close;
++}
++
++/* Before a draw that will reach the host: nonzero when samples are being
++ * counted and no counter is open, so the caller opens one chained to the
++ * value returned in *prev and hands its handle to rsx_zr_opened. */
++static inline int rsx_zr_needs_counter(const rsx_zr_state* s, u32* prev)
++{
++    *prev = s->chain;
++    /* Once part of the count went unseen, the rest of it until the next
++     * clear cannot make it known again. */
++    return s->counting && !s->open && s->chain != RSX_ZR_UNKNOWN;
++}
++
++static inline void rsx_zr_opened(rsx_zr_state* s, u32 counter)
++{
++    if (!counter) { s->chain = RSX_ZR_UNKNOWN; return; }   /* the draw counts, unseen */
++    s->open = counter; s->chain = counter; s->n_counters++;
++}
++
++/* R&C patch 8071: a draw went past rsx_zr_condition while samples are
++ * counted, and the host dropped it before any counter saw it. Its samples
++ * are unknown, so the count since the clear is too: every report cut from it
++ * until the next CLEAR_REPORT_VALUE reads "visible" (RSX_ZR_ALWAYS), never a
++ * short count. Returns the counter the caller must close now (zpass_end), or
++ * 0. */
++static inline u32 rsx_zr_unseen(rsx_zr_state* s)
++{
++    if (!s->counting) return 0;
++    const u32 close = s->open;
++    s->open = 0;
++    s->chain = RSX_ZR_UNKNOWN;
++    s->n_unseen++;
++    return close;
++}
++
++/* What the draw does under SET_RENDER_ENABLE `render_enable`; *counter gets
++ * the counter for RSX_ZR_GPU. */
++static inline int rsx_zr_condition(rsx_zr_state* s, u32 render_enable,
++                                   rsx_zr_result_fn result, void* user, u32* counter)
++{
++    *counter = 0;
++    if ((render_enable >> 24) != 2u) return RSX_ZR_DRAW;
++    const int i = rsx_zr_slot_find(s, render_enable, 0);
++    const rsx_zr_slot* e = i < 0 ? NULL : &s->slot[i];
++    if (!e || e->state == RSX_ZR_ALWAYS || e->state == RSX_ZR_FREE) { s->n_always++; return RSX_ZR_DRAW; }
++    if (e->state == RSX_ZR_NEVER) { s->n_skip_never++; return RSX_ZR_SKIP; }
++    u64 n = 0;
++    const int r = result ? result(user, e->counter, &n) : -1;
++    if (r > 0) {
++        if (n) { s->n_drawn_visible++; return RSX_ZR_DRAW; }
++        s->n_skip_zero++; return RSX_ZR_SKIP;
++    }
++    if (r < 0) { s->n_always++; return RSX_ZR_DRAW; }
++    s->n_gpu++;
++    *counter = e->counter;
++    return RSX_ZR_GPU;
++}
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* PS3RECOMP_RSX_ZPASS_REPORT_H */

@@ -20,13 +20,13 @@
         numpy      # fast binary scans (branch xrefs, pattern search)
         pillow     # screenshots and texture dumps
         fonttools  # static instances of the launcher's variable font (tools/release/font_instances.py)
-        pyelftools # ELF / PRX parsing after decryption
+        pyelftools # ELF / PRX parsing
         lz4
         zstandard
         # ps3recomp tool pipeline (third_party/ps3recomp/requirements.txt)
         construct
         pycryptodome
-        cryptography  # SELF decryption
+        cryptography  # ps3recomp tool pipeline (third_party/ps3recomp/requirements.txt)
         tabulate
         tqdm
       ]);
@@ -51,7 +51,7 @@
 
       # Runtime / graphics stage: reference emulator, GPU capture, headless display.
       runtimeTools = with pkgs; [
-        rpcs3           # reference runtime, SELF decryption, behaviour oracle
+        rpcs3           # reference runtime and behaviour oracle
         renderdoc       # frame capture of RPCS3's Vulkan output
         vulkan-tools    # vulkaninfo
         vulkan-validation-layers

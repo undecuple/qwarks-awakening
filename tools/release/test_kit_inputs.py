@@ -19,7 +19,10 @@ Cases, per released profile (firstrun_check.released_profiles: the catalogue's b
     SPU lift tools open by pattern ("%s_<name>.json" in tools/spu/spu_lift.py and the other lift tools) is one of
     those inputs, so profile_build_inputs cannot drift from the steps it describes;
   - the tracked files the launcher zip packs at their own path (pack_zip.REPO_FILES: catalog.py, kit.py and the data
-    they read) are in the list (0.4.1's first export left out data/titles/unofficial.json: public CI and the zip broke).
+    they read) are in the list (0.4.1's first export left out data/titles/unofficial.json: public CI and the zip broke);
+  - every repo script the SPU lift runs (lift_spu.sh and the lift tools, and the scripts those run in turn, named as
+    os.path.join(here, "x.py") or tools/spu/x.py) is in the kit (2026-12-14: spu_lift.py's step 6b runs
+    native_hooks.py, which the export left out, so the public kit's SPU lift failed for every game).
 """
 import os
 import re
@@ -91,12 +94,40 @@ def lift_tool_patterns():
     return pats
 
 
+LIFT_ENTRY = ("lift_spu.sh",) + LIFT_TOOLS
+_SCRIPT_RE = re.compile(r"os\.path\.join\(here, \"([A-Za-z0-9_]+\.(?:py|sh))\"\)|\btools/spu/([A-Za-z0-9_]+\.(?:py|sh))\b")
+
+
+def lift_scripts():
+    """{tools/spu/<name>} the lift entry points and lift tools run, closed over what those run in turn. A name whose
+    file is absent from this tree is kept, so the kit check below names it."""
+    seen, todo = set(), [f"tools/spu/{n}" for n in LIFT_ENTRY]
+    while todo:
+        rel = todo.pop()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        p = os.path.join(ROOT, *rel.split("/"))
+        if not os.path.isfile(p):
+            continue
+        with open(p, encoding="utf-8") as f:
+            for m in _SCRIPT_RE.finditer(f.read()):
+                todo.append("tools/spu/" + (m.group(1) or m.group(2)))
+    return seen
+
+
 def main(argv):
     mode, files = file_list(argv)
     kit = {p for p in files if p and in_kit(p)}
     names = set(files) if mode != "tree" else {p for p in pack_zip.REPO_FILES if os.path.isfile(os.path.join(ROOT, *p.split("/")))}
     miss = sorted(set(pack_zip.REPO_FILES) - names)
     check(not miss, f"the launcher zip's repo files are in the tree ({mode}: {len(pack_zip.REPO_FILES)} files)", miss)
+    scripts = lift_scripts()
+    check({"tools/spu/native_hooks.py", "tools/spu/carve_jobmods.py"} <= scripts,
+          f"the SPU lift's scripts are found ({len(scripts)}, with spu_lift.py's carve_jobmods.py and step 6b's "
+          "native_hooks.py)", sorted(scripts))
+    miss = sorted(scripts - kit)
+    check(not miss, f"every script the SPU lift runs is in the kit ({mode}: {len(scripts)} files)", miss)
     pids = fc.released_profiles(ROOT)
     check(len(pids) > 0, f"released profiles found ({', '.join(pids)})")
     profiles = {p["id"]: p for p in fc.load_profiles(ROOT)}

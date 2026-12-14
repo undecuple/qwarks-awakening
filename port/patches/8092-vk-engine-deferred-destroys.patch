@@ -1,0 +1,178 @@
+R&C patch 8092 (2026-12-08): image and framebuffer destroys queued on the frame's slot (KZ2 patch 8013).
+
+Problem: after 8090 every image destroy and every framebuffer drop waited for everything in flight (vk_eb_idle), so a
+surface or texture cache eviction mid-frame still stopped the walker until the GPU was idle.
+Change: vk_eb_defer queues the view, image, memory and framebuffer on the slot being recorded when frames in flight
+are possible and something recorded or in flight may still use it (rsx_vkif_may_defer); they are destroyed when that
+slot retires (its last fence implies every batch before it, and any present submitted between), or when nothing is
+recorded or in flight (free_idle). vk_destroy_image and drop_framebuffers take it; buffers still wait (rare: staging,
+index and snapshot bounce growth). Counted ("destroys deferred").
+Default: on with frames in flight (VK_DRAW_BATCH=1 and VK_DRAW_BATCH_INFLIGHT >= 2). ENHANCEMENT: (host-side only).
+Mirrors: KZ2 patch 8013 (vulkan branch), rewritten onto rsx_vk_inflight.h.
+Host test: test_engp_vk_inflight.c checks that a deferred object is freed only after every batch that may use it
+completed, never for a batch not yet submitted, and that a destroy while frames are in flight is deferred (mutations
+of may_defer and of the queue-wait rule fail it). FP32 lavapipe fixture: 8 destroys deferred, all checks pass. Not
+run in a game (GPU held by KZ3 until 2026-12-08 23:56).
+
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -501,6 +501,8 @@
+ #define vk_submit_and_wait() vk_submit_and_wait_at(__func__)
+ static void vk_eb_log(void);
+ static void vk_eb_idle(void);        /* flush, then wait for every batch in flight */
++static int vk_eb_defer(VkImageView view, VkImage img, VkDeviceMemory mem, VkFramebuffer fb);
++                                     /* 1: freed when the batches that may use it retire */
+ static void vk_eb_retire_all(void);  /* after a wait: every batch in flight is complete */
+ static int vk_eb_inflight(void);     /* batches submitted and not yet retired */
+ static void vk_eb_poll(void);         /* retire, without a wait, the batches already complete */
+@@ -520,6 +522,11 @@
+ 
+ static void vk_destroy_image(vk_image* im)
+ {
++    /* With batches in flight (or recorded) it goes when they retire. */
++    if ((im->view || im->img || im->mem) && vk_eb_defer(im->view, im->img, im->mem, VK_NULL_HANDLE)) {
++        memset(im, 0, sizeof *im);
++        return;
++    }
+     vk_eb_idle();   /* batches in flight may still use it */
+     /* Never under a present's copy that may still read it. */
+     if (im->img) vk_present_wait_gpu();
+@@ -3379,9 +3386,11 @@
+ 
+ static void vk_eng_drop_framebuffers(void)
+ {
+-    vk_eb_idle();
+     for (u32 i = 0; i < s_e2.fb_count; i++)
+-        if (s_e2.fb[i].fb) pvkDestroyFramebuffer(s_vk.device, s_e2.fb[i].fb, NULL);
++        if (s_e2.fb[i].fb && !vk_eb_defer(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, s_e2.fb[i].fb)) {
++            vk_eb_idle();
++            pvkDestroyFramebuffer(s_vk.device, s_e2.fb[i].fb, NULL);
++        }
+     s_e2.fb_count = 0;
+ }
+ 
+@@ -4130,10 +4139,10 @@
+  * A slot whose rings, pool, buffers or queries are full ends its frame early
+  * the same way. What must see the work complete still does: a readback or
+  * any other submit-and-wait waits on its own fence (the queue runs in order,
+- * so every batch before it is done as well), and every destroy, the
+- * engine's own submit point and a pipeline or framebuffer release wait for
+- * everything in flight (vk_eb_idle). A frame's ZPASS segments are folded
+- * when its last fence retires it.
++ * so every batch before it is done as well), and the engine's own submit
++ * point and a pipeline or buffer release wait for everything in flight
++ * (vk_eb_idle); an image or framebuffer destroy is queued on the slot (R&C
++ * 8092). A frame's ZPASS segments are folded when its last fence retires it.
+  * Which slot is in flight, and when one is waited for, retired or recorded
+  * into, is decided by rsx_vk_inflight.h (R&C patch 8090, on KZ2 patch 8011's
+  * batch slots), which the host test port/rc/tests/test_engp_vk_inflight.c
+@@ -4148,6 +4157,8 @@
+ #define VK_EB_SLOTS_MAX  RSX_VKIF_SLOTS_MAX
+ #define VK_EB_CBS        64u   /* batches a frame's slot submits before it ends the frame */
+ 
++typedef struct { VkImageView view; VkImage img; VkDeviceMemory mem; VkFramebuffer fb; } vk_eb_junk;
++
+ /* One frame's own objects (see "Frames in flight"). s_vk.cmd and s_vk.fence
+  * are the open batch's while batching is on, s_eb.base_* otherwise. */
+ typedef struct {
+@@ -4158,6 +4169,8 @@
+     VkCommandBuffer  cmd[VK_EB_CBS];
+     VkFence          fence[VK_EB_CBS];
+     u32              ncb;           /* batches submitted in this frame */
++    vk_eb_junk*      junk;          /* destroyed when this slot's batch retires (R&C 8092) */
++    u32              njunk, junk_cap;
+ } vk_eb_slot;
+ 
+ static struct {
+@@ -4178,9 +4191,43 @@
+     unsigned long long present_ends;   /* frames ended by a present */
+     unsigned long long early_ends;     /* slot rotations before a present: a ring, pool, buffer list or query
+                                         * range full (with frames in flight of the 3B refuter) */
+-    unsigned long long draws, flushes;
++    unsigned long long draws, flushes, deferred;
+ } s_eb = { .on = -1 };
+ 
++static void vk_eb_free_junk(vk_eb_slot* sl)
++{
++    if (sl->njunk) vk_present_wait_gpu();   /* a present's copy may read one of them */
++    for (u32 i = 0; i < sl->njunk; i++) {
++        const vk_eb_junk* j = &sl->junk[i];
++        if (j->fb)   pvkDestroyFramebuffer(s_vk.device, j->fb, NULL);
++        if (j->view) pvkDestroyImageView(s_vk.device, j->view, NULL);
++        if (j->img)  pvkDestroyImage(s_vk.device, j->img, NULL);
++        if (j->mem)  pvkFreeMemory(s_vk.device, j->mem, NULL);
++    }
++    sl->njunk = 0;
++}
++
++/* Destroying an object the open batch or a batch in flight may still use
++ * waited for all of them (vk_eb_idle). With batches in flight it is queued
++ * on the slot being recorded instead and destroyed when that slot's batch
++ * retires: the queue runs in order, so every batch before it (and any
++ * present submitted between) is complete by then (rsx_vkif_may_defer).
++ * Returns 0 when it is to be destroyed now. */
++static int vk_eb_defer(VkImageView view, VkImage img, VkDeviceMemory mem, VkFramebuffer fb)
++{
++    if (s_eb.on != 1 || !rsx_vkif_may_defer(&s_eb.fl, s_eb_pending)) return 0;
++    vk_eb_slot* sl = &s_eb.slot[s_eb.fl.cur];
++    if (sl->njunk == sl->junk_cap) {
++        const u32 cap = sl->junk_cap ? sl->junk_cap * 2u : 256u;
++        vk_eb_junk* j = (vk_eb_junk*)realloc(sl->junk, (size_t)cap * sizeof *j);
++        if (!j) return 0;
++        sl->junk = j; sl->junk_cap = cap;
++    }
++    sl->junk[sl->njunk++] = (vk_eb_junk){ view, img, mem, fb };
++    s_eb.deferred++;
++    return 1;
++}
++
+ static int vk_eb_slot_rings(vk_eb_slot* sl)
+ {
+     VkDescriptorPoolSize ps[3] = {
+@@ -4219,6 +4266,8 @@
+     vk_destroy_buffer(&sl->vb); vk_destroy_buffer(&sl->ib);
+     vk_destroy_buffer(&sl->ub); vk_destroy_buffer(&sl->sb);
+     if (sl->pool) pvkDestroyDescriptorPool(s_vk.device, sl->pool, NULL);
++    vk_eb_free_junk(sl);
++    free(sl->junk);
+     for (u32 k = 0; k < VK_EB_CBS; k++)
+         if (sl->fence[k]) pvkDestroyFence(s_vk.device, sl->fence[k], NULL);
+     if (sl->cpool) pvkDestroyCommandPool(s_vk.device, sl->cpool, NULL);   /* frees its buffers */
+@@ -4338,14 +4387,23 @@
+     (void)user;
+     vk_eb_slot* sl = &s_eb.slot[i];
+     vk_zp_fold(i);
++    vk_eb_free_junk(sl);   /* R&C patch 8092 */
+     if (sl->sets) { pvkResetDescriptorPool(s_vk.device, sl->pool, 0); sl->sets = 0; }
+     pvkResetCommandPool(s_vk.device, sl->cpool, 0);
+     sl->ncb = 0;
+ }
+ 
++/* Nothing is recorded and every batch has completed: what the slot being
++ * recorded holds may go too (R&C patch 8092). */
++static void vk_eb_free_idle(void* user, u32 i)
++{
++    (void)user;
++    if (i < s_eb.nslots) vk_eb_free_junk(&s_eb.slot[i]);
++}
++
+ static const rsx_vkif_ops s_eb_ops = {
+     .user = NULL, .submit = vk_eb_submit, .done = vk_eb_done, .wait = vk_eb_wait,
+-    .retired = vk_eb_retired, .record_into = vk_eb_record_into, .free_idle = NULL,
++    .retired = vk_eb_retired, .record_into = vk_eb_record_into, .free_idle = vk_eb_free_idle,
+ };
+ 
+ static void vk_eb_log(void)
+@@ -4360,10 +4418,10 @@
+            (unsigned long long)f->slot_waits);
+     VK_LOG("draw batching: %llu draws in %llu submissions over %llu frame slots, %u frames in flight (most at once"
+            " %u, %llu submissions while another frame ran): %llu waits for a slot, %llu full waits, %llu retired"
+-           " without a wait; other submit-and-waits:%s\n", s_eb.draws, s_eb.flushes,
++           " without a wait, %llu destroys deferred; other submit-and-waits:%s\n", s_eb.draws, s_eb.flushes,
+            (unsigned long long)f->rotations, s_eb.nslots, f->busy_max, (unsigned long long)f->overlapped,
+            (unsigned long long)f->slot_waits, (unsigned long long)f->full_waits, (unsigned long long)f->polled,
+-           at ? sites : " none");
++           s_eb.deferred, at ? sites : " none");
+ }
+ 
+ static int vk_eb_inflight(void) { return rsx_vkif_busy(&s_eb.fl) != 0; }

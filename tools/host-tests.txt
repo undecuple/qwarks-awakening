@@ -5,6 +5,9 @@
 #:allow-skip port/rc/tests/run_hdd0_overlay_test.sh the cellFs part SKIPs without the lift of the player's EBOOT (never in CI); the overlay part runs
 #:allow-skip port/rc/tests/run_rc_display_test.sh the Windows compile of rc_display_ini.h SKIPs without x86_64-w64-mingw32-g++ (only .#win has it; .#ci has no MinGW); the host, ASan/UBSan parts run
 #:allow-skip port/rc/tests/run_rc_settings_test.sh the Windows compiles of cellPad.c (6011), rc_settings.cpp and rc_keybinds_shared.c SKIP without MinGW (only .#win); the host, ASan/UBSan and host-compile parts run
+#:allow-skip port/rc/tests/run_ppu_soft_fma_test.sh the MinGW + Wine half SKIPs without x86_64-w64-mingw32-gcc and wine (only .#win plus system wine); the native half (and the reference cross-check) SKIPs in .#win, which has no native gcc/clang
+#:allow-skip port/rc/tests/run_lightshrubs_native_test.sh the native-against-lifted part SKIPs without the RC1 lift (game-derived, never in CI) and the MinGW syntax check without x86_64-w64-mingw32-gcc (only .#win); in .#win the host runs SKIP; the lift rewrite, compile and switch parts run
+#:allow-skip port/rc/tests/run_rc_program_check_test.sh the MinGW compile SKIPs without x86_64-w64-mingw32-g++ (only .#win has it); in .#win the host build SKIPs (no native cc); the other half runs
 port/rc/tests/fios_index_check.py
 port/rc/tests/run_cube_face_test.sh
 port/rc/tests/run_dxt_alias_test.sh
@@ -60,12 +63,32 @@ port/rc/tests/run_spu_sse41_list_test.sh
 port/rc/tests/run_a4o_jobdiag_test.sh
 port/rc/tests/run_ffa_lua_errmsg_test.sh
 port/rc/tests/run_igjob_callback_brsl_test.sh
+port/rc/tests/run_igjob_span_test.sh
 port/rc/tests/run_rsx_translator_id_test.sh
 tools/test_run_host_tests.py
 port/rc/tests/run_gcm_r137_test.sh
 port/rc/tests/run_pad_script2_test.sh
 port/rc/tests/run_tex_gather_test.sh
+port/rc/tests/run_winoff_test.sh
+port/rc/tests/run_surf_bpp_test.sh
 port/rc/tests/run_draw_skip_test.sh
+port/rc/tests/run_engine_parity_tests.sh
+port/rc/tests/run_eng_winoff_test.sh
+port/rc/tests/run_eng_gbpp_test.sh
+port/rc/tests/run_eng_tex_gather_test.sh
+port/rc/tests/run_ppu_soft_fma_test.sh
+port/rc/tests/run_vg_reuse_test.sh
+port/rc/tests/run_vg_span_reuse_test.sh
+port/rc/tests/run_vg_span_diag_test.sh
+port/rc/tests/run_vg_span_gen_test.sh
+port/rc/tests/run_pt_kick_test.sh
+port/rc/tests/run_wws_list_probe_test.sh
+port/rc/tests/run_gcm_vsync_flip_test.sh
+port/rc/tests/run_spu_park_hook_test.sh
+port/rc/tests/run_igjob_plugin_test.sh
+port/rc/tests/run_lightshrubs_native_test.sh
+port/rc/tests/run_spu_lifter_fall_off_exit_test.sh
+port/rc/tests/run_rc_program_check_test.sh
 # Not run by this list (they need a recompiled game, game data or tools that are not in this repository):
 #   run_acit_lua_ljmp_test.sh
 #   run_bink_tests.sh
@@ -81,4 +104,6 @@ port/rc/tests/run_draw_skip_test.sh
 #   run_qfb_lua_errmsg_test.sh
 #   run_qfb_lua_ljmp_test.sh
 #   run_rsx_float32_test.sh
+#   run_rsx_frames_in_flight_test.sh
 #   run_rsx_rgba16f_test.sh
+#   run_vk_copy_rect_test.sh

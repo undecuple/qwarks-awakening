@@ -1,6 +1,7 @@
 /* Host test of port/rc/a4o/a4o_jobdiag.h (RC_JOBWAIT_TRACE keyed by caller, RC_IGJOB_PROF per-job time); run by
  * run_a4o_jobdiag_test.sh. Guest memory is a calloc'd 256 MB buffer (pages stay untouched but for the strings). */
 #include "a4o_jobdiag.h"
+#include "a4o_igjobcap.h"   /* rc_igjob_span_image: the hooks' kernel match (rc_igjob_code_image_at) */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,6 +104,25 @@ int main()
     CHECK(ig_close(&op, IG_JOBCALL_RET, 7, 160) == 60, "close dt");
     CHECK(ig_close(&op, IG_JOBCALL_RET, 7, 170) == -1, "closed twice");
 
+    /* igjob as in the game: the kernel is a resident code span (image 51, LS 0x3F580 + 0x480, patches 7038/7039) of
+     * the igPm policy context, whose ctx->image_id is -1 (patch 7034). ig_prof_hook takes the image from the span
+     * holding the call site (rc_igjob_code_image_at(ctx, rp - 4) = this lookup over ctx->resident_code[]). */
+    {
+        struct rc_code_span sp[4] = {{0x00100u, 0x2000u, 63}, {0x3F580u, 0x480u, 51}, {0, 0, 0}, {0, 0, 0}};
+        int img = rc_igjob_span_image(sp, 4, IG_JOBCALL_RET - 4, -1);
+        memset(&op, 0, sizeof op);
+        CHECK(img == 51 && ig_open(&op, img, IG_JOBCALL_RET, 7, ls, 200) && ig_close(&op, IG_JOBCALL_RET, 7, 230) == 30,
+              "ctx image -1, kernel span 51 at the call site: image %d, not opened", img);
+        sp[1].image_id = 50;                                  /* another image owns the span: rejected */
+        img = rc_igjob_span_image(sp, 4, IG_JOBCALL_RET - 4, -1);
+        memset(&op, 0, sizeof op);
+        CHECK(img == 50 && !ig_open(&op, img, IG_JOBCALL_RET, 7, ls, 200), "span owner 50 opens (image %d)", img);
+        sp[1].image_id = 51; sp[1].size = 0x300;              /* the span ends before the call site: ctx image -1 */
+        img = rc_igjob_span_image(sp, 4, IG_JOBCALL_RET - 4, -1);
+        CHECK(img == -1 && !ig_open(&op, img, IG_JOBCALL_RET, 7, ls, 200), "call site outside the span opens (%d)", img);
+        CHECK(rc_igjob_span_image(sp, 0, IG_JOBCALL_RET - 4, 51) == 51, "no span: the context image is kept");
+    }
+
     /* per-job table and report */
     static IgTab ig;
     ig_note(&ig, 0x00CAC780u, 0xE01000, 2, 1000);
@@ -116,13 +136,52 @@ int main()
     char got[2048] = {0};
     size_t nr = fread(got, 1, sizeof got - 1, f); got[nr] = 0;
     fclose(f);
-    const char* want_ig = "[igjob] qpc=5s IndexTrim ea 00CAC780 n 3 ms 6.0 max 3.00 | spu2 1/1.0 spu3 1/2.0 spu4 1/3.0\n"
-                          "[igjob] qpc=5s igAnim ea 00D51C80 n 1 ms 0.5 max 0.50 | spu2 1/0.5\n"
-                          "[igjob] qpc=5s ? ea 00D0E180 n 1 ms 0.1 max 0.10 | spu7 1/0.1\n";
+    const char* want_ig = "[igjob] qpc=5s IndexTrim ea 00CAC780 n 3 ms 6.0 max 3.00 | spu2 1/1.0 spu3 1/2.0 spu4 1/3.0"
+                          " | park 0.0 cpu 6.0 waits 0 | spu2 0.0/1.0 spu3 0.0/2.0 spu4 0.0/3.0\n"
+                          "[igjob] qpc=5s igAnim ea 00D51C80 n 1 ms 0.5 max 0.50 | spu2 1/0.5"
+                          " | park 0.0 cpu 0.5 waits 0 | spu2 0.0/0.5\n"
+                          "[igjob] qpc=5s ? ea 00D0E180 n 1 ms 0.1 max 0.10 | spu7 1/0.1"
+                          " | park 0.0 cpu 0.1 waits 0 | spu7 0.0/0.1\n";
     CHECK(!strcmp(got, want_ig), "report\n got:\n%s want:\n%s", got, want_ig);
     f = tmpfile();
     CHECK(ig_report(&ig, mem, 6.0, 0.001, f) == 0, "the table is cleared after a report");
     fclose(f);
+
+    /* park / cpu (runtime patch 7151's hook through ig_park), on a tick clock (1 tick = 1 us here):
+     * a persistent server job open 1000 ticks that parks 300 + 600 (two parked reads) reports park 900, cpu 100;
+     * a job that never parks reports park 0, cpu = wall; parks outside an open call and a phase 1 without its phase 0
+     * are not counted; a call closed while parked counts the park up to the close. */
+    {
+        IgOpen p; memset(&p, 0, sizeof p);
+        CHECK(!ig_park(&p, 0, 10) && !ig_park(&p, 1, 50) && p.park == 0 && p.waits == 0, "park outside a job counted");
+        CHECK(ig_open(&p, 51, IG_JOBCALL_RET, 7, ls, 1000), "open");
+        CHECK(!ig_park(&p, 1, 1010) && p.park == 0, "phase 1 without phase 0 counted");
+        ig_park(&p, 0, 1050); CHECK(ig_park(&p, 1, 1350) == 1, "park closed");
+        ig_park(&p, 0, 1380); ig_park(&p, 1, 1980);
+        const long long dt = ig_close(&p, IG_JOBCALL_RET, 7, 2000);
+        CHECK(dt == 1000 && p.park == 900 && p.waits == 2, "server job: dt %lld park %lld waits %u", dt, p.park, p.waits);
+        ig_note(&ig, 0x00D00000u, 0xE01000, 0, dt, p.park, p.waits);
+        ig_note(&ig, 0x00D00000u, 0xE01000, 0, dt, p.park, p.waits);   /* a second frame on spu0 */
+        CHECK(ig_open(&p, 51, IG_JOBCALL_RET, 7, ls, 3000) && p.park == 0 && p.waits == 0, "open resets the park");
+        const long long dt2 = ig_close(&p, IG_JOBCALL_RET, 7, 3400);
+        CHECK(dt2 == 400 && p.park == 0 && p.waits == 0, "compute job: dt %lld park %lld", dt2, p.park);
+        ig_note(&ig, 0x00CAC780u, 0xE01100, 2, dt2, p.park, p.waits);
+        ig_open(&p, 51, IG_JOBCALL_RET, 7, ls, 4000);   /* closed while parked (a lost phase 1): park to the close */
+        ig_park(&p, 0, 4100); ig_park(&p, 0, 4200);     /* a second phase 0 restarts the open park */
+        CHECK(ig_close(&p, IG_JOBCALL_RET, 7, 4500) == 500 && p.park == 300 && p.waits == 1, "closed parked: park %lld",
+              p.park);
+        ig_note(&ig, 0x00D00000u, 0xE01000, 1, 500, p.park, p.waits);
+        f = tmpfile();
+        CHECK(ig_report(&ig, mem, 7.0, 0.001, f) == 2, "two park lines");
+        rewind(f);
+        nr = fread(got, 1, sizeof got - 1, f); got[nr] = 0;
+        fclose(f);
+        const char* want_pk = "[igjob] qpc=7s IndexTrim ea 00D00000 n 3 ms 2.5 max 1.00 | spu0 2/2.0 spu1 1/0.5"
+                              " | park 2.1 cpu 0.4 waits 5 | spu0 1.8/0.2 spu1 0.3/0.2\n"
+                              "[igjob] qpc=7s igAnim ea 00CAC780 n 1 ms 0.4 max 0.40 | spu2 1/0.4"
+                              " | park 0.0 cpu 0.4 waits 0 | spu2 0.0/0.4\n";
+        CHECK(!strcmp(got, want_pk), "park report\n got:\n%s want:\n%s", got, want_pk);
+    }
     for (uint32_t i = 0; i < IG_JOBS + 3; i++) ig_note(&ig, 0x00C00000u + i * 0x100u, 0, 2, 1);
     CHECK(ig.nj == IG_JOBS && ig.dropped == 3, "jobs %u dropped %llu", ig.nj, (unsigned long long)ig.dropped);
 
@@ -149,7 +208,7 @@ int main()
     free(mem);
     if (g_fail) return 1;
     printf("PASS test_a4o_jobdiag: entry addresses, guarded names, 512 caller rows + dropped count, caller line "
-           "format, kernel job-call open/close by return pc and depth, per-job/per-SPU report, the shared table "
+           "format, kernel job-call open/close by return pc and depth, per-job/per-SPU report, park/cpu split (7151 hook), the shared table "
            "from 8 threads under the lock\n");
     return 0;
 }

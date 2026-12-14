@@ -1,0 +1,216 @@
+R&C patch 7153 (2026-12-10): 12 resident code slots per SPU context (was 4) and a 255-entry overlay source table
+(was 128).
+
+Why: ctx->resident_code[4] held A4O's igPm kernel + a job + igCollNarrow's two format-B overlays (s.43). igFXVis (s.44)
+keeps up to 5 plugin buffers resident beside the kernel and itself (7), and they stay resident while the next job runs
+(only a GET overlapping them drops them): kernel + next job + its 2 overlays + 5 plugins = 9. With 4 slots every
+placement past the 4th printed "[spu-ovl] no free resident code span" and ran interpreted. The source table: A4O
+registers 32 ig regions (kernel, 27 jobs, 4 overlays) + its job-module signatures; the 99 plugins bring it to ~134,
+over SPU_OVL_SRC_MAX 128 (later registrations were dropped silently by the bound checks).
+What:
+- runtime/spu/spu_context.h: SPU_RESIDENT_CODE_SLOTS (default 12u, #ifndef so a test can build the old 4);
+  resident_code[SPU_RESIDENT_CODE_SLOTS]; spu_ib_guess_ok's loop.
+- runtime/spu/spu_channels.c: every resident_code loop (spu_resident_code_owner, spu_lifted_lookup_full,
+  spu_overlay_note_get's clear and fill loops, the indirect-branch slot test) iterates SPU_RESIDENT_CODE_SLOTS;
+  SPU_OVL_SRC_MAX 255 (the bucket chains hold index + 1 in a uint8_t: static-asserted ceiling); the EA prefilter set
+  SPU_OVL_EA_SET 1024 (it must hold 4 x the sources; static-asserted) with a 10-bit hash.
+- runtime/spu/spu_interp.c: the interpreter's owner credit, rejoin probe and R&C 7039 resident rejoin loops.
+- tests: test_spu_lifted_start.c and test_spu_overlay_allsize.c iterate the bound (the "table full" case fills all
+  slots); tools/test_spu_overlay_allsize.py's drop-residency mutant matches the new loop text.
+Cost [read]: +224 bytes per spu_context (28-byte slots); each loop tests image_id first, so an empty slot is one load;
+the lookups sit behind the dispatch cache (KZ3 1124). The one per-step user is the interpreter's R&C 7039 rejoin
+test for image -1 contexts (rc_interp_resident_rejoin, every interpreted instruction): 12 image_id tests instead of 4,
+only while something runs interpreted. Static tables: s_ovl_src ~+8 KB, EA set +2.5 KB.
+Users outside the runtime: port/rc/a4o/a4o_igjobcap.c copies NSPAN from sizeof (follows); tools/spu/jobreplay/capsim.c
+sets slots 0/1 only.
+Test: port/rc/tests/run_igjob_plugin_test.sh `slots` (kernel + job + 7 plugin placements resident at once, the last
+one lifted; the same test built with -DSPU_RESIDENT_CODE_SLOTS=4u runs it interpreted with the "no free" line), and
+the existing run_igjob_span / run_igjob_rejoin / run_igjob_callback_brsl tests. Host only: not run in the game.
+
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -83,6 +83,12 @@
+ 
+ /* Local store size: 256 KB */
+ #define SPU_LS_SIZE         (256 * 1024)
++/* R&C patch 7153: resident code spans per context (ctx->resident_code). Was 4: the igPm kernel + a job + igCollNarrow's
++ * two format-B overlays filled them; A4O igFXVis adds up to 5 plugin buffers (s.44), which stay resident while the next
++ * job runs (kernel + job + 2 overlays + 5 = 9), so 12. Every user iterates this bound; empty slots cost one load. */
++#ifndef SPU_RESIDENT_CODE_SLOTS
++#define SPU_RESIDENT_CODE_SLOTS 12u
++#endif
+ #define SPU_LS_MASK         (SPU_LS_SIZE - 1)
+ 
+ /* ---------------------------------------------------------------------------
+@@ -349,7 +355,8 @@
+      * overlay is now resident; dispatch retries a missed lookup against it. */
+     int resident_ovl;
+     /* Independently streamed code buffers can coexist with the policy overlay.
+-     * Each mapping records which translated image owns that local-store span. */
++     * Each mapping records which translated image owns that local-store span.
++     * R&C patch 7153: SPU_RESIDENT_CODE_SLOTS of them (was 4). */
+     struct {
+         uint32_t lsa, size, source_ea;
+         int image_id;
+@@ -360,7 +367,7 @@
+          * (spu_overlay_register_region_reloc): its functions are registered at
+          * canon + offset, wherever the title placed this copy. 0 = ordinary placed lift. */
+         uint32_t canon;
+-    } resident_code[4];
++    } resident_code[SPU_RESIDENT_CODE_SLOTS];
+     /* Placement minus canonical base of the relocatable code running now (spu_lifter.py
+      * --reloc): lifted relocatable code adds it to every address it derives from its own
+      * pc. Set by the dispatcher on entry into such code; only that code reads it. */
+@@ -1387,7 +1394,7 @@
+         if (g_spu_task_pol_big || ov >= 1024u || (g_spu_task_pol_bits[ov / 64] >> (ov % 64) & 1)) return 0;
+         if (g_spu_task_entry_bits[(g >> 2) & 15] >> ((g >> 6) & 63) & 1) return 0;
+     }
+-    for (unsigned slot = 0; slot < 4; ++slot)
++    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+         if (ctx->resident_code[slot].image_id && g >= ctx->resident_code[slot].lsa &&
+             g - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size)
+             return 0;
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2243,7 +2243,7 @@
+  * only outside such spans). */
+ static inline int spu_resident_code_owner(const spu_context* ctx, uint32_t lsa)
+ {
+-    for (unsigned slot = 0; slot < 4; ++slot)
++    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+         if (ctx->resident_code[slot].image_id && lsa >= ctx->resident_code[slot].lsa &&
+             lsa - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size)
+             return ctx->resident_code[slot].image_id;
+@@ -2256,7 +2256,7 @@
+      * resolution and the first two usually miss, which is exactly the case a
+      * generation-keyed memo answers without walking the hash chain again. */
+     if (!ctx) return (spu_lifted_fn)spu_lookup_memoized(lsa, 0);
+-    for (unsigned slot = 0; slot < 4; ++slot)
++    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+         if (ctx->resident_code[slot].image_id &&
+             lsa >= ctx->resident_code[slot].lsa &&
+             lsa - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+@@ -2390,7 +2390,10 @@
+                  uint32_t canon; } spu_ovl_src;
+ /* 6 FMOD codec/DSP overlays + up to 89 WWS job-code modules (all stream into
+  * the same job code buffer at LS 0x4000, dispatched by content signature). */
+-#define SPU_OVL_SRC_MAX 128
++/* R&C patch 7153: 255 (was 128): A4O registers ~35 sources before igFXVis's 99 plugin blobs (s.44). The chains below
++ * hold index + 1 in a uint8_t, so 255 is the ceiling. */
++#define SPU_OVL_SRC_MAX 255
++_Static_assert(SPU_OVL_SRC_MAX <= 255, "s_ovl_next / s_ovl_*_head hold index + 1 in a uint8_t");
+ static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
+ static int s_ovl_src_count = 0;
+ /* KZ3 patch 1090 (SPU pass 67): spu_overlay_note_get scanned every registered source on every MFC GET (a memcmp per
+@@ -2447,10 +2450,11 @@
+  * removed, and an EA is inserted before the source count that publishes its
+  * entry is release-stored. spu_overlay_note_get acquire-loads the count
+  * before probing, so any entry the scan would visit is already in the set. */
+-#define SPU_OVL_EA_SET 512u
++#define SPU_OVL_EA_SET 1024u   /* R&C patch 7153: was 512 (4 x 128 sources); 4 x 255 sources now */
++_Static_assert(SPU_OVL_EA_SET >= 4u * SPU_OVL_SRC_MAX && (SPU_OVL_EA_SET & (SPU_OVL_EA_SET - 1)) == 0, "EA set: 4 x sources, power of 2");
+ static uint32_t s_ovl_ea_set[SPU_OVL_EA_SET];
+ static uint8_t s_ovl_ea_used[SPU_OVL_EA_SET];
+-static unsigned spu_ovl_ea_slot(uint32_t ea) { return (ea * 0x9E3779B1u) >> 23; }
++static unsigned spu_ovl_ea_slot(uint32_t ea) { return (ea * 0x9E3779B1u) >> 22; }   /* top 10 bits: SPU_OVL_EA_SET */
+ static void spu_ovl_ea_add(uint32_t ea)
+ {
+     for (unsigned i = spu_ovl_ea_slot(ea), n = 0; n < SPU_OVL_EA_SET; ++n, i = (i + 1) & (SPU_OVL_EA_SET - 1)) {
+@@ -2917,7 +2921,7 @@
+     uint32_t lsa = (uint32_t)(ls - ctx->ls);
+     spu_ovl_dump(ctx, ea, lsa, ls, size);
+     rc_spu_getlog(ctx, ea, lsa, ls, size);
+-    for (unsigned slot = 0; slot < 4; ++slot) {
++    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot) {
+         if (!ctx->resident_code[slot].image_id) continue;
+         uint32_t base = ctx->resident_code[slot].lsa;
+         uint32_t end = base + ctx->resident_code[slot].size;
+@@ -2940,7 +2944,7 @@
+                 if (lsa + o->span > SPU_LS_SIZE) return;
+                 /* Verified code was lifted for one load address. */
+                 /* Verified sources at another load address were skipped by spu_ovl_find (patch 1090). */
+-                for (unsigned slot = 0; slot < 4; ++slot) {
++                for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot) {
+                     /* A relocatable image takes over its own previous placement's slot: each load
+                      * lands somewhere new, and stale copies would fill the slots. */
+                     if (ctx->resident_code[slot].image_id && ctx->resident_code[slot].lsa != lsa &&
+@@ -3596,7 +3600,7 @@
+             return NULL;
+         }
+     }
+-    for (unsigned slot = 0; slot < 4; ++slot)
++    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+         if (ctx->resident_code[slot].image_id && t >= ctx->resident_code[slot].lsa &&
+             t - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+             SPU_HS(8);
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -488,7 +488,7 @@
+         /* Credit an entry inside a resident code region to the image that
+          * owns it, so the list names the lift that's missing the entry. */
+         uint32_t pc = start_lsa & 0x3FFFC, key = pc; int owner = ctx->image_id;
+-        for (unsigned s = 0; s < 4; ++s)
++        for (unsigned s = 0; s < SPU_RESIDENT_CODE_SLOTS; ++s)
+             if (ctx->resident_code[s].image_id && pc >= ctx->resident_code[s].lsa &&
+                 pc - ctx->resident_code[s].lsa < ctx->resident_code[s].size) {
+                 owner = ctx->resident_code[s].image_id;
+@@ -518,7 +518,7 @@
+     if (s_ovl_rejoin < 0) { const char* e = getenv("SPU_INTERP_OVL_REJOIN"); s_ovl_rejoin = (e && *e == '0') ? 0 : 1; }
+     /* KZ3 patch 1123 (upstream #420): a bounded resident code span is authoritative, as in indirect dispatch:
+      * neither the overlay probe nor patch 1078's located lookup may serve another image's function inside it. */
+-    for (unsigned slot = 0; slot < 4; ++slot)
++    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+         if (ctx->resident_code[slot].image_id && pc >= ctx->resident_code[slot].lsa &&
+             pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size)
+             return spu_lifted_lookup(ctx, pc);
+@@ -538,7 +538,7 @@
+ /* R&C patch 7039: lifted code inside one of the context's bounded resident code spans, for an image -1 context. Only
+  * a resident span answers: such a context has no primary image whose functions could stand for the live bytes. */
+ static inline int rc_interp_resident_rejoin(const spu_context* ctx, uint32_t pc) {
+-    for (unsigned slot = 0; slot < 4; ++slot)
++    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+         if (ctx->resident_code[slot].image_id && pc >= ctx->resident_code[slot].lsa &&
+             pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size)
+             return spu_lifted_lookup(ctx, pc) != NULL;
+diff --git a/runtime/spu/tests/test_spu_lifted_start.c b/runtime/spu/tests/test_spu_lifted_start.c
+--- a/runtime/spu/tests/test_spu_lifted_start.c
++++ b/runtime/spu/tests/test_spu_lifted_start.c
+@@ -415,7 +415,7 @@
+     check(c->reloc_delta == 0x13450, "reloc: a cache hit restores the delta");
+     check(spu_lifted_lookup(c, 0x10000) == NULL, "reloc: the canonical address itself is not served");
+     spu_overlay_note_get(c, 0x900000, c->ls + 0x30000, 16);
+-    int n = 0; for (unsigned s = 0; s < 4; ++s) n += c->resident_code[s].image_id == 140;
++    int n = 0; for (unsigned s = 0; s < SPU_RESIDENT_CODE_SLOTS; ++s) n += c->resident_code[s].image_id == 140;
+     check(n == 1, "reloc: a new placement takes over the image's slot");
+     check(spu_lifted_lookup(c, 0x30040) == rl_fn1 && c->reloc_delta == 0x20000, "reloc: new placement, new delta");
+     check(spu_lifted_lookup(c, 0x23450) == NULL, "reloc: the old placement is no longer resident");
+diff --git a/runtime/spu/tests/test_spu_overlay_allsize.c b/runtime/spu/tests/test_spu_overlay_allsize.c
+--- a/runtime/spu/tests/test_spu_overlay_allsize.c
++++ b/runtime/spu/tests/test_spu_overlay_allsize.c
+@@ -83,9 +83,9 @@
+     memset(c->resident_code,0,sizeof c->resident_code);c->resident_ovl=19;
+     spu_overlay_note_get(c,0x73000000,c->ls+SPU_LS_SIZE-0x100,16);
+     CHECK(!c->resident_code[0].image_id && c->resident_ovl==19);
+-    for(unsigned i=0;i<4;++i){c->resident_code[i].image_id=800+i;c->resident_code[i].lsa=0x3000+i*0x100;c->resident_code[i].size=16;}
++    for(unsigned i=0;i<SPU_RESIDENT_CODE_SLOTS;++i){c->resident_code[i].image_id=800+i;c->resident_code[i].lsa=0x3000+i*0x100;c->resident_code[i].size=16;}
+     spu_overlay_note_get(c,0x73000000,c->ls+0x27000,512);
+-    for(unsigned i=0;i<4;++i)CHECK(c->resident_code[i].image_id==(int)(800+i));
++    for(unsigned i=0;i<SPU_RESIDENT_CODE_SLOTS;++i)CHECK(c->resident_code[i].image_id==(int)(800+i));
+     memset(c->resident_code,0,sizeof c->resident_code);
+ }
+ static void list_resume(spu_context* c)
+diff --git a/tools/test_spu_overlay_allsize.py b/tools/test_spu_overlay_allsize.py
+--- a/tools/test_spu_overlay_allsize.py
++++ b/tools/test_spu_overlay_allsize.py
+@@ -65,7 +65,7 @@
+     if args.mutants:
+         changes={
+             'reject-matches':('!spu_ovl_ea_known(ea)', '1'),
+-            'drop-residency':('    for (unsigned slot = 0; slot < 4; ++slot) {\n        if (!ctx->resident_code[slot].image_id) continue;', '    for (unsigned slot = 4; slot < 4; ++slot) {\n        if (!ctx->resident_code[slot].image_id) continue;'),
++            'drop-residency':('    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot) {\n        if (!ctx->resident_code[slot].image_id) continue;', '    for (unsigned slot = SPU_RESIDENT_CODE_SLOTS; slot < SPU_RESIDENT_CODE_SLOTS; ++slot) {\n        if (!ctx->resident_code[slot].image_id) continue;'),
+             'ignore-signatures':('!atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)', '1'),
+             'late-signature-flag':('        atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);\n        __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);',
+                                     '        __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);\n        atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);'),

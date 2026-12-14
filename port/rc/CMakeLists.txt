@@ -362,6 +362,19 @@ if(SPU_SOURCES)
             message(STATUS "Lifted SPU with -msse4.1: ${RC_SPU_SSE41_DONE}")
         endif()
     endif()
+    # Native kernels behind lifted functions (tools/spu/native_hooks.py, R&C 2026-12-10): the hooked jobs' TUs include
+    # port/rc/spu_native/rc_spu_native_lifted.h. Only those TUs get the include dir (the others keep their command).
+    # Every kernel is off until its switch is set (RC_NATIVE_LIGHTSHRUBS for jobmod_24a6b4a806a9_e1390: RC1, RC2,
+    # RC3, DLHD). The kernel is compiled into the lifted TU itself, so it has that TU's flags and float helpers.
+    set(RC_SPU_NATIVE_JOBS jobmod_24a6b4a806a9_e1390)
+    foreach(src IN LISTS SPU_LIFTED)
+        get_filename_component(img "${src}" DIRECTORY)
+        get_filename_component(img "${img}" NAME)
+        if(img IN_LIST RC_SPU_NATIVE_JOBS)
+            set_property(SOURCE "${src}" APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/spu_native")
+            message(STATUS "Lifted SPU with a native hook: ${img}")
+        endif()
+    endforeach()
 endif()
 # The runtime's private -msse4.1 flag is invisible to rc_cpu_check.c. Check
 # the actual runtime options as well as lifted images before guarding startup.

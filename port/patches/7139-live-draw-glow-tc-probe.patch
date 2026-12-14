@@ -1,0 +1,401 @@
+R&C patch 7139 (2026-12-03): third debug probe for the A4O location-1 prompt glow squares (DIAGNOSTIC, off unless set).
+
+Problem: probes 7137/7138 point to the mip footprint of the prompt glow. The texture and sampler signature alone
+cannot show the coordinates and screen-space positions the translated vertex program provides for that draw.
+Change (rsx_live_draw.c, debug only): LD_GLOW_TC=N captures the first N submitted draws that match 7138 (v2,
+2026-12-07: N was fixed at 1, and the first match proved a zero-area instance). Log the
+vertex references and decoded inputs, bound VP constants, guest and host viewport state, and texture 0 sampler
+state. Write the translated vertex shader to glow-vp-1203.hlsl in the current directory.
+Workaround: none (diagnostic only). Remove after the cause is fixed.
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -9617,28 +9617,35 @@
+     if (logs++ < 8) fprintf(stderr, "[wpos-aa] %u WPOS read(s) scaled to pixels (%ux%u samples per pixel)\n", (u32)n, ax, ay);
+     return (int)n;
+ }
++/* Caller holds the translator lock (the VP emitter uses shared scratch). */
++static int ld_xlate_vp(const ld_xl_in* in, char* vs_hlsl, size_t vs_sz)
++{
++    const u8* vp_uc = in->vp_uc;
++    const u32 vp_bytes = in->vp_instrs * 16u, vtex_mask = in->vtex_mask;
++    const rsx_vertex_layout_plan* masked_layout = in->layout;
++    rsx_vp_set_branch_base(in->vp_start);
++    rsx_vp_set_branch_bits(in->vp_branch_bits);
++    return masked_layout && in->vgpu   /* patch 2076 */
++        ? rsx_vp_decompile_vgpu_ex(
++            vp_uc, vp_bytes, vtex_mask, masked_layout->mask,
++            vs_hlsl, vs_sz)
++        : masked_layout
++        ? rsx_vp_decompile_compact_ex(
++            vp_uc, vp_bytes, vtex_mask, masked_layout->mask,
++            vs_hlsl, vs_sz)
++        : rsx_vp_decompile_ex(
++            vp_uc, vp_bytes, vtex_mask, vs_hlsl, vs_sz);
++}
++
+ static void ld_xlate(const ld_xl_in* in, char* vs_hlsl, size_t vs_sz, char* ps_hlsl, size_t ps_sz, int* vi_out, int* fi_out)
+ {
+-    const u8* vp_uc = in->vp_uc; const u32 vp_instrs = in->vp_instrs; const u32 vtex_mask = in->vtex_mask;
+-    const rsx_vertex_layout_plan* masked_layout = in->layout;
+     const u8* fp_uc = in->fp_uc; const u32 fp_size = in->fp_size, fp_ctrl = in->fp_ctrl, cube_mask = in->cube_mask;
+     const render_state_t rs = *in->rs;
+     const u32 shadow_mask = in->shadow_mask, unnorm_mask = in->unnorm_mask, argb_mask = in->argb_mask, srgb_out = in->srgb_out;
+     const u8* shadow_zfunc = in->shadow_zfunc; const u32 (*unnorm_dim)[3] = in->unnorm_dim;
+     const u64 gamma_mask = in->gamma_mask; const u16* argb_remap = in->argb_remap;
+     ld_xl_lock();
+-    rsx_vp_set_branch_base(in->vp_start);
+-    rsx_vp_set_branch_bits(in->vp_branch_bits);
+-    const int vi = masked_layout && in->vgpu   /* patch 2076 */
+-        ? rsx_vp_decompile_vgpu_ex(
+-            vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
+-            vs_hlsl, vs_sz)
+-        : masked_layout
+-        ? rsx_vp_decompile_compact_ex(
+-            vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
+-            vs_hlsl, vs_sz)
+-        : rsx_vp_decompile_ex(
+-            vp_uc, vp_instrs * 16, vtex_mask, vs_hlsl, vs_sz);
++    const int vi = ld_xlate_vp(in, vs_hlsl, vs_sz);
+     u32 decompiled_constant_count = 0;
+     int fi;
+     if (ld_fp_constants_buffered()) {
+@@ -16094,25 +16101,30 @@
+     memset(&g_ld_trg, 0, sizeof g_ld_trg);
+ }
+
++/* Keep the texture, target and render-state signature shared by the glow probes. */
++static int ld_glow_draw_matches(const rsx_dsp_texture* t)
++{
++    if (!t->enabled || !ld_glow_gpu_texture(t) || t->mipmaps != 6u ||
++        t->wrap != 0x00730101u || t->filter != 0x02062000u || t->control0 != 0x80028000u ||
++        t->remap != 0x0000AAE4u)
++        return 0;
++
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    if (sf.color_offset[0] != 0x880000u) return 0;
++    render_state_t rs;
++    decode_render_state(&rs);
++    return rs.blend_enable && rs.sf_rgb == 0x302u && rs.df_rgb == 1u && rs.eq_rgb == 0x8006u &&
++           rs.alpha_test_enable && rs.alpha_func == 0x206u && rs.alpha_ref_raw == 1u &&
++           rs.alpha_ref_format == 8u;
++}
++
+ static void ld_glow_gpu_draw(u32 slot, u32 sampler, D3D12_GPU_DESCRIPTOR_HANDLE table)
+ {
+     if (!ld_glow_gpu_active() || !table.ptr) return;
+     rsx_dsp_texture t;
+     rsx_dsp_get_texture(&g.rsx, 0, &t);
+-    if (!t.enabled || !ld_glow_gpu_texture(&t) || t.mipmaps != 6u ||
+-        t.wrap != 0x00730101u || t.filter != 0x02062000u || t.control0 != 0x80028000u ||
+-        t.remap != 0x0000AAE4u)
+-        return;
+-
+-    rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
+-    if (sf.color_offset[0] != 0x880000u) return;
+-    render_state_t rs;
+-    decode_render_state(&rs);
+-    if (!rs.blend_enable || rs.sf_rgb != 0x302u || rs.df_rgb != 1u || rs.eq_rgb != 0x8006u ||
+-        !rs.alpha_test_enable || rs.alpha_func != 0x206u || rs.alpha_ref_raw != 1u ||
+-        rs.alpha_ref_format != 8u)
+-        return;
++    if (!ld_glow_draw_matches(&t)) return;
+     g_glow_gpu_done = 1;
+
+     const u32 index = ld_tex_index_find(&t, t.remap & 0xFFFFu);
+@@ -16195,6 +16207,260 @@
+         }
+         offset += side * side;
+     }
++}
++
++static int g_glow_tc_done;   /* matches captured so far */
++
++/* LD_GLOW_TC=N captures the first N matching draws (1-64; v2: the first match can be a zero-area instance). */
++static int ld_glow_tc_active(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_GLOW_TC");
++        on = e ? atoi(e) : 0;
++        if (on < 0) on = 0;
++        if (on > 64) on = 64;
++    }
++    return g_glow_tc_done < on;
++}
++
++static void ld_glow_tc_vp(const rsx_vertex_layout_plan* layout, const u8* constants)
++{
++    const ld_pso_metadata* pso = &g_ld_current_pso;
++    ld_xl_in in = {0};
++    in.vp_start = pso->vp_start;
++    in.vp_uc = (const u8*)(g.rsx.vp + in.vp_start * 4u);
++    in.vp_instrs = pso->vp_instrs;
++    in.vp_branch_bits = rsx_dsp_reg(&g.rsx, 0x1FF8u);
++    in.vtex_mask = pso->vtex_mask;
++    in.layout = layout;
++    in.vgpu = dc.vg;
++    fprintf(stderr, "[glow-tc] vp_hash=%016llX vp_slot=%u vp_byte_offset=0x%X instrs=%u"
++            " vp_out_mask=0x%08X input_mask=0x%04X branches=0x%08X vtex=0x%X\n",
++            (unsigned long long)pso->vp_hash, in.vp_start, in.vp_start * 16u, in.vp_instrs,
++            rsx_dsp_reg(&g.rsx, 0x1FF4u), pso->input_mask, in.vp_branch_bits, in.vtex_mask);
++
++    enum { cap = 256 * 1024 };
++    char* hlsl = (char*)malloc(cap);
++    int translated = 0, saved = 0;
++    if (hlsl) {
++        ld_xl_lock();
++        translated = ld_xlate_vp(&in, hlsl, cap);
++        LeaveCriticalSection(&g_ld_xl_cs);
++    }
++    if (translated > 0) {
++        FILE* f = fopen("glow-vp-1203.hlsl", "wb");
++        if (f) {
++            saved = fputs(hlsl, f) >= 0;
++            if (fclose(f) != 0) saved = 0;
++        }
++        /* Read the emitted operands. The declaration vp_c[512] falls outside
++         * the bank. A relative operand can reach any slot after masking. */
++        u8 used[RSX_DSP_NUM_CONSTANTS] = {0};
++        int relative = 0;
++        const char* operand = hlsl;
++        while ((operand = strstr(operand, "vp_c[")) != NULL) {
++            operand += 5;
++            if (*operand == '(') {
++                relative = 1;
++                break;
++            }
++            char* end;
++            const unsigned long c = strtoul(operand, &end, 10);
++            if (end != operand && *end == ']' && c < RSX_DSP_NUM_CONSTANTS)
++                used[c] = 1;
++        }
++        fprintf(stderr, "[glow-tc] vp_constants=%s\n", relative ? "full-bank-relative" : "static-operands");
++        for (u32 c = 0; c < RSX_DSP_NUM_CONSTANTS; c++) {
++            if (!relative && !used[c]) continue;
++            float v[4];
++            memcpy(v, constants + c * sizeof v, sizeof v);
++            fprintf(stderr, "[glow-tc] c[%u]=%.9g %.9g %.9g %.9g\n",
++                    c, (double)v[0], (double)v[1], (double)v[2], (double)v[3]);
++        }
++    }
++    fprintf(stderr, "[glow-tc] vp_source=%s\n",
++            saved ? "glow-vp-1203.hlsl" : translated > 0 ? "write-failed" : "translation-unavailable");
++    free(hlsl);
++}
++
++enum { LD_GLOW_TC_REF_LIMIT = 8 };
++
++static u32 ld_glow_tc_refs(rsx_vertex_ref refs[LD_GLOW_TC_REF_LIMIT],
++                           const rsx_dsp_index_array* ia, int restart, u32 restart_value, u32 base_index)
++{
++    u32 n = 0;
++    if (dc.n_imm) {
++        while (n < dc.n_imm && n < LD_GLOW_TC_REF_LIMIT) {
++            refs[n] = (rsx_vertex_ref){n, 0};
++            n++;
++        }
++        return n;
++    }
++    for (u32 b = 0; b < dc.n_arr && n < LD_GLOW_TC_REF_LIMIT; b++)
++        for (u32 i = 0; i < dc.arr[b].count && n < LD_GLOW_TC_REF_LIMIT; i++)
++            refs[n++] = (rsx_vertex_ref){dc.arr[b].first + i, 0};
++    const u32 size = ia->is_u32 ? 4u : 2u;
++    for (u32 b = 0; b < dc.n_idx && n < LD_GLOW_TC_REF_LIMIT; b++) {
++        for (u32 i = 0; i < dc.idx[b].count && n < LD_GLOW_TC_REF_LIMIT; i++) {
++            const u64 off = (u64)ia->offset + ((u64)dc.idx[b].first + i) * size;
++            const u8* src = off + size <= 0x100000000ull ? guest_ptr(ia->location, (u32)off, size) : NULL;
++            if (!src) {
++                fprintf(stderr, "[glow-tc] guest index batch=%u item=%u unavailable\n", b, i);
++                return n;
++            }
++            n += rsx_vertex_refs_from_indices(refs + n, src, 1, ia->is_u32, restart, restart_value, base_index);
++        }
++    }
++    return n;
++}
++
++static void ld_glow_tc_vertices(const rsx_vertex_ref* refs, u32 count, const u8* vg_block)
++{
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, 0xFFFFu);
++    rsx_vertex_fetch_plan plan;
++    rsx_vertex_fetch_plan_init(&plan, &g.rsx, &layout, (rsx_vertex_guest_ptr_fn)g.guest_ptr, g.guest_user);
++    rsx_vertex_fetch_plan_set_inline(&plan, &g.rsx, dc.inl, dc.inl_bytes);
++    rsx_vertex_fetch_plan_prepare(&plan, refs, count);
++    if (dc.inl)
++        fprintf(stderr, "[glow-tc] inline_stride=%u\n", plan.inline_stride);
++    const u32 used = g_ld_current_pso.input_mask;
++    u32 enabled = 0;
++    for (u32 attr = 0; attr < 16u; attr++) {
++        const rsx_vertex_fetch_attr* a = &plan.attr[attr];
++        const int array_enabled = a->desc.type && a->desc.size;
++        if (array_enabled) enabled |= 1u << attr;
++        if (!array_enabled && !((used >> attr) & 1u)) continue;
++        fprintf(stderr, "[glow-tc] attr=%u vp_input=%u mode=%s format=0x%08X type=%u size=%u"
++                " stride=%u effective_stride=%u offset=0x%X loc=%u inline_offset=%u freq=%u modulo=%u\n",
++                attr, (used >> attr) & 1u, dc.n_imm ? "immediate" :
++                array_enabled ? (dc.inl ? "inline" : "array") : "register",
++                rsx_dsp_reg(&g.rsx, 0x1740u + attr * 4u),
++                a->desc.type, a->desc.size, a->desc.stride, a->stride,
++                a->desc.offset, a->desc.location, plan.inline_off[attr], a->desc.frequency, (plan.divider_mask >> attr) & 1u);
++    }
++
++    /* Reuse the renderer's CPU version of the GPU fetch, over the block
++     * prepared for this draw. Attributes outside the shader layout are still
++     * reported from the guest, using the port's ordinary CPU decoder. */
++    const u8* saved_block = g_vgv_blk;
++    const float* saved_lut = g_vgv_lut;
++    float* lut = vg_block ? (float*)malloc(RSX_VG_LUT_WORDS * sizeof(float)) : NULL;
++    if (lut) {
++        rsx_vg_lut_build(lut);
++        g_vgv_blk = vg_block;
++        g_vgv_lut = lut;
++    } else if (vg_block) {
++        fprintf(stderr, "[glow-tc] gpu-fetch decode unavailable (LUT allocation)\n");
++    }
++
++    for (u32 i = 0; i < count; i++) {
++        const rsx_vertex_ref* ref = &refs[i];
++        const u32 element = rsx_vg_element(ref);
++        float guest[16][4];
++        const float (*cpu)[4] = guest;
++        int readable = 1;
++        if (dc.n_imm)
++            cpu = dc.imm[ref->vertex_id];
++        else if (!ld_vertex_compact_payload())
++            cpu = dc.verts[i].a;
++        else
++            readable = rsx_vertex_fetch_one(&plan, ref, (u8*)guest);
++        fprintf(stderr, "[glow-tc] vertex=%u guest_id=%u base_index=%u element=%u\n",
++                i, ref->vertex_id, ref->base_index, element);
++        for (u32 attr = 0; attr < 16u; attr++) {
++            if (!(((enabled | used) >> attr) & 1u)) continue;
++            const float* v = cpu[attr];
++            const char* source = dc.n_imm ? "immediate" : "cpu";
++            float gpu[4];
++            if (lut && ((used >> attr) & 1u)) {
++                const rsx_vg_attr* t = &dc.vg_d.table[attr];
++                for (u32 c = 0; c < 4u; c++)
++                    gpu[c] = vg_fetch(t->base, t->stride, t->fmt, t->lim, t->dflt[c], element, c);
++                v = gpu;
++                source = "gpu-fetch";
++            } else if (!readable) {
++                fprintf(stderr, "[glow-tc] vertex=%u attr=%u unavailable\n", i, attr);
++                continue;
++            }
++            fprintf(stderr, "[glow-tc] vertex=%u attr=%u source=%s value=%.9g %.9g %.9g %.9g\n",
++                    i, attr, source, (double)v[0], (double)v[1], (double)v[2], (double)v[3]);
++        }
++    }
++    g_vgv_blk = saved_block;
++    g_vgv_lut = saved_lut;
++    free(lut);
++}
++
++static void ld_glow_tc_draw(u32 prim, int indexed, u32 count, u32 target, u32 sampler,
++                            const rsx_dsp_surface* sf, const rsx_dsp_viewport* vp,
++                            const D3D12_VIEWPORT* dvp, const D3D12_RECT* sc,
++                            const rsx_vertex_layout_plan* layout, const u8* cb, const u8* vg_block)
++{
++    rsx_dsp_texture t;
++    rsx_dsp_get_texture(&g.rsx, 0, &t);
++    if (!ld_glow_draw_matches(&t)) return;
++    g_glow_tc_done++;
++    fprintf(stderr, "[glow-tc] capture=%d\n", g_glow_tc_done);
++
++    fprintf(stderr, "[glow-tc] f=%u end=%llu pso=%016llX guest_prim=%u prim=%u d3d_indexed=%d"
++            " d3d_count=%u source_refs=%u vertices=%u inline_bytes=%u immediate=%u gpu_fetch=%d direct=%d\n",
++            g_ld_frames, (unsigned long long)g_ld_end_seq, (unsigned long long)g_ld_current_pso.key,
++            g.rsx.current_primitive, prim, indexed, count, dc.n_source_refs, dc.n_verts,
++            dc.inl_bytes, dc.n_imm, dc.vg, dc.vg_direct);
++    for (u32 b = 0; b < dc.n_arr; b++)
++        fprintf(stderr, "[glow-tc] array_batch=%u first=%u count=%u\n", b, dc.arr[b].first, dc.arr[b].count);
++    for (u32 b = 0; b < dc.n_idx; b++)
++        fprintf(stderr, "[glow-tc] index_batch=%u first=%u count=%u\n", b, dc.idx[b].first, dc.idx[b].count);
++    rsx_dsp_index_array ia;
++    rsx_dsp_get_index_array(&g.rsx, &ia);
++    const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
++    const int restart = !getenv("RSX_NO_RESTART") && rsx_dsp_restart_index_enabled(&g.rsx, ia.is_u32);
++    const u32 restart_value = rsx_dsp_restart_index(&g.rsx);
++    fprintf(stderr, "[glow-tc] index_loc=%u index_offset=0x%X index_bits=%u restart=%d restart_value=0x%X"
++            " vertex_base_offset=0x%X vertex_base_index=%u\n",
++            ia.location, ia.offset, ia.is_u32 ? 32u : 16u, restart, restart_value,
++            rsx_dsp_vertex_data_base_offset(&g.rsx), base_index);
++
++    float xf[8];
++    memcpy(xf, cb + RSX_DSP_NUM_CONSTANTS * 16u, sizeof xf);
++    fprintf(stderr, "[glow-tc] rt=0x%X rt_size=%ux%u rt_clip=%u,%u %ux%u aa=%ux%u\n",
++            sf->color_offset[0], g.surfaces[target].w, g.surfaces[target].h,
++            sf->clip_x, sf->clip_y, sf->clip_w, sf->clip_h, sf->aa_sx, sf->aa_sy);
++    fprintf(stderr, "[glow-tc] rsx_viewport=%u,%u %ux%u rsx_scissor=%08X/%08X"
++            " d3d_viewport=%.9g,%.9g %.9gx%.9g depth=%.9g..%.9g d3d_scissor=%ld,%ld..%ld,%ld\n",
++            vp->x, vp->y, vp->w, vp->h, rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL),
++            rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL), (double)dvp->TopLeftX, (double)dvp->TopLeftY,
++            (double)dvp->Width, (double)dvp->Height, (double)dvp->MinDepth, (double)dvp->MaxDepth,
++            (long)sc->left, (long)sc->top, (long)sc->right, (long)sc->bottom);
++    fprintf(stderr, "[glow-tc] rsx_scale=%.9g %.9g %.9g %.9g rsx_offset=%.9g %.9g %.9g %.9g\n",
++            (double)vp->scale[0], (double)vp->scale[1], (double)vp->scale[2], (double)vp->scale[3],
++            (double)vp->translate[0], (double)vp->translate[1], (double)vp->translate[2], (double)vp->translate[3]);
++    const u32 window = rsx_dsp_reg(&g.rsx, 0x1D88u);
++    fprintf(stderr, "[glow-tc] vp_scale=%.9g %.9g %.9g %.9g vp_offset=%.9g %.9g %.9g %.9g"
++            " rsx_shader_window=0x%08X rsx_window_origin=%u d3d_window_origin=top-left\n",
++            (double)xf[0], (double)xf[1], (double)xf[2], (double)xf[3],
++            (double)xf[4], (double)xf[5], (double)xf[6], (double)xf[7],
++            window, (window >> 12) & 0xFu);
++
++    /* This signature requires the exact DXT45 format byte, with UN clear. */
++    const D3D12_SAMPLER_DESC sd = decode_sampler(&t);
++    fprintf(stderr, "[glow-tc] tex0_format=0x%02X un=%u fp_coord_scale=1,1 dim=%u mips=%u rect=%ux%u"
++            " ctl0=0x%08X ctl1=0x%08X ctl3=0x%08X pitch=%u depth=%u\n",
++            t.format, (t.format & TEX_FMT_UNNORM) != 0, t.dimension, t.mipmaps, t.width, t.height,
++            t.control0, t.remap, rsx_dsp_reg(&g.rsx, 0x1840u), t.pitch, t.depth);
++    fprintf(stderr, "[glow-tc] sampler_slot=%u default=%u raw_filter=0x%08X raw_wrap=0x%08X"
++            " decoded_filter=0x%X address=%u/%u/%u lod_bias=%.9g lod_min=%.9g lod_max=%.9g aniso=%u\n",
++            sampler, sampler == SMP_DEFAULT, t.filter, t.wrap, (u32)sd.Filter,
++            (u32)sd.AddressU, (u32)sd.AddressV, (u32)sd.AddressW,
++            (double)sd.MipLODBias, (double)sd.MinLOD, (double)sd.MaxLOD, sd.MaxAnisotropy);
++
++    ld_glow_tc_vp(layout, cb);
++    rsx_vertex_ref refs[LD_GLOW_TC_REF_LIMIT];
++    const u32 n = ld_glow_tc_refs(refs, &ia, restart, restart_value, base_index);
++    ld_glow_tc_vertices(refs, n, vg_block);
++    fflush(stderr);
+ }
+
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -16397,8 +16659,9 @@
+     LDW_ADD(RSX_PERF_W_VTX_COPY_T, vcopy_t0);   /* patch 2033 */
+
+     LDW_T0(pso_t0);
++    const rsx_vertex_layout_plan* vp_layout = ld_vertex_mask_signature() ? &used_layout : NULL;
+     ID3D12PipelineState* pso = get_pso(
+-        ld_vertex_mask_signature() ? &used_layout : NULL,
++        vp_layout,
+         ld_vertex_compact_payload() ? (dc.vg ? 2 : 1) : 0);   /* patch 2076: 2 = GPU fetch variant */
+     LDW_ADD(RSX_PERF_W_PSO_T, pso_t0);
+     if (dc.vg) {   /* patch 2076: the shader compiler must take the GPU-fetch vertex shaders, or the mode goes off */
+@@ -17380,6 +17643,7 @@
+     if (vtex_mask)
+         g.list->lpVtbl->SetGraphicsRootDescriptorTable(
+             g.list, 3, vtex_table);
++    const u8* glow_tc_cb = g.cb_mapped + g.cb_used;
+     if (!cb_reused) g.cb_used += CB_BLOCK_ALIGNED;
+     else g.cb_used = cb_next;   /* R&C patch 2176: a reused block takes no new one */
+
+@@ -17509,8 +17773,12 @@
+                    target, current_zslot, &sf, prim, indexed);
+     ld_sk_before_draw(surf_used, n_surf_used, mrt, n_mrt);   /* R&C patch 2178 */
+     const int oq_pred = ld_oq_before_draw();   /* patch 2025 */
+-    if (oq_pred >= 0)
++    if (oq_pred >= 0) {
+         ld_glow_gpu_draw(slots[0], smp_slots[0], table);
++        if (ld_glow_tc_active())
++            ld_glow_tc_draw(prim, indexed, n_tri, target, smp_slots[0], &sf, &vp, &dvp, &sc,
++                            vp_layout, glow_tc_cb, dc.vg ? g.vb_mapped + g.vb_used + vg_block_off : NULL);
++    }
+     if (oq_pred < 0) {
+         /* conditional render: the report says 0 samples, the RSX skips the draw */
+     } else if (indexed) {
