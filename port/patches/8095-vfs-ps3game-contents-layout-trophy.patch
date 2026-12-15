@@ -1,0 +1,116 @@
+R&C patch 8095 (2026-12-14): one PS3_GAME layout rule for the disc TROPHY.TRP and for Windows paths.
+
+Problem (measured, 0.4.3 release blocker): 0.4.3 accepts a disc folder under any name when its PARAM.SFO says
+CATEGORY "DG", including a folder that IS PS3_GAME's contents (a folder named BCUS98282 holding PARAM.SFO, USRDIR/,
+TROPDIR/). The VFS root is then that folder. The guest's own paths still work there: the three guest-path translators
+(sys_fs.c, cellFs.c, ppu_fs.cpp) all end in ps3_vfs_ps3game_fallback, which drops a missing PS3_GAME level. Patch 5004's
+TRP lookup does not go through a translator: it builds <vfs root>/PS3_GAME/TROPDIR/<commId>/TROPHY.TRP itself, so it
+missed ("no readable TROPHY.TRP for NPWR02335_00 ... 128 anonymous slots" in a 0.4.3 play run). RC1 (Collection)
+then reads numTrophies 128 from GetGameInfo, and its trophy loop (func_0053DE24, read in the lift) fills an 8-byte-per-
+trophy table at obj+0x8 for i < numTrophies; past the table's end (obj fields from +0x18C on) the entries overwrite
+the object, entry 52 the context id at obj+0x1AC (stored next to its 8-byte slot), so the next GetTrophyInfo
+returns INVALID_CONTEXT 0x80551605 and the game stays on a black screen. The clean reference
+(the disc layout, an earlier run) read the TRP (35 trophies) and reached level0.
+
+Fix:
+- sceNpTrophy.c: the vfs-root TRP path goes through ps3_vfs_ps3game_fallback, the same rule as every guest path, so
+  <vfs root>/TROPDIR/<commId>/ is found when PS3_GAME/ is missing (and Linux folds the case). The disc layout is
+  unchanged: the fallback acts only on a miss.
+- sys_fs.c ps3game_layout_fallback: on Windows sys_fs and cellFs hand it a path already turned to '\', and it only
+  looked for "/PS3_GAME/", so the missing PS3_GAME level was never dropped for those two translators (read; ppu_fs uses
+  '/' and was fine). It now also matches "\PS3_GAME\" there, and the result's separators are normalised.
+- libs/network/tests/test_trophy_{registration,store_race}.c: a no-op ps3_vfs_ps3game_fallback stub (they include
+  sceNpTrophy.c without sys_fs.c).
+
+Test: port/rc/tests/run_trophy_trp_layout_test.sh (synthetic trees, the real sys_fs.c linked: disc and contents layouts
+both read the TRP, lower-case tropdir folds, PS3_GAME/TROPDIR wins when both exist, no TRP keeps 128 slots; the
+negative control with this patch's sceNpTrophy.c hunks reversed fails on the contents layout). Default on, no switch.
+Upstream candidate.
+
+diff --git a/libs/network/sceNpTrophy.c b/libs/network/sceNpTrophy.c
+--- a/libs/network/sceNpTrophy.c
++++ b/libs/network/sceNpTrophy.c
+@@ -74,6 +74,9 @@
+ 
+ /* The boot harness's VFS root (the directory holding PS3_GAME). */
+ extern const char* ppu_vfs_root;
++/* runtime/syscalls/sys_fs.c: the PS3_GAME layout rule the three guest-path
++ * translators share (R&C patch 8095 routes the TRP lookup through it). */
++extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+ 
+ /* ---------------------------------------------------------------------------
+  * Internal state
+@@ -376,7 +379,8 @@
+ 
+ /* Find and read the title's TROPHY.TRP. Order: $PS3_TROPHY_TRP (a host file),
+  * <hdd0>/game/<title>/TROPDIR/<commId>/ (an installed update; <title> from
+- * $PS3_TITLE, else every game dir), <vfs root>/PS3_GAME/TROPDIR/<commId>/. */
++ * $PS3_TITLE, else every game dir), <vfs root>/PS3_GAME/TROPDIR/<commId>/
++ * (<vfs root>/TROPDIR/<commId>/ when the root is PS3_GAME's contents: 8095). */
+ static void trophy_load_trp(TrophyContext* ctx)
+ {
+     char path[1100], hdd0[512];
+@@ -412,8 +416,13 @@
+         }
+     }
+     if (!ok) {
++        /* /dev_bdvd/PS3_GAME/TROPDIR/<commId>/ on the console. The VFS root can be
++         * PS3_GAME's contents under another name (a disc folder taken by its
++         * PARAM.SFO CATEGORY "DG"): resolve the host path with the rule every
++         * guest path goes through (R&C patch 8095), not a fixed PS3_GAME level. */
+         snprintf(path, sizeof(path), "%s/PS3_GAME/TROPDIR/%s/TROPHY.TRP",
+                  (ppu_vfs_root && *ppu_vfs_root) ? ppu_vfs_root : ".", cid);
++        ps3_vfs_ps3game_fallback(path, sizeof(path));
+         ok = trophy_try_trp(ctx, path);
+     }
+     if (!ok) {
+diff --git a/libs/network/tests/test_trophy_registration.c b/libs/network/tests/test_trophy_registration.c
+--- a/libs/network/tests/test_trophy_registration.c
++++ b/libs/network/tests/test_trophy_registration.c
+@@ -20,6 +20,7 @@
+ void np_psnr_pump(void) {}
+ void ps3_np_eula_tick(void) {}
+ const char* ppu_vfs_root = ".";   /* the TRP lookup (patch 5004) reads the VFS root */
++void ps3_vfs_ps3game_fallback(char* path, size_t cap) { (void)path; (void)cap; }   /* sys_fs.c (patch 8095) */
+ static unsigned calls;
+ static void callback(u32 opd, u64 context, u64 status, u64 completed, u64 total,
+                      u64 arg, u64 a, u64 b, u64 c)
+diff --git a/libs/network/tests/test_trophy_store_race.c b/libs/network/tests/test_trophy_store_race.c
+--- a/libs/network/tests/test_trophy_store_race.c
++++ b/libs/network/tests/test_trophy_store_race.c
+@@ -29,6 +29,7 @@
+ void np_psnr_pump(void) {}
+ void ps3_np_eula_tick(void) {}
+ const char* ppu_vfs_root = ".";
++void ps3_vfs_ps3game_fallback(char* path, size_t cap) { (void)path; (void)cap; }   /* sys_fs.c (patch 8095) */
+ 
+ #define NUM 8
+ #define EA_COMM   0x100u
+diff --git a/runtime/syscalls/sys_fs.c b/runtime/syscalls/sys_fs.c
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -386,10 +386,16 @@
+             }
+         }
+     }
++    /* R&C patch 8095: also the Windows spelling. sys_fs and cellFs hand this a
++     * path already turned to '\\' on Windows (fs_normalize_sep), so a root that
++     * is PS3_GAME's contents under another name (a disc folder the launcher takes
++     * by its PARAM.SFO CATEGORY "DG") never had its missing PS3_GAME level
++     * dropped there; only ppu_fs's '/' paths did. Both markers are 10 chars. */
+ #if defined(__linux__) && !defined(_WIN32)
+     char* p = fs_find_layout_marker(path, "/PS3_GAME/");
+ #else
+     char* p = strstr(path, "/PS3_GAME/");
++    if (!p) p = strstr(path, "\\PS3_GAME\\");
+ #endif
+     if (!p) {
+         /* The reverse: sys_fs flattens any "USRDIR/" path to <root>/USRDIR/...,
+@@ -421,6 +427,7 @@
+         return;
+     memcpy(alt, path, head);
+     snprintf(alt + head, sizeof alt - head, "/%s", p + 10);
++    fs_normalize_sep(alt);
+ #if defined(__linux__) && !defined(_WIN32)
+     ps3_vfs_casefold(alt, sizeof alt);
+ #endif

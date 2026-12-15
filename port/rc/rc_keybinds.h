@@ -6,7 +6,7 @@
  * Pad button -> action, Tools of Destruction (sources registered in docs/sources.md):
  *   left stick move, right stick camera, Cross jump: the series' standard (no source needed to bind them);
  *   Square wrench, Triangle Quick Select (L1/R1 page through it), R2 crouch [src:tod-faq-gamerev];
- *   everything else is ASSUMPTION until read in the game's own controls page or code (the RE notes s.1).
+ *   everything else is ASSUMPTION until read in the game's own controls page or code (not yet read; the RE notes has no such section).
  * Key codes: Windows virtual keys of US key positions (pad_keybinds.h pad_kb_keys: Mouse1 0x01, Mouse2 0x02,
  * Mouse3 0x04, Space 0x20, Enter 0x0D, ...). Pure C, no platform header (host test port/rc/tests/test_rc_settings.c). */
 #ifndef RC_KEYBINDS_H

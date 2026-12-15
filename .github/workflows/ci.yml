@@ -1,6 +1,7 @@
 # CI without the game: the game cannot be built here (the lifted code comes from the player's own EBOOT and is never
 # committed), so this checks what can be checked without game data: that every patch applies to the pinned ps3recomp,
-# that the release tools pass their host tests and every toolchain download is pinned, and that no secret is in the
+# that the release tools pass their host tests (on Linux, and release.yml's Windows list on Windows) and every
+# toolchain download is pinned, and that no secret is in the
 # history, that the native Windows setup can prepare the patched toolkit, and that the launcher still cross-compiles
 # for Windows with the pinned toolchain (the release itself is built in release.yml, on tags and manual dry runs only).
 name: CI
@@ -52,7 +53,9 @@ jobs:
         run: |
           list="$RUNNER_TEMP/release-tests.txt"
           { echo "#:allow-skip tools/release/test_pe_imports.py no exe is built in this job; launcher-build checks launcher.exe"
-            ls tools/release/test_*.py | grep -vxF tools/release/test_launcher_navigation.py; } > "$list"
+            for t in tools/release/test_*.py; do
+              [ "$t" = tools/release/test_launcher_navigation.py ] || echo "$t"
+            done; } > "$list"
           RC_HOST_TESTS_STRICT=1 nix develop .#ci --command bash tools/run-host-tests.sh -v "$list"
       - name: Toolchain manifest (every download pinned)
         run: python3 tools/release/fetch_toolchain.py --check --strict
@@ -109,6 +112,46 @@ jobs:
           [void][System.Management.Automation.Language.Parser]::ParseFile(
             (Resolve-Path tools/build-windows.ps1), [ref]$tokens, [ref]$errors)
           if ($errors.Count) { $errors | Format-List; exit 1 }
+
+  # The release-tool host tests of release.yml's launcher job, on the same Windows image, the same way, from the same
+  # list (tools/release/windows-tests.txt), so a Windows-only failure shows on a push or pull request, not first at a
+  # tag (Project Helghast 0.1.13; Qwark's Awakening 0.4.2). The setup steps before the tests are the launcher job's: LF line endings, the imgui and
+  # ps3recomp submodules, python3 on PATH, PYTHONUTF8, Git Bash.
+  release-tools-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dear ImGui and ps3recomp submodules
+        run: git submodule update --init --depth 1 third_party/imgui third_party/ps3recomp
+      - name: python3 on PATH
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\nexec python "$@"\n' > "$RUNNER_TEMP/bin/python3"
+          chmod +x "$RUNNER_TEMP/bin/python3"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Host tests of the release tools
+        # the same script as release.yml's launcher job step of this name (test_workflows.py compares them)
+        run: |
+          failed=""; n=0
+          for t in $(grep -vE '^[[:space:]]*(#|$)' tools/release/windows-tests.txt | tr -d '\r'); do
+            n=$((n + 1))
+            python3 "$t" || failed="$failed $t"
+          done
+          if [ "$n" -eq 0 ]; then echo "::error::no test listed in tools/release/windows-tests.txt"; exit 1; fi
+          if [ -n "$failed" ]; then echo "::error::failed host tests:$failed"; exit 1; fi
+          echo "$n Windows host tests passed"
 
   # The launcher, cross-compiled for Windows on every push with the pinned toolchain (the release builds it on a
   # Windows runner only at a tag): llvm-mingw's Linux build and SDL3's MinGW devel package from

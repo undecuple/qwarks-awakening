@@ -1,0 +1,468 @@
+R&C patch 8072 (2026-12-07): the draw engine gives the walker real ZPASS report values and writes late counts into
+guest memory, with R&C 7017's offset-reuse rule (KZ2 patch 8005, carried and changed).
+
+Problem: with the draw engine the walker (cellGcmSys.c gcm_3d_method, GET_REPORT 0x1800) stores 0xFFFF into every
+type-1 report in main memory, so a title that reads its occlusion reports back (CPU culling: ToD reads about 290 ZPASS
+reports a frame; corona and lens-flare fades) sees every object as visible. KZ3 2027 fixed this on D3D12; KZ2 8005
+ported it to the engine. Both answer a pending report with the offset's LAST count at walk time and write every late
+count. R&C 7017 found that wrong when a title reuses a report offset for another object (ToD's character flicker:
+Ratchet's report read a hidden object's 0, tods-play-1140): the walk-time value was another object's count, and an
+older late count landed over a newer report at the same offset.
+Change:
+1. rsx_zpass_report.h: each ZPASS GET_REPORT with a counter is queued (4096). rsx_zr_report_value: 0 when no draw
+   was counted since the clear, this query's count when the host has it already (every submission is waited on, so
+   unbatched this is the common case), else the walker's 0xFFFF (7017: never the last count). rsx_zr_drain writes a
+   late count into guest memory, oldest first and never waiting, only when its GET_REPORT is still the newest one
+   walked at its offset (slot.guest_pend; any newer GET_REPORT there, known, NEVER, pending or another type, resets
+   it). Both rules are rsx_oq_rb.h's (7017's header, shared with the D3D12 path).
+2. rsx_draw_engine.c/.h: rsx_draw_engine_report_value (the walker's hook) behind 8071's gate (a backend that counts),
+   the drain after each draw, at each report method and at each present, writing CellGcmReportData.value big-endian
+   at the report's IO offset + 8. Log every 256 presents: "[rsx engine] report-values: queued= written=
+   written-zero= dropped= lost= walk-known= walk-pending= walk-never= superseded=".
+3. cellGcmSys.c: a type-1 GET_REPORT in main memory takes the engine's value when the engine is the path (the
+   live-draw branch of KZ3 2027 comes first, unchanged). The walker's 0xFFFF stays for a backend that counts nothing
+   (Metal) and for local-memory reports. Stubs for the toolkit's walker tests (libs/video/tests).
+Default: on with the Vulkan backend. PS3RECOMP_ENG_REPORT_VALUES=0: the walker's value (conditional rendering stays
+on); PS3RECOMP_ENG_COND_RENDER=0: everything off. PS3RECOMP_ENG_REPORT_RB_BASE=1: KZ2 8005's rule, A/B only.
+PS3RECOMP_ENG_REPORT_LOG=N logs the first N values.
+ASSUMPTION: the engine renders at the guest's sample grid, so a host count equals the RSX's (as KZ3 2027).
+Mirrors: KZ2 patch 8005 (kz2-vulkan branch, Project Helghast port, round V4-b), from KZ3 patch 2027 (D3D12 live draw,
+undecuple, MIT); R&C patch 7017 (offset reuse). Behaviour follows RPCS3 (GPL-2.0), its ZPASS report handling; read,
+not copied.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_zpass_values.c: known/NEVER/pending values, the drain,
+supersession by a newer known, NEVER, pending or other-type report, ToD's reuse case fixed, and the base rule
+reproducing the wrong 0s; a mutation of the drain rule fails 5 checks). The R&C walker tests that include
+cellGcmSys.c (run_gcm_put_snap_test.sh, tools/smoke/test_engine_sync_wiring.sh) get the same stub and pass. Not run
+in a game (GPU held by KZ3 until 2026-12-08 23:56).
+
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -3445,6 +3445,10 @@
+         /* KZ3 patch 2027: ZPASS counts from the live engine's occlusion queries (0 / last count
+          * now, the real count a frame later); 0xFFFF stays when it has none. */
+         if (main_mem && (v >> 24) == 1u && rsx_live_draw_enabled()) val = rsx_live_draw_report_value(off, val);
++        /* R&C patch 8072 (KZ2 8005): the draw engine's own counts (rsx_draw_engine_report_value): known now,
++         * else 0xFFFF and the real count written into the report when the host has it, if no newer GET_REPORT
++         * was walked at the offset (R&C 7017). A backend that counts nothing keeps 0xFFFF, as before. */
++        else if (main_mem && (v >> 24) == 1u && rsx_draw_engine_enabled()) val = rsx_draw_engine_report_value(off, val);
+         { static int rn = 0; if (PS3_LOG_FIRST(rn, 6)) printf("[GET_REPORT] type=%u off=0x%X dma=0x%08X%c", v >> 24, off, s_report_dma, 10); }
+         if (main_mem) {
+             /* CellGcmReportData, big-endian: u64 timer, u32 value, u32 padding. */
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -3853,6 +3853,25 @@
+     return g.be->zpass_result(g.be->user, counter, samples);
+ }
+ 
++/* R&C patch 8072 (KZ2 8005): a report's count into guest memory,
++ * CellGcmReportData.value (big-endian) at the report's IO offset + 8 in
++ * main memory -- the only report area the walker hands over
++ * (rsx_draw_engine_report_value). */
++static void eng_zr_write(void* user, u32 off, u32 value)
++{
++    (void)user;
++    u8* p = (u8*)eng_guest_ptr(NULL, RSX_LOCATION_MAIN, off, 16u);
++    if (!p) return;
++    p[8] = (u8)(value >> 24); p[9] = (u8)(value >> 16); p[10] = (u8)(value >> 8); p[11] = (u8)value;
++}
++
++/* Counts the host has finished, into the reports. Cheap when none wait. */
++static void eng_zr_drain(void)
++{
++    if (s_zr.pend_tail != s_zr.pend_head)
++        rsx_zr_drain(&s_zr, eng_zr_result, NULL, eng_zr_write, NULL);
++}
++
+ /* CLEAR_REPORT_VALUE, SET_ZPASS_PIXEL_COUNT_ENABLE, GET_REPORT in FIFO order. */
+ static void sink_report(void* user, const rsx_dispatch* r, u32 method, u32 arg)
+ {
+@@ -3861,6 +3880,46 @@
+     if (!eng_zr_on()) { if (method == RSX_ZR_M_GET_REPORT) s_zr.n_reports++; return; }   /* counted for the log */
+     const u32 close = rsx_zr_method(&s_zr, method, arg);
+     if (close) g.be->zpass_end(g.be->user, close);
++    eng_zr_drain();   /* R&C patch 8072 */
++}
++
++/* R&C patch 8072 (KZ2 8005, with R&C 7017's rule). The walker's value for a
++ * ZPASS GET_REPORT into main memory: 0 with no counted draw since the clear,
++ * this query's count when the host has it, else the walker's own "visible";
++ * the count follows into the report from eng_zr_drain when it is still the
++ * newest GET_REPORT walked at that offset. Only with a counting backend
++ * (8071's gate): otherwise the walker's value, as before.
++ * PS3RECOMP_ENG_REPORT_VALUES=0: the walker keeps its own value (conditional
++ * rendering stays on). PS3RECOMP_ENG_REPORT_RB_BASE=1: KZ2 8005's rule (the
++ * offset's last count at walk time, every count written), for A/B only.
++ * PS3RECOMP_ENG_REPORT_LOG=N logs the first N values. */
++u32 rsx_draw_engine_report_value(u32 offset, u32 dflt)
++{
++    static int on = -1, log_n = 0, logged = 0;
++    if (on < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_REPORT_VALUES");
++        on = !(e && e[0] == '0');
++        e = getenv("PS3RECOMP_ENG_REPORT_LOG");
++        log_n = e ? atoi(e) : 0;
++        e = getenv("PS3RECOMP_ENG_REPORT_RB_BASE");
++        s_zr.rb_base = e && e[0] == '1';
++        if (!on) fprintf(stderr, "[rsx engine] report values off (PS3RECOMP_ENG_REPORT_VALUES=0)\n");
++        else if (s_zr.rb_base) fprintf(stderr, "[rsx engine] report values: KZ2 8005 base rule (PS3RECOMP_ENG_REPORT_RB_BASE=1)\n");
++    }
++    if (!g.ready || !on || !eng_zr_on()) return dflt;
++    const u32 v = rsx_zr_report_value(&s_zr, offset, dflt, eng_zr_result, NULL);
++    if (logged < log_n) {
++        logged++;
++        fprintf(stderr, "[rsx engine] report 0x%06X = %u (walker 0x%X) frame %u\n", offset & 0xFFFFFFu, v, dflt, g.frames);
++    }
++    return v;
++}
++
++void rsx_draw_engine_debug_report_stats(u64 out[9])
++{
++    out[0] = s_zr.n_queued; out[1] = s_zr.n_written; out[2] = s_zr.n_written_zero;
++    out[3] = s_zr.n_dropped; out[4] = s_zr.n_lost; out[5] = s_zr.n_walk_known;
++    out[6] = s_zr.n_walk_pending; out[7] = s_zr.n_walk_never; out[8] = s_zr.n_superseded;
+ }
+ 
+ /* At the top of a draw: RSX_ZR_SKIP drops it. */
+@@ -4162,6 +4221,7 @@
+      * the test hook means: a draw through the built-in pair is a draw, not
+      * evidence that the decompile-translate-compile path worked. */
+     if (!pipeline_is_fixed) g.guest_draws++;
++    eng_zr_drain();   /* R&C patch 8072 */
+ 
+ #ifdef __linux__
+     if (fp32) {
+@@ -4300,6 +4360,7 @@
+ static void eng_present(u32 buffer_id)
+ {
+     if (!g.ready) return;
++    eng_zr_drain();   /* R&C patch 8072 */
+     const u32 target = eng_present_surface(buffer_id);
+     if (target == ENG_INVALID) return;
+     g.surfaces[target].last_use = g.frames;
+@@ -4323,6 +4384,12 @@
+                 (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
+                 (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5],
+                 (unsigned long long)c[6], (unsigned long long)c[7]);
++        u64 v[9]; rsx_draw_engine_debug_report_stats(v);   /* R&C patch 8072 */
++        fprintf(stderr, "[rsx engine] report-values: queued=%llu written=%llu written-zero=%llu dropped=%llu "
++                "lost=%llu walk-known=%llu walk-pending=%llu walk-never=%llu superseded=%llu\n",
++                (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2],
++                (unsigned long long)v[3], (unsigned long long)v[4], (unsigned long long)v[5],
++                (unsigned long long)v[6], (unsigned long long)v[7], (unsigned long long)v[8]);
+     }
+     g.last_guest_draws = g.guest_draws;
+     g.guest_draws = 0;
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -459,6 +459,21 @@
+  * report becomes unknown). */
+ void rsx_draw_engine_debug_cond_stats(u64 out[8]);
+ 
++/* R&C patch 8072 (KZ2 8005, R&C 7017's rule). The walker's GET_REPORT of a
++ * ZPASS report into main memory, right after the engine saw the same
++ * method: the value to store now (0 when no draw was counted since the
++ * clear, this query's count when the host has it already, else dflt, the
++ * walker's "visible"). The engine writes the real count into the report
++ * itself when the host has it (never waiting) and the report is still the
++ * newest one walked at its offset, so a title reading its occlusion reports
++ * back sees what its draws did rather than "visible", and never another
++ * object's count. dflt unchanged without a counting backend. */
++u32  rsx_draw_engine_report_value(u32 offset, u32 dflt);
++/* Queued, written to guest memory, written as 0, dropped (queue full), lost,
++ * walk-time values known, stored as dflt while pending, 0 with no draw,
++ * counts not written because a newer GET_REPORT at the offset was walked. */
++void rsx_draw_engine_debug_report_stats(u64 out[9]);
++
+ /* ---- pieces the engine exposes for its own tests ------------------------ */
+ /*
+  * These are the neutral parts the unit tests in libs/video/tests exercise
+--- a/libs/video/rsx_zpass_report.h
++++ b/libs/video/rsx_zpass_report.h
+@@ -19,6 +19,20 @@
+  * cuts it. A counter's total is asked for without ever waiting
+  * (zpass_result: known, still on the GPU, or lost).
+  *
++ * The count a GET_REPORT stores is also what a title reads back from the
++ * report in memory (CellGcmReportData.value): to fade a corona behind a
++ * wall, or to cull an object on the CPU. The walker writes the report when
++ * it walks the method, before the host may have the count; so each ZPASS
++ * GET_REPORT is queued here, and the walker stores the count when it is
++ * already known (rsx_zr_report_value), 0 when no draw was counted since the
++ * clear, else its own "visible" (0xFFFF). rsx_zr_drain then writes each
++ * count into guest memory when the host has it, in order, never waiting,
++ * and only when it is the newest GET_REPORT walked for its offset (R&C
++ * patch 7017's rule, rsx_oq_rb.h: a title that reuses a report offset for
++ * another object must never see the other object's count; KZ2 8005 gave
++ * the offset's last count at walk time and wrote every readback).
++ * (KZ2 patch 8005, carried by R&C patch 8072 with that rule.)
++ *
+  * A draw counted while samples are counted that never reaches the host
+  * (the engine or the backend drops it: no pipeline, an unsupported format)
+  * would leave the count short; rsx_zr_unseen then makes the count since the
+@@ -35,6 +49,7 @@
+ 
+ #include <stddef.h>
+ #include "ps3emu/ps3types.h"
++#include "rsx_oq_rb.h"   /* R&C patch 7017's walk/drain rule, shared with the D3D12 path (8072) */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -46,6 +61,8 @@
+ #define RSX_ZR_M_RENDER_ENABLE  0x1E98u
+ #define RSX_ZR_REPORT_ZPASS     1u        /* CLEAR_REPORT_VALUE / GET_REPORT type */
+ #define RSX_ZR_SLOTS            1024u     /* report offsets remembered (power of 2) */
++#define RSX_ZR_PENDING          4096u     /* GET_REPORTs waiting for their count (R&C 8072, KZ2 8005) */
++#define RSX_ZR_PENDING          4096u     /* GET_REPORTs waiting for their count */
+ /* The chain when a counted draw reached the host and no counter could be
+  * opened for it: the count since the clear is unknown. */
+ #define RSX_ZR_UNKNOWN          0xFFFFFFFFu
+@@ -70,8 +87,23 @@
+     u32 off;
+     u8  used, state;
+     u32 counter;
++    u8  has_val;      /* val holds the offset's last known count           */
++    u32 val;
++    u64 pend;         /* this GET_REPORT's queue entry + 1, 0 none         */
++    u64 guest_pend;   /* R&C 8072 (7017 rule): queue entry + 1 of the
++                       * newest GET_REPORT walked at this offset when it
++                       * was stored before its count was known; 0 when the
++                       * newest one was answered at walk time            */
+ } rsx_zr_slot;
+ 
++typedef struct rsx_zr_pending {
++    u32 off, counter;
++    u8  guest;        /* the walker stored this report in guest memory     */
++} rsx_zr_pending;
++
++/* Store a report's count in guest memory (the value word at off + 8). */
++typedef void (*rsx_zr_write_fn)(void* user, u32 off, u32 value);
++
+ /* A counter's total, never waiting: 1 known (*samples set), 0 still on the
+  * GPU, -1 lost (the host recycled it). */
+ typedef int (*rsx_zr_result_fn)(void* user, u32 counter, u64* samples);
+@@ -85,6 +117,13 @@
+     u64 n_reports, n_counters, n_skip_never, n_skip_zero, n_drawn_visible,
+         n_gpu, n_always;
+     u64 n_unseen;     /* R&C patch 8071: counted draws the host dropped    */
++    /* R&C patch 8072 (KZ2 8005): report values */
++    rsx_zr_pending pend[RSX_ZR_PENDING];
++    u64 pend_head, pend_tail;   /* monotonic; [tail, head) waiting           */
++    int rb_base;      /* 1: KZ2 8005's rule (last count at walk time, every
++                       * walked count written), for A/B only             */
++    u64 n_queued, n_written, n_written_zero, n_dropped, n_lost, n_walk_known,
++        n_walk_pending, n_walk_never, n_superseded;
+ } rsx_zr_state;
+ 
+ static inline void rsx_zr_reset(rsx_zr_state* s)
+@@ -103,6 +142,7 @@
+         if (!e->used) {
+             if (!create) return -1;
+             e->used = 1; e->off = off; e->state = RSX_ZR_FREE; e->counter = 0;
++            e->has_val = 0; e->val = 0; e->pend = 0;
+             return (int)h;
+         }
+     }
+@@ -131,10 +171,21 @@
+     const int i = rsx_zr_slot_find(s, arg, 1);
+     if (i < 0) return close;
+     rsx_zr_slot* e = &s->slot[i];
++    e->pend = 0;
++    e->guest_pend = 0;   /* R&C 8072: any newer GET_REPORT here supersedes an older pending write */
+     if ((arg >> 24) != RSX_ZR_REPORT_ZPASS) { e->state = RSX_ZR_ALWAYS; e->counter = 0; }
+     else if (!s->chain)                    { e->state = RSX_ZR_NEVER;  e->counter = 0; }
+     else if (s->chain == RSX_ZR_UNKNOWN)   { e->state = RSX_ZR_ALWAYS; e->counter = 0; }
+-    else                                   { e->state = RSX_ZR_COUNTER; e->counter = s->chain; }
++    else {
++        e->state = RSX_ZR_COUNTER; e->counter = s->chain;
++        if (s->pend_head - s->pend_tail >= RSX_ZR_PENDING) s->n_dropped++;
++        else {
++            rsx_zr_pending* q = &s->pend[s->pend_head % RSX_ZR_PENDING];
++            q->off = e->off; q->counter = e->counter; q->guest = 0;
++            e->pend = ++s->pend_head;   /* the entry's index + 1 */
++            s->n_queued++;
++        }
++    }
+     return close;
+ }
+ 
+@@ -194,6 +245,70 @@
+     return RSX_ZR_GPU;
+ }
+ 
++/* The walker stores a ZPASS GET_REPORT in guest memory, right after
++ * rsx_zr_method saw the same method: the value to store now. 0 when no draw
++ * was counted since the clear; the count when it is known already (this
++ * query's own count); else `dflt`, the walker's "visible" (R&C 7017: never
++ * the offset's last count, which may be another object's). The real count
++ * follows through rsx_zr_drain. */
++static inline u32 rsx_zr_report_value(rsx_zr_state* s, u32 off, u32 dflt,
++                                      rsx_zr_result_fn result, void* user)
++{
++    const int i = rsx_zr_slot_find(s, off, 0);
++    if (i < 0) return dflt;
++    rsx_zr_slot* e = &s->slot[i];
++    e->guest_pend = 0;
++    if (e->state == RSX_ZR_NEVER) { s->n_walk_never++; e->has_val = 1; e->val = 0; return 0u; }
++    if (e->state != RSX_ZR_COUNTER) return dflt;
++    u64 n = 0;
++    if (result && result(user, e->counter, &n) > 0) {
++        const u32 v = n > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)n;
++        e->has_val = 1; e->val = v;
++        s->n_walk_known++;
++        return v;
++    }
++    if (e->pend) {
++        s->pend[(e->pend - 1u) % RSX_ZR_PENDING].guest = 1;
++        e->guest_pend = e->pend;   /* the newest walked entry for this offset */
++    }
++    s->n_walk_pending++;
++    return ld_rbk_walk_value(!s->rb_base, e->has_val, e->val, dflt);
++}
++
++/* Hand every queued count the host has into the reports, oldest first, and
++ * stop at the first one still on the GPU. Never waits. A count goes to guest
++ * memory only when its GET_REPORT was stored before the count was known and
++ * is still the newest one walked at its offset (rsx_oq_rb.h). */
++static inline void rsx_zr_drain(rsx_zr_state* s, rsx_zr_result_fn result, void* user,
++                                rsx_zr_write_fn write, void* wuser)
++{
++    while (s->pend_tail < s->pend_head) {
++        const u64 k = s->pend_tail;
++        const rsx_zr_pending* q = &s->pend[k % RSX_ZR_PENDING];
++        u64 n = 0;
++        const int r = result ? result(user, q->counter, &n) : -1;
++        if (r == 0) break;
++        if (r > 0) {
++            const u32 v = n > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)n;
++            const int i = rsx_zr_slot_find(s, q->off, 0);
++            u64 newest = 0;
++            if (i >= 0) {
++                s->slot[i].has_val = 1; s->slot[i].val = v;
++                if (s->slot[i].pend == k + 1u) s->slot[i].pend = 0;
++                newest = s->slot[i].guest_pend;
++            }
++            const int to_guest = ld_rbk_drain_to_guest(!s->rb_base, q->guest, k, newest);
++            if (q->guest && !to_guest) s->n_superseded++;
++            if (to_guest && write) {
++                write(wuser, q->off, v);
++                s->n_written++;
++                if (!v) s->n_written_zero++;
++            }
++        } else s->n_lost++;
++        s->pend_tail++;
++    }
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/libs/video/tests/test_gcm_fifo_user_command.c
++++ b/libs/video/tests/test_gcm_fifo_user_command.c
+@@ -42,6 +42,7 @@
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+--- a/libs/video/tests/test_gcm_flip_stream.c
++++ b/libs/video/tests/test_gcm_flip_stream.c
+@@ -68,6 +68,7 @@
+     return 0;
+ }
+ int  rsx_draw_engine_enabled(void) { return g_engine_on; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_method(u32 method, u32 arg)
+ {
+     if ((method & 0x1FFCu) == 0x1D8Cu && g_n_zs_engine < 4) g_zs_engine[g_n_zs_engine++] = arg;
+--- a/libs/video/tests/test_gcm_flip_wrap.c
++++ b/libs/video/tests/test_gcm_flip_wrap.c
+@@ -45,6 +45,7 @@
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+--- a/libs/video/tests/test_gcm_get_on_jump.c
++++ b/libs/video/tests/test_gcm_get_on_jump.c
+@@ -57,6 +57,7 @@
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+--- a/libs/video/tests/test_gcm_get_on_release.c
++++ b/libs/video/tests/test_gcm_get_on_release.c
+@@ -55,6 +55,7 @@
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+--- a/libs/video/tests/test_gcm_legacy_state_filter.c
++++ b/libs/video/tests/test_gcm_legacy_state_filter.c
+@@ -48,6 +48,7 @@
+ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+--- a/libs/video/tests/test_gcm_nop_runs.c
++++ b/libs/video/tests/test_gcm_nop_runs.c
+@@ -52,6 +52,7 @@
+ }
+ int  rsx_draw_engine_enabled(void) { return 0; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+--- a/libs/video/tests/test_gcm_park_reuse.c
++++ b/libs/video/tests/test_gcm_park_reuse.c
+@@ -61,6 +61,7 @@
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+--- a/libs/video/tests/test_gcm_resync_labels.c
++++ b/libs/video/tests/test_gcm_resync_labels.c
+@@ -58,6 +58,7 @@
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_set_display_buffer(u32 id, u32 location, u32 offset, u32 pitch, u32 width, u32 height)
+ { (void)id; (void)location; (void)offset; (void)pitch; (void)width; (void)height; }
+--- a/libs/video/tests/test_gcm_walker_prof.c
++++ b/libs/video/tests/test_gcm_walker_prof.c
+@@ -63,6 +63,7 @@
+ { (void)state; (void)method; (void)src; (void)count; return 0; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+--- a/libs/video/tests/test_nv3089_engine_read.c
++++ b/libs/video/tests/test_nv3089_engine_read.c
+@@ -52,6 +52,7 @@
+ int  rsx_draw_engine_enabled(void) { return 1; }
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++u32  rsx_draw_engine_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ /* guest_read is defined below: it plays the engine's part. */
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }

@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "port_version": "0.4.2",
+ "port_version": "0.4.3",
  "note": "Numbers, ids and versions only. Known executables: see eboots_format.",
  "games": [
   {
@@ -190,7 +190,7 @@
    "title": "Ratchet & Clank Future: A Crack in Time",
    "year": 2009,
    "order": 3,
-   "readme_state": "builds (1.20 update); a scripted new game reaches its first level (great_clock_a) and plays its opening cutscenes, in 4 of 4 runs; player control there is not confirmed; not playable",
+   "readme_state": "builds (1.20 update); Clank moved in the first level, great_clock_a, in a scripted new game with ps3recomp 0.19.0 (2026-11-27); not playable yet",
    "playability": "boots",
    "playability_checked": "2026-11-10",
    "playability_note": "a new game reaches its first level and plays its opening cutscenes; player control is not confirmed",
@@ -373,7 +373,7 @@
    "title": "Ratchet & Clank: All 4 One",
    "year": 2011,
    "order": 4,
-   "readme_state": "first target: builds (1.03 update); a scripted new game reaches its first level, luminopolis, and runs there to the end of a 600-second run (scripted runs, 2026-11-19 and 2026-11-20); not in control yet; not playable",
+   "readme_state": "first target: builds (1.03 update); scripted input moved the character in Luminopolis (2026-11-24), and scripted save starts reached locations 1–8 by 2026-11-30; not playable yet",
    "playability": "boots",
    "playability_checked": "2026-11-14",
    "playability_note": "reaches its first level in colour; the characters fall through the floor (hand play)",
@@ -533,7 +533,7 @@
    "title": "Ratchet & Clank: Full Frontal Assault",
    "year": 2012,
    "order": 5,
-   "readme_state": "builds and installs its data (1.05 update); a scripted new game passes the title screen and reaches the level phoenix_ph1, and keeps drawing there to the end of a 420-second run, as does a run from a campaign save (scripted runs, 2026-11-24); not playable",
+   "readme_state": "builds and installs its data (1.05 update); a scripted new game and a campaign save reached phoenix_ph1 and drew to the end of a 420-second run (2026-11-24); movement was not tested; not playable yet",
    "playability": "boots",
    "playability_checked": "2026-11-24",
    "playability_note": "reaches the level phoenix_ph1 and keeps drawing there (scripted input)",
@@ -703,7 +703,7 @@
    "title": "Ratchet & Clank: Into the Nexus",
    "year": 2013,
    "order": 6,
-   "readme_state": "builds (1.01 update); a scripted new game reaches its first level, prison_transport, where Ratchet stands to the end of a 600-second run (scripted run, 2026-11-20); the script does not leave the first room yet; not playable",
+   "readme_state": "builds (1.01 update); Ratchet stood and walked in prison_transport (scripted new game, 2026-11-20); leaving the first room is unverified; not playable yet",
    "playability": "boots",
    "playability_checked": "2026-11-20",
    "playability_note": "reaches its first level; Ratchet stands in it (scripted input)",
@@ -889,7 +889,7 @@
     },
     {
      "key": "eboot",
-     "what": "the decrypted EBOOT.elf made from your own copy"
+     "what": "one decrypted program per game inside (RC1.ppu.elf, RC2.ppu.elf, RC3.ppu.elf), each made from your own copy"
     }
    ],
    "igdb": {
@@ -943,7 +943,7 @@
       },
       {
        "key": "eboot",
-       "what": "the decrypted EBOOT.elf made from your own copy"
+       "what": "the decrypted RC1.ppu.elf made from your own copy"
       }
      ],
      "igdb": {
@@ -1016,7 +1016,7 @@
       },
       {
        "key": "eboot",
-       "what": "the decrypted EBOOT.elf made from your own copy"
+       "what": "the decrypted RC2.ppu.elf made from your own copy"
       }
      ],
      "igdb": {
@@ -1089,7 +1089,7 @@
       },
       {
        "key": "eboot",
-       "what": "the decrypted EBOOT.elf made from your own copy"
+       "what": "the decrypted RC3.ppu.elf made from your own copy"
       }
      ],
      "igdb": {
@@ -1140,10 +1140,10 @@
    "title": "Ratchet: Deadlocked HD",
    "year": 2013,
    "order": 8,
-   "readme_state": "builds; a scripted new game plays its intro, then stops before the first level; not playable",
+   "readme_state": "builds; a scripted new game reached level 1 and drew to the end of the run (2026-11-24); movement was not tested; not playable yet",
    "playability": "menus",
    "playability_checked": "2026-11-10",
-   "playability_note": "a new game plays its intro, then stops before the first level",
+   "playability_note": "Shows a content error message at start: the release cannot pass its start-up licence check. A scripted run reached the first level after it; later effects are untested.",
    "badge_name": "Deadlocked HD",
    "supported": false,
    "builds": true,

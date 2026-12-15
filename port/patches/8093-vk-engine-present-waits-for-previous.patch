@@ -1,0 +1,393 @@
+R&C patch 8093 (2026-12-08): the present waits for the previous present, not for itself (the present half of KZ3
+patch 2008).
+
+Problem: the present was synchronous: it submitted its copy (the display blit and the readback of the centre pixel /
+dump), waited on present_fence, then the window step recorded the swapchain blit on its own buffer and waited on
+window_fence. Each frame ended with the CPU waiting for the GPU to finish that frame.
+Change: with frames in flight (vk_present_fif: engine path, VK_DRAW_BATCH=1, VK_DRAW_BATCH_INFLIGHT >= 2) the window
+blit is recorded into the copy's command buffer (vk_present_window split into vk_window_acquire / vk_window_record /
+vk_window_queue_present), submitted against the acquired image's semaphores and queued for the display at once; the
+present stays in flight. The next present completes it (fence wait, centre pixel, dump) before it records into the
+same objects (vk_present_record_begin; counted when its fence had not signalled yet). A host that reads what was
+presented (presented_center, present_finish, shutdown) completes it first. Only an image the copy in flight reads
+(the presented surface, present_src, or the offscreen target) waits for it when destroyed (vk_present_wait_img), in
+vk_destroy_image and per queued image. rsx_vulkan_backend_debug_inflight(u64[8]) reports the counts (batches, most
+frames in flight, overlapped submissions, slot waits, full waits, presents, overlapped presents, deferred destroys).
+Without frames in flight the old synchronous present and window wait are kept (also the shutdown's hold).
+A failure after the acquire (3B refuter ; the old path had it too): reset, begin, end or submit of the window
+blit, or end or submit of the present's buffer with the blit in it, gives the image back (vk_window_abandon: an
+empty submission waits on the acquire semaphore, then the swapchain is recreated) instead of returning with it.
+Default: on with frames in flight (as 8090). ENHANCEMENT: the displayed frame is the same, one present later on
+the GPU side, never older on the CPU side. Guest-visible: what 8090 states for ZPASS reports (a count can reach
+the guest a frame later); the present itself changes nothing the guest reads.
+Waits that stay: the window acquire (FIFO display pacing); present N-1's completion at present N; the host reads above.
+Mirrors: KZ3 patch 2008 (D3D12 two frames in flight, Project Helghast, undecuple, MIT).
+Host test: test_engp_vk_inflight.c (present N-1 completed before N records; with one frame in flight never
+overlapped; mutations fail it). Lavapipe: run_rsx_frames_in_flight_test.sh, 118 of 120 presents began while the
+previous one was running, every present showed the frame recorded before it and not the next frame's draws over the
+same surface. The window path (swapchain semaphores) is untested on lavapipe (no window); not run in a game (GPU held
+by KZ3 until 2026-12-08 23:56).
+
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -98,6 +98,8 @@
+  * before the first. Unlike _readback_center(), which on the draw engine path
+  * reads the surface as it is now, this is what was shown. */
+ u32  rsx_vulkan_backend_presented_center(void);
++/* R&C patches 8090/8093: batches and presents in flight (counts; see the .c). */
++void rsx_vulkan_backend_debug_inflight(u64 out[8]);
+ 
+ /* The clear colour most recently set through the command stream, ARGB8888. */
+ u32  rsx_vulkan_backend_debug_color(void);
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -220,6 +220,8 @@
+     int              present_inflight;/* copy submitted, not yet finished      */
+     int              present_split;   /* inside rsx_vulkan_backend_present_begin */
+     int              present_order;   /* the walker's next command buffer waits */
++    VkImage          present_src;     /* the surface the copy in flight reads (R&C 8093) */
++    int              present_window_inline; /* the copy in flight also blits into the window (R&C 8093) */
+     pthread_mutex_t  queue_mu;
+     pthread_mutex_t  present_mu;
+ 
+@@ -478,6 +480,8 @@
+ }
+ 
+ static void vk_present_wait_gpu(void);
++static void vk_present_wait_img(VkImage img);   /* R&C 8093: only when the present in flight reads img */
++static int vk_present_fif(void);                /* R&C 8093: present N waits for N-1, not for itself */
+ 
+ /* VK_DRAW_BATCH (vk_eng_draw): draws recorded into s_vk.cmd and not yet
+  * submitted. Anything that records other work, destroys an object or reads
+@@ -529,7 +533,7 @@
+     }
+     vk_eb_idle();   /* batches in flight may still use it */
+     /* Never under a present's copy that may still read it. */
+-    if (im->img) vk_present_wait_gpu();
++    if (im->img) vk_present_wait_img(im->img);
+     if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
+     if (im->img)  pvkDestroyImage(s_vk.device, im->img, NULL);
+     if (im->mem)  pvkFreeMemory(s_vk.device, im->mem, NULL);
+@@ -2151,31 +2155,30 @@
+     if (rsx_first_frame_pending()) rsx_first_frame_note(rsx_ff_process_ms());
+ }
+ 
+-/* Blit the offscreen target into the next swapchain image and present it. */
+-static void vk_present_window(void)
++/* The next swapchain image to blit into: 0 with *idx, -1 when there is none
++ * to present to now (no window, hidden, or lost and not recreated). */
++static int vk_window_acquire(u32* idx)
+ {
+-    if (!s_vk.windowed || !s_vk.swapchain) return;
+-    if (vk_window_hidden()) return;
++    if (!s_vk.windowed || !s_vk.swapchain) return -1;
++    if (vk_window_hidden()) return -1;
+     if (s_vk_resized) {
+         vk_swapchain_lost();
+-        if (!s_vk.windowed || s_vk_resized) return;
++        if (!s_vk.windowed || s_vk_resized) return -1;
+     }
+-
+-    u32 idx = 0;
++    *idx = 0;
+     VkResult r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, UINT64_MAX,
+-                                        s_vk.sem_acquire, VK_NULL_HANDLE, &idx);
+-    if (r == VK_ERROR_OUT_OF_DATE_KHR) { vk_swapchain_lost(); return; }
++                                        s_vk.sem_acquire, VK_NULL_HANDLE, idx);
++    if (r == VK_ERROR_OUT_OF_DATE_KHR) { vk_swapchain_lost(); return -1; }
+     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+-        VK_LOG("vkAcquireNextImageKHR failed (VkResult %d)\n", (int)r); return;
++        VK_LOG("vkAcquireNextImageKHR failed (VkResult %d)\n", (int)r); return -1;
+     }
++    return 0;
++}
+ 
+-    /* The present's own command buffer: free, since every caller has waited
+-     * for its copy (present_fence) first. */
+-    VkCommandBuffer cb = s_vk.present_cmd;
+-    if (pvkResetCommandBuffer(cb, 0) != VK_SUCCESS) { VK_LOG("vkResetCommandBuffer (window) failed\n"); return; }
+-    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+-                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+-    if (pvkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) { VK_LOG("vkBeginCommandBuffer (window) failed\n"); return; }
++/* Record the blit of the offscreen target into swapchain image idx (and the
++ * bars around it), leaving the image ready to present. */
++static void vk_window_record(VkCommandBuffer cb, u32 idx)
++{
+     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkImageMemoryBarrier b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+@@ -2209,7 +2212,62 @@
+     b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                           0, 0, NULL, 0, NULL, 1, &b);
+-    if (pvkEndCommandBuffer(cb) != VK_SUCCESS) { VK_LOG("vkEndCommandBuffer failed\n"); return; }
++}
++
++/* Queue image idx for the display once the submission that signals
++ * sc_done[idx] has run. */
++static void vk_window_queue_present(u32 idx)
++{
++    VkPresentInfoKHR pi = {
++        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
++        .waitSemaphoreCount = 1, .pWaitSemaphores = &s_vk.sc_done[idx],
++        .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx,
++    };
++    const VkResult r = vk_queue_present(&pi);
++    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) vk_first_frame();   /* patch 8021: on the screen (2199's Linux twin) */
++    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
++    else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
++}
++
++/* R&C 8093 (of the 3B refuter): an image was acquired and its blit could
++ * not be recorded or submitted. Its acquire semaphore is waited on by an
++ * empty submission (it may not be signalled again while a signal is still
++ * pending), and the swapchain is recreated, which takes the image back. */
++static void vk_window_abandon(void)
++{
++    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++                        .waitSemaphoreCount = 1, .pWaitSemaphores = &s_vk.sem_acquire,
++                        .pWaitDstStageMask = &stage };
++    if (pvkResetFences(s_vk.device, 1, &s_vk.window_fence) == VK_SUCCESS &&
++        vk_queue_submit(&si, s_vk.window_fence) == VK_SUCCESS)
++        pvkWaitForFences(s_vk.device, 1, &s_vk.window_fence, VK_TRUE, UINT64_MAX);
++    else VK_LOG("the acquired window image could not be given back\n");
++    vk_swapchain_lost();
++}
++
++/* Blit the offscreen target into the next swapchain image and present it, on
++ * the present's own command buffer, waited for here (one frame in flight, and
++ * the shutdown's hold of the last frame). With frames in flight the present
++ * records the same blit into its copy's command buffer instead (R&C 8093). */
++static void vk_present_window(void)
++{
++    u32 idx = 0;
++    if (vk_window_acquire(&idx)) return;
++
++    /* The present's own command buffer: free, since every caller has waited
++     * for its copy (present_fence) first. */
++    VkCommandBuffer cb = s_vk.present_cmd;
++    if (pvkResetCommandBuffer(cb, 0) != VK_SUCCESS) {
++        VK_LOG("vkResetCommandBuffer (window) failed\n"); vk_window_abandon(); return;
++    }
++    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
++    if (pvkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
++        VK_LOG("vkBeginCommandBuffer (window) failed\n"); vk_window_abandon(); return;
++    }
++    vk_window_record(cb, idx);
++    if (pvkEndCommandBuffer(cb) != VK_SUCCESS) { VK_LOG("vkEndCommandBuffer failed\n"); vk_window_abandon(); return; }
+ 
+     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+     VkSubmitInfo si = {
+@@ -2221,19 +2279,10 @@
+     };
+     pvkResetFences(s_vk.device, 1, &s_vk.window_fence);
+     if (vk_queue_submit(&si, s_vk.window_fence) != VK_SUCCESS) {
+-        VK_LOG("vkQueueSubmit (window) failed\n"); return;
++        VK_LOG("vkQueueSubmit (window) failed\n"); vk_window_abandon(); return;
+     }
+     pvkWaitForFences(s_vk.device, 1, &s_vk.window_fence, VK_TRUE, UINT64_MAX);
+-
+-    VkPresentInfoKHR pi = {
+-        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+-        .waitSemaphoreCount = 1, .pWaitSemaphores = &s_vk.sc_done[idx],
+-        .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx,
+-    };
+-    r = vk_queue_present(&pi);
+-    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) vk_first_frame();   /* patch 8021: on the screen (2199's Linux twin) */
+-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
+-    else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
++    vk_window_queue_present(idx);
+ }
+ 
+ static void vk_dump_ppm(const unsigned char* rgba)
+@@ -2262,7 +2311,21 @@
+  * (rsx_vulkan_backend_present_begin / _finish). On the fixed-function path
+  * the walker draws into the target itself, so there the second half always
+  * follows the first at once.
++ *
++ * Frames in flight (R&C patch 8093, the present half of KZ3 patch 2008; on the
++ * engine path with batches in flight, VK_DRAW_BATCH=1 and
++ * VK_DRAW_BATCH_INFLIGHT >= 2): the second half is not run after the first.
++ * The copy's command buffer also carries the window blit, submitted against
++ * the acquired image's semaphores and queued for the display at once, with no
++ * CPU wait; the present stays in flight and the next present completes it
++ * (centre pixel, dump) before it records into the same objects. So present N
++ * waits for present N-1, and the walker records frame N+1 while the GPU
++ * finishes frame N. A host that reads what was presented
++ * (rsx_vulkan_backend_presented_center, _present_finish, shutdown) completes
++ * it first. rsx_vk_inflight.h counts the presents that found the previous one
++ * still running.
+  * -------------------------------------------------------------------------*/
++static rsx_vkif s_vk_pf;   /* R&C 8093: the present's in-flight state and counts */
+ 
+ /* Wait until the GPU is done with a present's copy. Safe from any thread:
+  * present_fence is reset only when a present starts, which never runs
+@@ -2273,12 +2336,23 @@
+         pvkWaitForFences(s_vk.device, 1, &s_vk.present_fence, VK_TRUE, UINT64_MAX);
+ }
+ 
++/* R&C 8093: an image is destroyed. Only the surface the present in flight
++ * copies from and the offscreen target are read by it; nothing else waits. */
++static void vk_present_wait_img(VkImage img)
++{
++    if (img && (img == s_vk.present_src || img == s_vk.color.img)) vk_present_wait_gpu();
++}
++
+ /* present_mu held. */
+ static void vk_present_complete_locked(void)
+ {
+     if (!s_vk.present_inflight) return;
+     const VkResult wait = pvkWaitForFences(s_vk.device, 1, &s_vk.present_fence, VK_TRUE, UINT64_MAX);
+     __atomic_store_n(&s_vk.present_inflight, 0, __ATOMIC_RELEASE);
++    rsx_vkif_present_completed(&s_vk_pf);
++    s_vk.present_src = VK_NULL_HANDLE;
++    const int window_done = s_vk.present_window_inline;
++    s_vk.present_window_inline = 0;
+     if (wait != VK_SUCCESS) {
+         VK_LOG("present fence wait failed (VkResult %d)\n", (int)wait);
+         return;
+@@ -2291,14 +2365,18 @@
+     s_vk.presented++;
+     if (s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
+     if (!s_vk.windowed) vk_first_frame();   /* patch 8021: headless, the finished copy is the frame (windowed: in vk_present_window) */
+-    vk_present_window();
++    if (!window_done) vk_present_window();   /* R&C 8093: with frames in flight already queued with the copy */
+ }
+ 
+ /* present_mu held: a previous present finished, the present's command
+  * buffer begun and ordered after everything submitted so far. */
+ static VkCommandBuffer vk_present_record_begin(void)
+ {
+-    vk_present_complete_locked();
++    /* R&C 8093: with frames in flight this is present N-1, still in flight
++     * (counted when its fence has not signalled yet); otherwise nothing. */
++    if (rsx_vkif_present_begin(&s_vk_pf, !s_vk.present_inflight ||
++                               pvkGetFenceStatus(s_vk.device, s_vk.present_fence) == VK_SUCCESS))
++        vk_present_complete_locked();
+     VkCommandBuffer cb = s_vk.present_cmd;
+     if (pvkResetCommandBuffer(cb, 0) != VK_SUCCESS) return VK_NULL_HANDLE;
+     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+@@ -2327,16 +2405,35 @@
+     };
+     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 0, NULL, 1, &host, 0, NULL);
+-    if (pvkEndCommandBuffer(cb) != VK_SUCCESS) { VK_LOG("vkEndCommandBuffer (present) failed\n"); return; }
++    /* R&C 8093: with frames in flight the window blit goes with the copy. */
++    const int fif = vk_present_fif();
++    u32 idx = 0;
++    const int window = fif && vk_window_acquire(&idx) == 0;
++    if (window) vk_window_record(cb, idx);
++    if (pvkEndCommandBuffer(cb) != VK_SUCCESS) {
++        VK_LOG("vkEndCommandBuffer (present) failed\n");
++        if (window) vk_window_abandon();   /* R&C 8093: the acquired image goes back */
++        return;
++    }
++    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                         .commandBufferCount = 1, .pCommandBuffers = &cb };
++    if (window) {
++        si.waitSemaphoreCount = 1; si.pWaitSemaphores = &s_vk.sem_acquire; si.pWaitDstStageMask = &wait_stage;
++        si.signalSemaphoreCount = 1; si.pSignalSemaphores = &s_vk.sc_done[idx];
++    }
+     pvkResetFences(s_vk.device, 1, &s_vk.present_fence);
+     if (vk_queue_submit(&si, s_vk.present_fence) != VK_SUCCESS) {
+-        VK_LOG("vkQueueSubmit (present) failed\n"); return;
++        VK_LOG("vkQueueSubmit (present) failed\n");
++        if (window) vk_window_abandon();   /* R&C 8093: the acquired image goes back */
++        return;
+     }
+     __atomic_store_n(&s_vk.present_inflight, 1, __ATOMIC_RELEASE);
+     s_vk.present_order = 1;
+-    if (!(s_vk.present_split && s_vk.eng_active)) vk_present_complete_locked();
++    s_vk.present_window_inline = window;
++    if (window) vk_window_queue_present(idx);
++    if (rsx_vkif_present_submitted(&s_vk_pf, fif) && !(s_vk.present_split && s_vk.eng_active))
++        vk_present_complete_locked();
+ }
+ 
+ static void vk_cb_present(void* ud, u32 buffer_id)
+@@ -2863,6 +2960,7 @@
+     VkCommandBuffer cb = vk_present_record_begin();
+     if (cb) {
+         if (o) {
++            s_vk.present_src = o->im.img;   /* R&C 8093: read until this present completes */
+             vk_barrier_image_on(cb, o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+             vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+             VkImageBlit blit = {
+@@ -2877,6 +2975,7 @@
+         vk_present_record_end(cb);
+     }
+     pthread_mutex_unlock(&s_vk.present_mu);
++    vk_eb_poll();   /* R&C 8090: batches the GPU has finished, retired without a wait */
+     s_g.last_draws = s_g.draws;
+     s_g.draws = 0;
+     vk_zp_log();
+@@ -4196,9 +4295,9 @@
+ 
+ static void vk_eb_free_junk(vk_eb_slot* sl)
+ {
+-    if (sl->njunk) vk_present_wait_gpu();   /* a present's copy may read one of them */
+     for (u32 i = 0; i < sl->njunk; i++) {
+         const vk_eb_junk* j = &sl->junk[i];
++        if (j->img) vk_present_wait_img(j->img);   /* a present's copy may read it (R&C 8093) */
+         if (j->fb)   pvkDestroyFramebuffer(s_vk.device, j->fb, NULL);
+         if (j->view) pvkDestroyImageView(s_vk.device, j->view, NULL);
+         if (j->img)  pvkDestroyImage(s_vk.device, j->img, NULL);
+@@ -4422,6 +4521,9 @@
+            (unsigned long long)f->rotations, s_eb.nslots, f->busy_max, (unsigned long long)f->overlapped,
+            (unsigned long long)f->slot_waits, (unsigned long long)f->full_waits, (unsigned long long)f->polled,
+            s_eb.deferred, at ? sites : " none");
++    VK_LOG("presents: %llu, frames in flight %s: %llu began while the previous one was still running\n",
++           (unsigned long long)s_vk_pf.presents, vk_present_fif() ? "on" : "off",
++           (unsigned long long)s_vk_pf.present_overlap);
+ }
+ 
+ static int vk_eb_inflight(void) { return rsx_vkif_busy(&s_eb.fl) != 0; }
+@@ -4498,6 +4600,9 @@
+ }
+ 
+ static int vk_eb_active(void) { return s_eb.on == 1; }
++/* R&C 8093: the present leaves itself in flight on the engine path when the
++ * draws do (batches in flight); VK_DRAW_BATCH_INFLIGHT=1 keeps both at one. */
++static int vk_present_fif(void) { return s_vk.eng_active && s_eb.on == 1 && s_eb.nslots >= 2u; }
+ static u32 vk_eb_max(void) { return s_eb.max_draws; }
+ static void vk_eb_recorded(void) { if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush(); }
+ 
+@@ -5663,7 +5768,9 @@
+ void rsx_vulkan_backend_present(void)
+ {
+     rsx_vulkan_backend_present_begin();
+-    rsx_vulkan_backend_present_finish();
++    /* R&C 8093: with frames in flight the next present (or a host reading
++     * what was presented) completes this one. */
++    if (!vk_present_fif()) rsx_vulkan_backend_present_finish();
+ }
+ 
+ void rsx_vulkan_backend_present_begin(void)
+@@ -5685,9 +5792,24 @@
+ 
+ u32 rsx_vulkan_backend_presented_center(void)
+ {
++    /* R&C 8093: a readback of the frame presented last, which may still be in
++     * flight: complete it first. */
++    rsx_vulkan_backend_present_finish();
+     return s_vk.presented ? (0xFF000000u | s_vk.last_center) : 0u;
+ }
+ 
++/* R&C 8090/8093: frames and presents in flight so far: [0] batches
++ * submitted, [1] most frames in flight at once, [2] submissions made while
++ * another frame was in flight, [3] waits for a slot, [4] full waits,
++ * [5] presents, [6] presents that began while the previous one was still
++ * running, [7] destroys deferred. */
++void rsx_vulkan_backend_debug_inflight(u64 out[8])
++{
++    out[0] = s_eb.fl.submits; out[1] = s_eb.fl.busy_max; out[2] = s_eb.fl.overlapped;
++    out[3] = s_eb.fl.slot_waits; out[4] = s_eb.fl.full_waits; out[5] = s_vk_pf.presents;
++    out[6] = s_vk_pf.present_overlap; out[7] = s_eb.deferred;
++}
++
+ u32 rsx_vulkan_backend_debug_color(void) { return s_vk.clear_argb; }
+ 
+ u32 rsx_vulkan_backend_readback_center(void)

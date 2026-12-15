@@ -93,6 +93,21 @@ extern const struct rc_igjob_map rc_a4o_igjobs[];
 extern const int rc_a4o_igjobs_n;
 /* Records written so far (host test). */
 unsigned rc_igjobcap_written(void);
+/* The image whose code is at LS address lsa: the owner of the context's resident code span (ctx->resident_code[],
+ * spu_context.h) holding lsa, else ctx->image_id. The ig kernel runs as such a span (image 51, LS 0x3F580..0x3FA00,
+ * patches 7038/7039) inside the igPm policy context, whose ctx->image_id is -1 (patch 7034): the job call's site
+ * (return pc - 4 = 0x3F8F0) names the kernel, ctx->image_id does not. RC_SPU_JOBCAP and RC_IGJOB_PROF filter on it. */
+struct spu_context;
+int rc_igjob_code_image_at(const struct spu_context* ctx, uint32_t lsa);
+/* The lookup itself, over a plain span list (rc_igjob_code_image_at copies ctx->resident_code[] into one; the host
+ * test drives it directly): the image_id of the first span with image_id != 0 that holds lsa, else fallback. */
+struct rc_code_span { uint32_t lsa, size; int image_id; };
+static inline int rc_igjob_span_image(const struct rc_code_span* s, unsigned n, uint32_t lsa, int fallback)
+{
+    for (unsigned i = 0; i < n; i++)
+        if (s[i].image_id && lsa >= s[i].lsa && lsa - s[i].lsa < s[i].size) return s[i].image_id;
+    return fallback;
+}
 #ifdef __cplusplus
 }
 #endif

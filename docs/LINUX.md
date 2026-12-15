@@ -11,7 +11,7 @@ Each launcher release from 0.4.0 on has `qwarks-awakening-launcher-<version>-lin
 launcher (SDL 3 is built into it), its engine (Python scripts), the build files (the port's source code of that
 release and the recompiler with the port's changes), the fonts, the licence texts and `install.sh`.
 
-You need Linux on x86-64 with glibc 2.34 or newer (built on Ubuntu 22.04 and checked there), an X11 or Wayland
+You need Linux on x86-64 with glibc 2.35 or newer (built on Ubuntu 22.04 and checked there), an X11 or Wayland
 desktop, and Python 3.10 or newer as `python3`. To play: the 64-bit Vulkan driver of your GPU.
 
 ```sh

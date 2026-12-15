@@ -1,0 +1,51 @@
+R&C patch 8058 (2026-12-07): the draw engine's cube and volume masks count only the units the fragment program samples.
+
+Problem: eng_pipeline_get built the cube mask (TextureCube units) and the volume mask (Texture3D units, R&C 8007) from
+every enabled texture unit, then hashed both into the pipeline key and passed them to the fragment decompiler, which
+declares those units as cubes/volumes. A cube or 3D texture left bound on a unit the program never reads therefore
+made a new pipeline key and new shader text for the same program and state, and the depth-bounds helper avoided those
+units too (eng_depth_bounds_prepare), moving its own unit and key with them. The engine already masks the gamma,
+expand, shadow and unnormalised-size inputs by the sampled units (rsx_fp_texture_units); the cube and volume masks
+were the ones left (KZ3 2042's finding on D3D12: one level session built 1,281 PSOs from 248 fragment programs, 78
+distinct cube masks). On Vulkan each extra key is a pipeline compile, a stall on first use.
+Change: cube_mask and vol_mask are ANDed with rsx_fp_texture_units of the program (the built-in program keeps every
+unit), and the depth-bounds helper's busy set is the sampled units alone. A sampled unit's mask bits are unchanged,
+so every draw samples what it sampled before; only unread units drop out of the key and the text.
+Default: on (no switch; no picture change expected, fewer pipelines).
+Mirrors: KZ3 2042 (D3D12 live draw, the cube-mask part; its pso_keys.bin and LD_PSO_KEYLOG parts have no engine
+counterpart: the engine has no persistent pipeline cache, row 2031). Engine-side, general.
+Host test: none fits: the masks are built inside eng_pipeline_get (static), which needs resident guest programs and a
+backend; read in code, Linux build only. Not run in a game; the pipeline-count drop is unmeasured.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2444,7 +2444,11 @@
+     if (!eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size)) return;
+     /* A unit the program neither samples nor has declared as a cube or a
+      * volume (rsx_fp_apply_depth_bounds reads it as a Texture2D). */
+-    const u32 busy = rsx_fp_texture_units(fp_uc, fp_size) | eng_cube_mask() | eng_volume_mask();
++    /* R&C patch 8058: the program declares cube and volume units only among
++     * the ones it samples (eng_pipeline_get), so the sampled units are all
++     * that is busy; bound but unread cube or 3D units no longer move the
++     * helper's unit (and with it the pipeline key). */
++    const u32 busy = rsx_fp_texture_units(fp_uc, fp_size);
+     int unit = -1;
+     for (int u = RSX_BE_MAX_TEXTURES - 1; u >= 0 && unit < 0; u--)
+         if (!((busy >> u) & 1u)) unit = u;
+@@ -2486,8 +2490,14 @@
+     const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
+         rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
+         rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
+-    const u32 cube_mask = eng_cube_mask();
+-    const u32 vol_mask = eng_volume_mask();
++    /* R&C patch 8058 (KZ3 2042): the cube and volume masks are shader text and
++     * pipeline identity, so only units the fragment program samples count. A
++     * cube or 3D texture left bound on a unit the program never reads made a
++     * new key and new shader text for the same program and state. The
++     * built-in program keeps every unit (it samples none of them by name). */
++    const u32 fp_sampled = fixed ? 0xFFFFu : rsx_fp_texture_units(fp_uc, fp_size);
++    const u32 cube_mask = eng_cube_mask() & fp_sampled;
++    const u32 vol_mask = eng_volume_mask() & fp_sampled;
+     const u32 vtex_mask = eng_vtex_mask();
+     /* BRB/CLB outcomes are baked into the program: the branch bits are
+      * identity only for a program that tests them. */

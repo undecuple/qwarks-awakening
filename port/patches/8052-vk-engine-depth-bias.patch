@@ -1,0 +1,145 @@
+R&C patch 8052 (2026-12-07): Vulkan draw engine applies the guest polygon offset (dynamic depth bias).
+
+Problem: rsx_draw_engine.c hands every draw's NV4097 polygon offset to the backend (set_depth_bias: SET_POLY_OFFSET_
+{POINT,LINE,FILL}_ENABLE 0x0A60/0x0A64/0x0A68, SCALE_FACTOR 0x0A78, BIAS 0x0A7C, by what the primitive rasterises as),
+and the Metal backend applies it, but rsx_vulkan_backend.c left set_depth_bias NULL and never enabled depth bias in its
+pipelines: on Linux every offset was dropped. Shadow-map passes (ToD Fastoon changes its shadow bias every frame, R&C
+7016) and decals then z-fight (shadow acne, flickering decals).
+Change: the engine's Vulkan pipelines enable depth bias with VK_DYNAMIC_STATE_DEPTH_BIAS, and vk_eng_set_depth_bias
+stores the two terms, recorded with vkCmdSetDepthBias at each draw next to the stencil reference and the depth bounds.
+A draw without an offset gets 0 and 0, which is no offset, so one pipeline serves every offset value (the same choice
+as 7016's "offset on" key, one step further: Metal's encoder state has no enable either). The units are converted from
+steps of the guest depth buffer (Z16 2^-16, Z24S8 2^-24) to steps of the device's depth format (rsx_vk_depth_bias.h:
+D16_UNORM 2^-16, D24_UNORM 2^-24, D32_SFLOAT 2^(e-23)); no clamp (depthBiasClamp 0, no feature needed).
+ASSUMPTION: on a float depth format, the step of depths in [0.5, 1) (2^-24), as the Metal backend and the D3D12 live
+draw (KZ3 2006) read it; nearer depths get a smaller offset than on the RSX.
+Default: on. PS3RECOMP_ENG_POLY_OFFSET=0 (the engine's existing switch) = no offset, as before.
+Mirrors: R&C 7016 (D3D12 live draw, dynamic depth bias) and KZ3 2006 (polygon offset part); the engine call and the
+Metal model (rsx_metal_backend.m eng_set_depth_bias) were already upstream. Vulkan spec "Depth Bias" read on the web.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_depth_bias.c: units times host step equals guest units
+times guest step for every guest/host pairing; 0 stays exactly 0). Not run in a game (GPU held by KZ3 until 12-08).
+
+--- /dev/null
++++ b/libs/video/rsx_vk_depth_bias.h
+@@ -0,0 +1,31 @@
++/* R&C patch 8052: the NV4097 polygon offset as Vulkan dynamic depth bias.
++ *
++ * The draw engine hands every draw's offset to the backend in glPolygonOffset's terms (set_depth_bias: `slope`
++ * times the primitive's depth slope, plus `units` steps of the guest depth buffer, 2^-16 for Z16 and 2^-24 for
++ * Z24S8). vkCmdSetDepthBias takes the same two terms, with the constant one in steps r of the HOST depth format
++ * (Vulkan spec, "Depth Bias"): 2^-16 for D16_UNORM, 2^-24 for D24_UNORM, and 2^(e-23) for a float format where e
++ * is the exponent of the primitive's largest depth. Over [0.5, 1), where nearly all of a perspective scene's depth
++ * sits, e = -1 and a D32_SFLOAT step is 2^-24 as well, so a guest Z24 unit carries over as it is there (the Metal
++ * backend's eng_set_depth_bias and the D3D12 live draw's patch 2006 make the same reading). Pure functions so a host
++ * test can check them. */
++#ifndef RSX_VK_DEPTH_BIAS_H
++#define RSX_VK_DEPTH_BIAS_H
++
++#include <stdint.h>
++
++/* Host depth formats by their resolvable step: 16-bit unorm, 24-bit unorm, 32-bit float. */
++enum { RSX_VKDB_HOST_D16 = 16, RSX_VKDB_HOST_D24 = 24, RSX_VKDB_HOST_D32F = 32 };
++
++/* The depthBiasConstantFactor for `units` steps of a guest depth buffer of `guest_bits` (16 or 24) on a host depth
++ * format of the given kind. ASSUMPTION: on D32_SFLOAT, the step of depths in [0.5, 1); nearer depths get a smaller
++ * offset than on the RSX, as on Metal and in the D3D12 live draw. */
++static inline float rsx_vk_depth_bias_constant(float units, uint32_t guest_bits, int host_kind)
++{
++    if (units != units) return 0.0f;                    /* NaN: no offset, as the engine's own guard */
++    const int guest = guest_bits == 16u ? 16 : 24;
++    const int host = host_kind == RSX_VKDB_HOST_D16 ? 16 : 24;   /* and D32F (over [0.5, 1)) step 2^-24 */
++    if (guest == host) return units;
++    return guest < host ? units * 256.0f : units / 256.0f;
++}
++
++#endif
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -51,6 +51,7 @@
+ #include "rsx_shader_spirv.h"
+ #include "rsx_draw_engine.h"
+ #include "rsx_first_frame.h"    /* patch 8021 (2199's first-frame line) */
++#include "rsx_vk_depth_bias.h"  /* R&C patch 8052 */
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+ #include "vulkan/rsx_vk_fallback_frag.spv.h"
+ 
+@@ -102,6 +103,7 @@
+     X(vkCmdBindVertexBuffers) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) \
+     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) \
+     X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) X(vkCmdSetBlendConstants) \
++    X(vkCmdSetDepthBias) /* R&C patch 8052 */ \
+     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
+     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage)
+ /* Window-system entry points, loaded only when a window was requested, so a
+@@ -3117,6 +3119,7 @@
+     u32          stencil_ref;
+     float        blend_color[4];      /* dynamic R,G,B,A */
+     float        depth_bounds[2];     /* min, max for the next draw */
++    float        depth_bias[2];       /* R&C patch 8052: constant (host steps), slope */
+     vk_buffer    indices;
+     u32          warned;
+     /* The split set layout (vk_eng_split_layout) and its one set, made the
+@@ -3419,6 +3422,10 @@
+                                                                            : VK_CULL_MODE_BACK_BIT,
+         .frontFace = (rs->front_face == 0x0901u) ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                                  : VK_FRONT_FACE_CLOCKWISE,
++        /* R&C patch 8052: polygon offset is dynamic state (VK_DYNAMIC_STATE_DEPTH_BIAS, vk_eng_set_depth_bias), so
++         * the bias stays on and a draw without an offset sets both factors to 0, which is no offset: one pipeline
++         * serves every offset value, as on Metal. */
++        .depthBiasEnable = VK_TRUE,
+         .lineWidth = 1.0f };
+     VkPipelineMultisampleStateCreateInfo ms = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+@@ -3521,12 +3528,13 @@
+     VkPipelineColorBlendStateCreateInfo cb = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = P->rt_count, .pAttachments = cba };
++    /* R&C patch 8052: + DEPTH_BIAS, before DEPTH_BOUNDS, which stays last because it is optional. */
+     VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                              VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+-                             VK_DYNAMIC_STATE_DEPTH_BOUNDS };
++                             VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BOUNDS };
+     VkPipelineDynamicStateCreateInfo dy = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+-        .dynamicStateCount = s_vk.depth_bounds_ok ? 5u : 4u, .pDynamicStates = dyn };
++        .dynamicStateCount = s_vk.depth_bounds_ok ? 6u : 5u, .pDynamicStates = dyn };
+     VkGraphicsPipelineCreateInfo gci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+@@ -3666,6 +3674,20 @@
+     s_e2.depth_bounds[1] = vk_depth_bound(max, 1.0f);
+ }
+ 
++/* R&C patch 8052: the guest polygon offset for the next draw (rsx_draw_engine.c calls this before every draw, with
++ * both terms 0 when the offset that applies to the primitive is off). The units are converted from steps of the
++ * guest depth buffer to steps of this device's depth format (rsx_vk_depth_bias.h); no clamp (depthBiasClamp 0). */
++static void vk_eng_set_depth_bias(void* user, float slope, float units, u32 depth_bits)
++{
++    (void)user;
++    const int host = s_vk.depth_format == VK_FORMAT_D16_UNORM ? RSX_VKDB_HOST_D16
++                   : (s_vk.depth_format == VK_FORMAT_D32_SFLOAT ||
++                      s_vk.depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT) ? RSX_VKDB_HOST_D32F
++                                                                         : RSX_VKDB_HOST_D24;
++    s_e2.depth_bias[0] = rsx_vk_depth_bias_constant(units, depth_bits, host);
++    s_e2.depth_bias[1] = slope == slope ? slope : 0.0f;
++}
++
+ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
+                                         u32 dkey, u32 w, u32 h)
+ {
+@@ -4135,6 +4157,7 @@
+     pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+     pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
+     pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
++    pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);   /* R&C patch 8052 */
+     if (s_vk.depth_bounds_ok)
+         pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
+     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+@@ -4195,6 +4218,7 @@
+     .set_stencil_ref      = vk_eng_set_stencil_ref,
+     .set_blend_color      = vk_eng_set_blend_color,
+     .set_depth_bounds     = vk_eng_set_depth_bounds,
++    .set_depth_bias       = vk_eng_set_depth_bias,    /* R&C patch 8052 */
+     .draw                 = vk_eng_draw,
+     .clear_color          = vk_eng_clear_color,
+     .clear_depth_stencil  = vk_eng_clear_depth_stencil,

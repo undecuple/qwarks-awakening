@@ -1,0 +1,71 @@
+R&C patch 8055 (2026-12-07): a pitch-linear cube map's faces are not padded to 128 bytes (shared texture layout).
+
+Problem: rsx_texture_cube_face_stride (rsx_texture_layout.c) always rounded a face's mip chain up to 128 bytes. The
+draw engine steps faces by it in the upload and covers 6 strides in the texture span (hash, guest-write watch). On the
+RSX only a swizzled cube pads its faces to 128 bytes; a pitch-linear (LN) cube's faces follow each other unpadded
+(RPCS3 get_subresources_layout_impl aligns the source offset only for a swizzled texture: "Only swizzled textures obey
+this restriction", read on GitHub, no code copied). An LN cube whose chain is not a multiple of 128 bytes read faces
+1..5 shifted (by up to 127 bytes per face, growing with the face index), and its span ran past its end.
+Change: the stride is the unpadded chain when the format byte has the LN bit (0x20), the old 128-aligned one
+otherwise (swizzled; RPCS3's is_swizzled is the LN bit, so a DXT cube without LN stays padded, as 7036 does). The
+--cube host harness (runtime/host/host_posix.c) wrote a 4x4 LN cube at 128-byte face steps, which is the swizzled
+layout; it now declares the cube swizzled (its faces are flat colours, so the texel order does not matter) and keeps
+testing the padded case.
+Default: on (no switch; it is the hardware layout). Swizzled cubes (ToD's Fastoon environment cube, 7036) unchanged.
+Mirrors: R&C 7036 (D3D12 live draw; its rsx_cube_face.h has the same rule, ld_cube_face_stride(bytes, linear)).
+Engine-side, general.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_cube_ln.c compiles rsx_texture_layout.c: ToD's cube
+5460 -> 5504 swizzled and 5460 linear, the harness cube 128/64, and every format byte 0x81-0x9F x size x levels).
+No LN cube with an unaligned chain has been seen in an R&C title; not run in a game.
+
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -154,6 +154,11 @@
+     const u32 n = rsx_texture_mip_chain(rsx_fmt, w, h, levels, pitch, lv);
+     if (!n) return 0;
+     const u32 total = lv[n - 1].offset + lv[n - 1].tl.face_bytes;
++    /* R&C patch 8055 (7036): only a swizzled cube pads its faces to 128 bytes;
++     * a pitch-linear (LN) cube's faces follow each other unpadded (RPCS3's
++     * get_subresources_layout_impl aligns the offset only when the texture is
++     * swizzled, read on GitHub). The LN bit decides, as RPCS3's is_swizzled. */
++    if (rsx_fmt & 0x20u) return total;
+     return (total + 127u) & ~127u;
+ }
+ 
+--- a/libs/video/rsx_texture_layout.h
++++ b/libs/video/rsx_texture_layout.h
+@@ -128,7 +128,8 @@
+ /* Stride from one cube face to the next.
+  *
+  * The face stride is NOT one level-0 image: RSX stores each face as its own
+- * complete mip pyramid, aligned to 128 bytes. Assuming mip-0-sized strides
++ * complete mip pyramid, aligned to 128 bytes when the texture is swizzled
++ * (no LN bit; a pitch-linear cube is not padded, R&C patch 8055). Assuming mip-0-sized strides
+  * makes face 1 land inside face 0's mip chain, which is what the D3D12
+  * backend's dumps showed before it was fixed -- every face after the first a
+  * progressively smaller copy of the first. */
+--- a/runtime/host/host_posix.c
++++ b/runtime/host/host_posix.c
+@@ -169,9 +169,10 @@
+ 
+ /* --cube: a 4x4 A8R8G8B8 cube map, six faces of six colours, sampled along
+  * -Z. Faces sit one after another in the hardware order (+X, -X, +Y, -Y, +Z,
+- * -Z), each padded to 128 bytes as rsx_texture_cube_face_stride lays them
+- * out. The centre pixel must be face 5's colour: a backend that uploads only
+- * the first face, or samples the image as 2D, presents another face's. */
++ * -Z), each padded to 128 bytes as rsx_texture_cube_face_stride lays out a
++ * swizzled cube (R&C patch 8055: a pitch-linear one is not padded, so this
++ * cube is swizzled; its faces are flat, so the texel order does not matter).
++ * The centre pixel must be face 5's colour: a backend that uploads only the first face, or samples the image as 2D, presents another face's. */
+ #define CUBE_OFFSET      0x001C0000u
+ #define CUBE_DIM         4u
+ #define CUBE_FACE_STRIDE 128u
+@@ -712,7 +713,7 @@
+  * vertices are the ones whose texcoord is a direction. */
+ static void emit_cube_draw(void)
+ {
+-    emit_textured_draw_full(CUBE_OFFSET, CUBE_DIM, CUBE_DIM, 0x85u | 0x20u, 1, CVTX_OFFSET);
++    emit_textured_draw_full(CUBE_OFFSET, CUBE_DIM, CUBE_DIM, 0x85u, 1, CVTX_OFFSET);   /* swizzled: R&C 8055 */
+ }
+ 
+ /* A8R8G8B8 with the LN bit, which is every mode but --depthtex. */

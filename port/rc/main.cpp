@@ -14,6 +14,7 @@
 #include "rc_mouse.h"
 #include "rc_cpu_check.h"
 #include "rc_abort_trap.h"
+#include "rc_program_check.h"          /* the game program check before the load, the VFS root from its path */
 
 #include <stdint.h>
 #include <stdio.h>
@@ -72,6 +73,7 @@ int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
 void     ps3_load_prx_modules(void);
 
 extern const char* ppu_vfs_root;              /* host dir the PS3 mount points map into */
+void ps3_vfs_ps3game_fallback(char* path, size_t cap);   /* sys_fs.c: the PS3_GAME layout rule of every guest path */
 
 /* The status the guest handed to sys_process_exit. A title that exits that way
  * never returns through ppu_run, so this is only read on the path where the
@@ -173,8 +175,8 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 }
 
 /* ps3recomp's second D3D12 path, the live-draw engine (libs/video/rsx_live_draw.c: per-surface depth, MRT,
- * mip chains), opt-in with RSX_LIVE_DRAW=1 for the renderer probe. The null backend opens the window and the
- * engine presents into it; unset, the rsx_d3d12_backend path below is unchanged. Bring-up follows the toolkit's
+ * mip chains), default on via rc_env on Windows; RSX_LIVE_DRAW=0 selects the plain D3D12 backend. The null backend opens the window and the
+ * engine presents into it; with RSX_LIVE_DRAW=0 the rsx_d3d12_backend path below is used (the Linux Vulkan branch does not set it). Bring-up follows the toolkit's
  * runtime/ppu/tests/boot_main.cpp. */
 extern "C" int      rsx_live_draw_enabled(void);
 extern "C" int      rsx_live_draw_init(void* hwnd, uint32_t w, uint32_t h,
@@ -562,35 +564,62 @@ static void present_guest_frame(void)
 /* Frame-clock state, shared by the frame loop and the modal-loop tick below (both on the frame thread). */
 static int       s_fc_rsx_ok;
 static unsigned  s_fc_last_flip;
+#include "rc_vblank_clock.h"
+/* GCM_VSYNC_GATE=1 (runtime patch 7150, opt-in for the DLHD A/B): the beat is 1001/60000 s off QueryPerformanceCounter
+ * (rc_vblank_clock.h), the console's NTSC vblank, because the gate holds a VSYNC-mode flip to one per beat. Unset or 0:
+ * the old clock, 16 ms GetTickCount64 steps (62.5 Hz), step for step (rc_tick16_due, the old loop's arithmetic). */
+static int       s_fc_vsync_gate;
 static ULONGLONG s_fc_next_tick;
+static rc_vblank_clock s_fc_vclk;
 
-/* vblank/flip ticks off real time, presenting a pending flip before each drain. */
-static void rc_frame_ticks(ULONGLONG now)
+static uint64_t rc_qpc_now(void)
 {
-    int fired = 0;
-    while ((long long)(now - s_fc_next_tick) >= 0 && fired < 240) {
-        cellGcmTickVBlank();
-        cellGcmTickFlip();
-        /* Present a pending flip BEFORE draining any further. The flip
-         * fires at a get==put frame boundary on the guest thread, so the
-         * batch held right now is exactly the completed frame; presenting
-         * after the drain races the guest's next-frame writes and shows a
-         * mixed one. */
-        if (s_fc_rsx_ok && cellGcm_take_flip_pending()) {
-            present_guest_frame();
-            s_fc_last_flip = cellGcm_flip_request_count();
-        }
-        /* Drain the FIFO every tick. This is what writes the RSX sync-fence
-         * labels the game's per-frame logic blocks on, so it has to keep
-         * advancing at 60 Hz even while present() throttles. */
-        if (s_fc_rsx_ok) cellGcm_rsx_process_fifo();
-        s_fc_next_tick += 16;             /* ~60 Hz */
-        fired++;
-    }
-    if (fired >= 240) s_fc_next_tick = now;   /* fell too far behind -- resync */
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (uint64_t)c.QuadPart;
 }
 
-/* Drain at the outer cadence too, not only on the 16 ms tick: titles
+static void rc_frame_clock_start(void)
+{
+    s_fc_vsync_gate = rc_vsync_gate_env(getenv("GCM_VSYNC_GATE"));
+    if (!s_fc_vsync_gate) { s_fc_next_tick = GetTickCount64(); return; }
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    rc_vblank_start(&s_fc_vclk, (uint64_t)f.QuadPart, rc_qpc_now());
+    fprintf(stderr, "[frame] GCM_VSYNC_GATE: vblank beat 1001/60000 s off QPC (59.94 Hz); a VSYNC flip waits for it\n");
+}
+
+/* One vblank beat: the guest's vblank and flip ticks, then the present and the drain. */
+static void rc_frame_tick_one(void)
+{
+    cellGcmTickVBlank();
+    cellGcmTickFlip();
+    /* Present a pending flip BEFORE draining any further. The flip
+     * fires at a get==put frame boundary on the guest thread, so the
+     * batch held right now is exactly the completed frame; presenting
+     * after the drain races the guest's next-frame writes and shows a
+     * mixed one. */
+    if (s_fc_rsx_ok && cellGcm_take_flip_pending()) {
+        present_guest_frame();
+        s_fc_last_flip = cellGcm_flip_request_count();
+    }
+    /* Drain the FIFO every tick. This is what writes the RSX sync-fence
+     * labels the game's per-frame logic blocks on, so it has to keep
+     * advancing at 60 Hz even while present() throttles. With GCM_VSYNC_GATE=1
+     * this drain is also the one that releases a held flip (and completes it). */
+    if (s_fc_rsx_ok) cellGcm_rsx_process_fifo();
+}
+
+/* vblank/flip ticks off real time, presenting a pending flip before each drain. At most 240 beats per call, the rest
+ * written off (fell too far behind -- resync). */
+static void rc_frame_ticks(ULONGLONG now)
+{
+    const unsigned due = s_fc_vsync_gate ? rc_vblank_due(&s_fc_vclk, rc_qpc_now(), 240)
+                                         : rc_tick16_due(&s_fc_next_tick, now);
+    for (unsigned fired = 0; fired < due; fired++) rc_frame_tick_one();
+}
+
+/* Drain at the outer cadence too, not only on the vblank tick: titles
  * fence every render pass on a label the drain writes, and one wave of
  * those at 16 ms apiece paces the guest into single-figure frame rates.
  * The real RSX writes them in microseconds. */
@@ -765,11 +794,11 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (s_rsx_live) rc_modal_install((HWND)rsx_null_backend_get_hwnd());
 #endif
 
-    s_fc_next_tick = GetTickCount64();
+    rc_frame_clock_start();
 
     /* RC_FIFO_WAKE=1 (fps plan S2, with runtime patch 7126): wait on the gcm kick event, which a dry ref poll
      * (cellGcm_ref_on_poll) and, under the same switch, every guest put move (gcm_note_ppu_put) signal; the old
-     * Sleep(4) stays as the timeout, so the 16 ms tick, flips and presents keep their cadence. Off: Sleep(4), as before
+     * Sleep(4) stays as the timeout, so the vblank tick, flips and presents keep their cadence. Off: Sleep(4), as before
      * (measured: the walker idles 8-16 ms per heavy A4O frame between kicks, in a 2026-11-24 run). */
     const char* fw = getenv("RC_FIFO_WAKE");
     HANDLE kick = (fw && *fw && *fw != '0') ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
@@ -799,8 +828,10 @@ static DWORD WINAPI frame_clock(LPVOID)
 /* ---------------------------------------------------------------------------
  * VFS root
  * -----------------------------------------------------------------------*/
-/* Derive the directory holding PS3_GAME from the EBOOT path
- * <root>/PS3_GAME/USRDIR/EBOOT.elf -> <root>. $PS3_VFS_ROOT overrides. */
+/* Derive the directory holding PS3_GAME from the EBOOT path (rc_program_check.h rc_vfs_root_from_program):
+ * <root>/PS3_GAME/USRDIR/EBOOT.elf -> <root>; <folder>/USRDIR/EBOOT.elf (PS3_GAME's contents under another name) ->
+ * <folder>; any other place -> the program's own folder, with a warning (a guess: the game's files are not found from
+ * there unless PS3_VFS_ROOT names them). $PS3_VFS_ROOT overrides (the launcher sets it to the game files it recorded). */
 static char s_vfs_root[1024];
 
 static void derive_vfs_root(const char* eboot)
@@ -808,12 +839,15 @@ static void derive_vfs_root(const char* eboot)
     const char* env = getenv("PS3_VFS_ROOT");
     if (env && *env) { ppu_vfs_root = env; return; }
 
-    strncpy(s_vfs_root, eboot, sizeof s_vfs_root - 1);
-    for (char* p = s_vfs_root; *p; p++) if (*p == '\\') *p = '/';
-    /* strip EBOOT.elf, USRDIR and PS3_GAME */
-    for (int i = 0; i < 3; i++) { char* s = strrchr(s_vfs_root, '/'); if (s) *s = 0; }
-    if (!s_vfs_root[0]) strcpy(s_vfs_root, ".");
+    const int layout = rc_vfs_root_from_program(eboot, s_vfs_root, sizeof s_vfs_root);
     ppu_vfs_root = s_vfs_root;
+    if (layout == RC_LAYOUT_OTHER) {
+        RC_LOGW("boot", "the game program %s is not in a .../PS3_GAME/USRDIR/ folder and PS3_VFS_ROOT is not set: the game "
+                "files are looked for in %s (set PS3_VFS_ROOT to the folder holding PS3_GAME, or start the game from the "
+                "launcher)", eboot, s_vfs_root);
+        printf("[boot] WARNING: %s is not in a .../PS3_GAME/USRDIR/ folder; VFS root guessed as its own folder %s "
+               "(set PS3_VFS_ROOT)\n", eboot, s_vfs_root);
+    }
 }
 
 /* An HDD game (an installed PSN title, CATEGORY "HG": Deadlocked HD) runs from /dev_hdd0/game/<id> on the console, which
@@ -1036,7 +1070,7 @@ static void start_diagnostics(void)
     const char* wd = getenv("RC_WATCHDOG");
     if (wd && *wd) CreateThread(NULL, 0, rc_watchdog, (LPVOID)wd, 0, NULL);
 #ifdef _WIN32
-    /* ASSUMPTION: the scripted WM_CLOSE diagnostic is tied to the Win32 window. */
+    /* Win32 only: posts WM_CLOSE to the game window. */
     const char* tc = getenv("RC_TEST_CLOSE");   /* scripted window close for test runs */
     if (tc && *tc) CreateThread(NULL, 0, rc_test_close, NULL, 0, NULL);
 #endif
@@ -1135,6 +1169,12 @@ int main(int argc, char** argv)
         setenv(e[0], e[1], 0);
 #endif
     }
+    /* LD_VG_SPAN_REUSE=1 on RC2 only (2026-12-09): ENHANCEMENT (performance, identical output). Uploaded GPU-fetch
+     * spans are reused inside one vertex-ring lap (R&C 7145) and dropped on any tracked guest write to their pages
+     * (7147). RC2 flyover ABBA on exe 36f8efa8: 16.81/16.24 -> 23.00/23.00 flips/s, copied bytes -91 %; verify mode
+     * (=2) found 0 differing spans in 434 windows (desktop 326 incl. 2 of the flyover's ~3, second test machine 108). Set
+     * LD_VG_SPAN_REUSE=0 for the old path. Other titles keep it off until each has its own verify run. */
+    if (!strcmp(RC_LOG_GAME_ID, "rc2")) set_env_default("LD_VG_SPAN_REUSE", "1");
     rc_log_note_env();   /* the switches in force, defaults included */
 
     if (!alloc_guest_vm()) {
@@ -1144,6 +1184,15 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    {   /* say why the program cannot be used before the loader fails on it: missing, still encrypted, not a PS3 program */
+        char why[1400];
+        if (rc_program_check(argv[1], why, sizeof why) != RC_PROG_OK) {
+            RC_LOGE("boot", "could not load %s: %s", argv[1], why);
+            rc_show_error(why, NULL);
+            rc_log_exit(1, "could not load the EBOOT");
+            return 1;
+        }
+    }
     uint32_t entry = ppu_load_elf(argv[1]);
     if (!entry) {
         RC_LOGE("boot", "could not load %s", argv[1]);
@@ -1153,8 +1202,8 @@ int main(int argc, char** argv)
     }
 
     /* The runtime's GCM window defaults to 0x20000000, where KZ3 maps its own RSX main memory; KZ3 moved it to
-     * 0x7F000000. Same default here until the game's cellGcmMapMainMemory ranges are known (ASSUMPTION: 0x7F000000 is free
-     * in the game too). RC_INJECT_BASE=<hex> overrides. */
+     * 0x7F000000. Same default here until the game's cellGcmMapMainMemory ranges are known (the port runs on 0x7F000000, the RE notes:1394-1398;
+     * ASSUMPTION: it is free in the game too, cellGcmMapMainMemory ranges not enumerated). RC_INJECT_BASE=<hex> overrides. */
     {
         const char* e = getenv("RC_INJECT_BASE");
         ppu_hle_inject_base = e ? (uint32_t)strtoul(e, nullptr, 16) : 0x7F000000u;
@@ -1165,8 +1214,7 @@ int main(int argc, char** argv)
     /* Decrypted SDAT/EDAT plaintext goes to a writable cache (patch 5002), never beside the disc files, which are
      * read-only in an install and in the sandbox. Default <working folder>/cache/edat, KZ3's layout (its cache/edat
      * under the working folder; KZ3 picks that folder with kz3.ini data_dir, the game has no ini yet: ASSUMPTION the
-     * working folder is the exe's folder or a data folder the launcher chose). $PS3_EDAT_CACHE still wins. Before this,
-     * runs had to set PS3_EDAT_CACHE by hand (open bug, 2026-10-19). */
+     * working folder is the exe's folder or a data folder the launcher chose). $PS3_EDAT_CACHE still wins. */
     if (!getenv("PS3_EDAT_CACHE") || !*getenv("PS3_EDAT_CACHE")) {
         static char edc[1100];
         char cwd[1024];
@@ -1222,15 +1270,12 @@ int main(int argc, char** argv)
     cellSaveData_register_ctx_handlers();   /* 9-argument User*Auto{Load,Save} (patch 3001) */
     {   /* title id from PARAM.SFO (BCAS20087) instead of the runtime default: save directory and SysCache id */
         char sfo[1100];
-        struct stat sst;
         snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
-        /* An installed PSN game (Deadlocked HD, CATEGORY "HG") has no PS3_GAME level: its folder, /dev_hdd0/game/<id> on the
-         * console, holds PARAM.SFO and USRDIR. Given as the VFS root, its own PARAM.SFO is the one. */
-        if (stat(sfo, &sst) != 0) {
-            char alt[1100];
-            snprintf(alt, sizeof alt, "%s/PARAM.SFO", ppu_vfs_root);
-            if (stat(alt, &sst) == 0) snprintf(sfo, sizeof sfo, "%s", alt);
-        }
+        /* A root without a PS3_GAME level holds PARAM.SFO itself: an installed PSN game (Deadlocked HD, CATEGORY "HG",
+         * /dev_hdd0/game/<id> on the console) or a disc's PS3_GAME contents under another name (CATEGORY "DG"). The
+         * runtime's layout rule, the one every guest path and the trophy TRP lookup (patch 8095) go through, drops the
+         * missing level (and folds the case on Linux). */
+        ps3_vfs_ps3game_fallback(sfo, sizeof sfo);
         cellGame_init_from_paramsfo(sfo);
         rc_log_note_sfo(sfo);   /* game version / update version as the game's own PARAM.SFO says */
         rc_hdd_game_layout();   /* an HDD game boots from /dev_hdd0/game/<id> */

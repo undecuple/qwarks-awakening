@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -494,6 +494,8 @@ def run(tmp):
         rc = e.code
     check(rc == 91, "CLI: scan with nothing to look at is still a usage error")
     run_rpcs3(tmp)
+    run_rpcs3_locations(tmp)
+    run_rpcs3_metadata(tmp)
     run_locations(tmp)
     run_eboot(tmp)
     run_digital(tmp)
@@ -503,6 +505,138 @@ def run(tmp):
     run_unofficial(tmp)
     run_play_status(tmp)
     run_collection_choice(tmp)
+    run_player_files_0_4_3(tmp)
+
+
+def run_player_files_0_4_3(tmp):
+    """Issues #58/#59 (players on launcher 0.4.0/0.4.2: "won't accept my folder / ISO", "EBOOT.elf not found"):
+    a PS3_GAME folder under any name is the disc when its PARAM.SFO says CATEGORY DG; the scan names every .iso it
+    skips; every text names the game's own program file (RC1.ppu.elf ... on the Collection). Synthetic SFOs, ELFs and
+    ISOs only; no game data."""
+    join = os.path.join
+    root = join(tmp, "issue58")
+    cat = catalog.load()
+    tods = by_id(cat["games"], "tods")
+    col = by_id(cat["games"], "collection")
+    rc1, rc2 = col["children"][0], col["children"][1]
+
+    # 1. PS3_GAME's contents copied to a folder named after the game: CATEGORY DG -> disc, not an update
+    lib = join(root, "lib")
+    flat = join(lib, "Ratchet ToD")
+    wr(join(flat, "PARAM.SFO"), sfo(TITLE_ID="BCUS98127", APP_VER="01.00", VERSION="02.00", CATEGORY="DG", TITLE="x"))
+    wr(join(flat, "USRDIR", "EBOOT.BIN"), b"SCE\0")
+    elf(join(flat, "USRDIR", "EBOOT.elf"))
+    it = catalog._item_from_folder(flat)
+    check(it and it["kind"] == "disc" and it.get("flat") and it["title_id"] == "BCUS98127" and catalog._is_base(it),
+          "0.4.3 folder rule: a DG folder not named PS3_GAME is a disc (was psn, and a BC.. psn counted as an update)")
+    t = by_id(catalog.scan([lib]), "tods")
+    check(t["files"]["disc"] == flat and t["state"] == "ready_to_build",
+          f"0.4.3 folder rule: ToD from a renamed PS3_GAME folder is ready to build ({t['state']}: {t['reason']})")
+    got, err = catalog._check_override(tods, "disc", flat)
+    check(err is None and got["kind"] == "disc",
+          f"0.4.3 folder rule: choosing that folder by hand is accepted ({err})")
+    # Play: the folder itself is the VFS root (sys_fs.c drops the missing PS3_GAME level; main.cpp reads its PARAM.SFO)
+    exe = join(root, "build", "tods.exe")
+    wr(exe, b"MZ")
+    g = dict(t, build={"exe": exe})
+    argv, env, _cwd = catalog.play_command({"games": [g]}, "tods")
+    check(env.get("PS3_VFS_ROOT") == flat and argv[1] == t["files"]["eboot"],
+          "0.4.3 folder rule: Play points PS3_VFS_ROOT at the renamed folder")
+    # updates and installed games are unchanged
+    upd = join(root, "upd", "BCUS98127")
+    wr(join(upd, "PARAM.SFO"), sfo(TITLE_ID="BCUS98127", APP_VER="01.01", VERSION="01.01", CATEGORY="GD", TITLE="x"))
+    wr(join(upd, "USRDIR", "EBOOT.BIN"), b"SCE\0")
+    u = catalog._item_from_folder(upd)
+    check(u["kind"] == "psn" and not catalog._is_base(u)
+          and catalog._check_override(tods, "disc", upd)[1] == "The disc you chose is an update, not a game",
+          "0.4.3 folder rule: a GD update folder is still not a disc")
+    hg = join(root, "hg", "Any name")
+    wr(join(hg, "PARAM.SFO"), sfo(TITLE_ID="NPUA80643", APP_VER="01.00", CATEGORY="HG", TITLE="x"))
+    check(catalog._item_from_folder(hg)["kind"] == "psn", "0.4.3 folder rule: an HG installed game stays a PSN game")
+    nocat = join(root, "nocat", "Any name")
+    wr(join(nocat, "PARAM.SFO"), sfo(TITLE_ID="BCUS98127", APP_VER="01.00", TITLE="x"))
+    check(catalog._item_from_folder(nocat)["kind"] == "psn", "0.4.3 folder rule: no CATEGORY stays as before (psn)")
+    named = join(root, "named", "PS3_GAME")
+    wr(join(named, "PARAM.SFO"), sfo(TITLE_ID="BCUS98127", APP_VER="01.00", CATEGORY="DG", TITLE="x"))
+    it = catalog._item_from_folder(named)
+    check(it["kind"] == "disc" and catalog.game_folder_problem(it).endswith(
+        "USRDIR is missing from the folder. Copy the whole game folder (not only PARAM.SFO)."),
+          "0.4.3 folder rule: an incomplete PS3_GAME-contents folder says 'the folder', not 'its PS3_GAME folder'")
+    whole = disc(join(root, "whole"), "d", "BCUS98127", complete=False)
+    check("its PS3_GAME folder" in catalog.game_folder_problem(catalog._item_from_folder(whole)),
+          "0.4.3 folder rule: a whole disc folder still says 'its PS3_GAME folder'")
+    # the same folder registered in RPCS3's games.yml
+    r3 = join(root, "rpcs3")
+    wr(join(r3, "rpcs3.exe"), b"MZ")
+    wr(join(r3, "config", "games.yml"), f'BCUS98127: "{flat}"\n'.encode())
+    kinds = [(i["kind"], i["path"]) for i in catalog.scan_rpcs3(r3, cat)["items"] if i["kind"] != "eboot"]
+    check(kinds == [("disc", flat)], f"0.4.3 folder rule: RPCS3's games.yml entry for it is a disc {kinds}")
+
+    # 2. the scan names each .iso it cannot read, one line per image
+    isos = join(root, "isos")
+    good = join(isos, "good.iso")
+    os.makedirs(isos)
+    iso_with_sfo(good, "BCUS98127")
+    junk = join(isos, "junk.iso")
+    wr(junk, b"x" * 100)
+    nosfo = join(isos, "other.iso")
+    build_iso(nosfo, {}, {}, {})
+    res = catalog.scan([isos])
+    lines = list(res.problems)
+    check(len(lines) == 2 and lines[0].startswith(f"Skipped {junk}: it is not a readable disc image")
+          and lines[1] == f"Skipped {nosfo}: it holds no PS3_GAME/PARAM.SFO, so it is not a PS3 game disc image.",
+          f"0.4.3 ISO: each unreadable image is one line with its reason, the readable one none {lines}")
+    lj = catalog.make_library(res, cat)
+    check(lj.get("scan_problems") == lines and json.loads(json.dumps(lj))["scan_problems"] == lines,
+          "0.4.3 ISO: library.json carries them as scan_problems (the launcher's Library page shows them)")
+    check("scan_problems" not in catalog.make_library(catalog.scan([lib]), cat),
+          "0.4.3 ISO: a scan with nothing skipped writes no scan_problems")
+    import contextlib
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        catalog.main(["scan", isos])
+    check(f"Skipped {junk}:" in out.getvalue(), "0.4.3 ISO: the scan command prints the skipped images")
+    wr(join(r3, "config", "games.yml"), f'BCUS98127: "{junk}"\n'.encode())
+    r3res = catalog.scan_rpcs3(r3, cat)
+    check(len(r3res["problems"]) == 1 and junk in r3res["problems"][0]
+          and catalog.scan([], rpcs3=[r3], catalog=cat).problems == r3res["problems"],
+          "0.4.3 ISO: an image RPCS3 lists that cannot be read is named too")
+    check(catalog._check_override(tods, "disc", junk)[1].startswith(
+        "The disc image you chose cannot be read as a PS3 disc: it is not a readable disc image"),
+          "0.4.3 ISO: choosing it by hand says why")
+
+    # 3. every text names the game's own program file
+    check([catalog.program_name(x) for x in (tods, rc1, rc2, col)]
+          == ["EBOOT.elf", "RC1.ppu.elf", "RC2.ppu.elf", "RC1.ppu.elf, RC2.ppu.elf or RC3.ppu.elf"],
+          "0.4.3 names: program_name per entry")
+    res = catalog.scan([join(root, "empty-none")])
+    cr = by_id(res, "collection")
+    check(by_id(res, "tods")["program"] == "EBOOT.elf" and [k["program"] for k in cr["children"]]
+          == ["RC1.ppu.elf", "RC2.ppu.elf", "RC3.ppu.elf"] and cr["program"].startswith("RC1.ppu.elf"),
+          "0.4.3 names: library.json `program` for the launcher's labels")
+    enc = join(root, "p", "RC2.ppu.self")
+    wr(enc, b"SCE\0" + b"\0" * 60)
+    m = catalog.check_eboot(rc2, enc)["message"]
+    check("RC2.ppu.elf" in m and "EBOOT" not in m, f"0.4.3 names: the Encrypted message names RC2.ppu.elf: {m}")
+    rec = dict(rc2["eboots"][0])
+    wr(enc, b"SCE\0" + b"\1" * 60)
+    rec["self_sha256"] = catalog._sha256(enc)
+    m = catalog.check_eboot(dict(rc2, eboots=[rec]), enc)["message"]
+    check("the decrypted RC2.ppu.elf made from it" in m and "RC2.ppu.self" in m and "EBOOT" not in m,
+          f"0.4.3 names: the known-encrypted message names RC2.ppu.self and RC2.ppu.elf: {m}")
+    txt = elf(join(root, "p", "x.elf"), machine=62)
+    m = catalog.check_eboot(rc1, txt)["message"]
+    check("RC1.ppu.elf" in m and "EBOOT" not in m, f"0.4.3 names: Not a game program names RC1.ppu.elf: {m}")
+    check(catalog._check_override(rc1, "eboot", join(root, "p"))[1] == "The RC1.ppu.elf you chose is a folder"
+          and catalog._check_override(tods, "eboot", join(root, "p", "no.elf"))[1] == "The EBOOT.elf you chose is missing",
+          "0.4.3 names: the program slot's own messages")
+    rr = by_id(catalog.scan([lib]), "collection")
+    whats = {c["id"]: [p["what"] for p in c["player_files"] if p["key"] == "eboot"][0] for c in col["children"]}
+    check(all(f"{k.upper()}.ppu.elf" in w and "EBOOT" not in w for k, w in whats.items())
+          and "RC1.ppu.elf" in [p["what"] for p in col["player_files"] if p["key"] == "eboot"][0],
+          f"0.4.3 names: catalog.json player_files name each game's program {whats}")
+    check(rr["state"] == "not_added" or all(k["reason"] != "EBOOT.elf missing" for k in rr["children"]),
+          "0.4.3 names: a Collection game never says EBOOT.elf missing")
 
 
 def run_play_status(tmp):
@@ -739,6 +873,156 @@ def run_rpcs3(tmp):
         rc = catalog.main(["scan", "--rpcs3", r3, "--json"])
     j = json.loads(buf.getvalue())
     check(rc == 0 and by_id(j["games"], "acit")["sources"]["disc"] == "rpcs3", "CLI: scan --rpcs3")
+
+
+def run_rpcs3_locations(tmp):
+    root = os.path.join(tmp, "rpcs3-locations")
+    join = os.path.join
+    download_id = "{374DE290-123F-4565-9164-39C4925E467B}"
+    flatpak = (".var", "app", "net.rpcs3.RPCS3", "config", "rpcs3")
+
+    cases = []
+    for label, var, rel in (("XDG config", "XDG_CONFIG_HOME", ("rpcs3",)),
+                            ("Flatpak", "HOME", flatpak),
+                            ("Wine Linux config", "WINEHOMEDIR", (".config", "rpcs3")),
+                            ("Wine Flatpak", "WINEHOMEDIR", flatpak),
+                            ("LocalAppData Programs", "LOCALAPPDATA", ("Programs", "rpcs3")),
+                            ("Roaming AppData", "APPDATA", ("rpcs3",)),
+                            ("home", "USERPROFILE", ("RPCS3-portable",)),
+                            ("home Games", "USERPROFILE", ("Games", "RPCS3-portable")),
+                            ("home Emulators", "USERPROFILE", ("Emulators", "RPCS3-portable")),
+                            ("Program Files", "ProgramFiles", ("RPCS3-portable",)),
+                            ("Program Files (x86)", "ProgramFiles(x86)", ("RPCS3-portable",)),
+                            ("Public", "PUBLIC", ("RPCS3-portable",))):
+        base = join(root, label)
+        cases.append((label, join(base, *rel), {var: "\\??\\" + base if var == "WINEHOMEDIR" else base}, {}))
+
+    for label, value in (("Desktop", "Desktop"), ("Documents", "Personal"), ("Downloads", download_id)):
+        base = join(root, "redirected", label)
+        reg = MagicMock()
+
+        def query(_key, name, value=value):
+            if name != value:
+                raise FileNotFoundError(name)
+            return r"%oNeDrIvE%" + os.sep + "moved", 2
+
+        reg.QueryValueEx.side_effect = query
+        cases.append(("redirected " + label, join(base, "moved", "RPCS3-portable"), {"ONEDRIVE": base}, {"winreg": reg}))
+
+    drive = join(root, "drive")
+    for sub in ("", "Games", "Emulators", "Emulator", "PS3", "RPCS3"):
+        location = join(drive, sub) if sub == "RPCS3" else join(drive, sub, "RPCS3-portable")
+        cases.append(("drive " + (sub or "root"), location, {}, {"drive_roots": [drive]}))
+    cases += [("launcher parent", join(root, "launcher", "RPCS3-portable"), {},
+               {"launcher_dir": join(root, "launcher", "kit")}),
+              ("current folder", join(root, "current", "RPCS3-portable"), {}, {"cwd": join(root, "current")}),
+              ("current parent", join(root, "current-parent", "RPCS3-portable"), {},
+               {"cwd": join(root, "current-parent", "kit")})]
+
+    for label, path, env, kwargs in cases:
+        def find():
+            return guard(lambda: catalog.find_rpcs3(env=env, **kwargs), [])
+
+        def found(folders):
+            return any(x["path"] == path for x in folders)
+
+        wr(join(os.path.dirname(path), "unused.rap"), b"synthetic")
+        check(not os.path.exists(path) and not found(find()), f"rpcs3 locations: absent {label} skipped")
+        wr(join(path, "rpcs3.exe"), b"MZ")
+        wr(join(path, "config", "vfs.yml"), b"/dev_hdd0/: $(EmulatorDir)dev_hdd0/\n")
+        wr(join(path, "dev_hdd0", "home", "00000001", "exdata", "dummy.rap"), b"synthetic")
+        wr(join(path, "cache", "act.dat"), b"synthetic")
+        wr(join(path, "games.yml"), b"BCUS98124: $(EmulatorDir)outside.rap\n")
+        wr(join(path, "outside.rap"), b"synthetic")
+        with patch("builtins.open", wraps=open) as opened:
+            matches = find()
+            if found(matches):
+                catalog.scan_rpcs3(path)
+        check(found(matches), f"rpcs3 locations: {label} found")
+        check(not any(forbidden_touch(os.fspath(call.args[0])) for call in opened.call_args_list),
+              f"rpcs3 locations: {label} skips licence and cache files")
+
+    portable = join(root, "launcher", "RPCS3-portable")
+    for name in ("config", "dev_hdd0", "dev_flash", "rpcs3.exe"):
+        hint = join(portable, name)
+        check(any(f["path"] == portable for f in catalog.find_rpcs3([hint], env={})),
+              f"rpcs3 locations: explicit {name} pick resolves to portable root")
+    missing = join(root, "no-portable", "config")
+    check(catalog.find_rpcs3([missing], env={}) == [], "rpcs3 locations: missing hint skipped")
+    home = join(root, "named-only")
+    for parts in (("other",), ("nested", "RPCS3-too-deep")):
+        wr(join(home, *parts, "rpcs3.exe"), b"MZ")
+        wr(join(home, *parts, "games.yml"))
+    wr(join(home, "rpcs3-notes", "readme.txt"))
+    check(catalog.find_rpcs3(env={"HOME": home}) == [], "rpcs3 locations: new portable bases search only named children at depth one")
+
+
+def run_rpcs3_metadata(tmp):
+    root = os.path.join(tmp, "rpcs3-metadata")
+    join = os.path.join
+    tid, iso_tid = "BCUS98124", "BCUS98127"
+    registered = disc(root, "registered", tid, art=False)
+    wr(join(registered, "PS3_GAME", "PARAM.SFO"), sfo(TITLE_ID=tid, VERSION="01.01", APP_VER="01.00", CATEGORY="DG"))
+    nested_elf = elf(join(registered, "PS3_GAME", "USRDIR", "EBOOT.elf"))
+    direct_elf = elf(join(registered, "USRDIR", "EBOOT.elf"))
+    iso = join(root, "registered.iso")
+    iso_with_sfo(iso, iso_tid)
+    wr(join(root, "rpcs3.exe"), b"MZ")
+    os.makedirs(join(root, "config"))
+    wr(join(root, "games.yml"), (f'{tid}: "$(EmulatorDir)registered"\n{iso_tid}: registered.iso\n'
+                                "BCUS98175: missing\n").encode())
+    wr(join(root, "vfs.yml"), b"/dev_hdd0/: $(EmulatorDir)relocated/\n")
+    upd = join(root, "relocated", "game", tid)
+    wr(join(upd, "PARAM.SFO"), sfo(TITLE_ID=tid, APP_VER="01.20"))
+    wr(join(upd, "USRDIR", "EBOOT.BIN"), b"SCE\0")
+    encrypted_elf = join(upd, "USRDIR", "EBOOT.elf")
+    wr(encrypted_elf, b"SCE\0")
+    update_elf = elf(join(upd, "PS3_GAME", "USRDIR", "EBOOT.elf"))
+    os.makedirs(upd + "_DATA")
+    wr(join(upd + "_BAD", "PARAM.SFO"), b"broken")
+    save = join(root, "relocated", "home", "00000002", "savedata", tid + "_SAVE")
+    wr(join(save, "PARAM.SFO"), sfo(TITLE_ID=tid))
+    wr(join(save, "DO_NOT_OPEN.BIN"), b"payload")
+    wr(join(save, "dummy.rap"), b"synthetic")
+    os.utime(save, (123456789, 123456789))
+    licence = join(root, "relocated", "home", "00000002", "exdata", "test.rap")
+    wr(licence, b"synthetic")
+    alias = join(root, "relocated", "home", "00000002", "savedata", tid + "_ALIAS", "PARAM.SFO")
+    os.makedirs(os.path.dirname(alias))
+    try:
+        os.symlink(licence, alias)
+    except OSError:
+        alias = None
+
+    with patch("builtins.open", wraps=open) as opened:
+        result = catalog.scan_rpcs3(root)
+    opens = [os.fspath(call.args[0]) for call in opened.call_args_list]
+    check(not any(forbidden_touch(p) or p == alias or p.endswith("DO_NOT_OPEN.BIN") for p in opens),
+          "rpcs3 report: never opens save payloads or licence paths, including a licence disguised as PARAM.SFO")
+    discs = {d["serial"]: d for d in result.get("discs", [])}
+    check(discs.get(tid, {}).get("version") == "01.01" and discs[tid]["app_ver"] == "01.00"
+          and discs[tid]["title_id"] == tid and discs[tid]["has_ps3_game"], "rpcs3 report: disc reports VERSION and APP_VER")
+    check(discs.get(iso_tid, {}).get("is_iso") and discs[iso_tid]["path"] == iso,
+          "rpcs3 report: relative ISO registration resolves against the install")
+    check("BCUS98175" in discs and not discs["BCUS98175"]["has_ps3_game"], "rpcs3 report: missing registered disc remains visible")
+    installs = {i["name"]: i for i in result.get("installs", [])}
+    check(installs.get(tid, {}).get("app_ver") == "01.20" and installs[tid]["kind"] == "update"
+          and any(i["kind"] == "update_folder" and i["path"] == upd for i in result["items"]),
+          "rpcs3 report: APP_VER without CATEGORY finds a usable update")
+    check(installs.get(tid + "_DATA", {}).get("kind") == "game_data" and "sfo_error" in installs.get(tid + "_BAD", {}),
+          "rpcs3 report: installed title-prefix siblings reported even with missing or unreadable PARAM.SFO")
+    saves = {s["path"]: s for s in result["saves"]}
+    check(saves.get(save, {}).get("title_id") == tid and saves[save]["mtime"] == 123456789
+          and saves[save]["user"] == "00000002", "rpcs3 report: save reports its title ID and modification time")
+    eboots = {i["path"]: i for i in result["items"] if i["kind"] == "eboot"}
+    check(set(eboots) == {direct_elf, nested_elf, update_elf}
+          and all(i.get("size_hint") == os.path.getsize(i["path"]) for i in eboots.values()),
+          "rpcs3 report: both EBOOT layouts include file size; an encrypted file is excluded")
+    hint = join(root, "config")
+    game = by_id(catalog.scan([], rpcs3=[hint]), "acit")
+    check(game["files"]["disc"] == registered and game["files"]["update"] == upd
+          and game["sources"] == {"disc": "rpcs3", "update": "rpcs3", "eboot": "rpcs3"},
+          "rpcs3 report: root normalization and update work through scan")
 
 
 # ------------------------------------------------------------------------------------------------- Locations
@@ -1595,7 +1879,8 @@ def run_unofficial(tmp):
     def cli(*args):
         out, err = io.StringIO(), io.StringIO()
         try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with patch.object(catalog, "find_rpcs3", return_value=[]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = catalog.main(list(args))
         except SystemExit as e:
             rc = e.code
@@ -1727,7 +2012,7 @@ def run_collection_choice(tmp):
     c = col_of(lib_with({"disc": picked}))
     kids = {k["id"]: k for k in c["children"]}
     check(len(kids) == 3 and all(k["files"]["disc"] == os.path.abspath(picked) and k["state"] == "needs_attention"
-                                 and k["reason"] == "EBOOT.elf missing" for k in kids.values()),
+                                 and k["reason"] == k["id"].upper() + ".ppu.elf missing" for k in kids.values()),
           "Collection pick: a disc folder chosen on the Collection is used by rc1, rc2 and rc3")
     check(all("overrides" not in k and (k.get("inherited") or {}).get("disc") == os.path.abspath(picked)
               and (k.get("sources") or {}).get("disc") == "override" for k in kids.values()),

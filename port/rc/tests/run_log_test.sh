@@ -21,7 +21,9 @@ hasnt(){ grep -qaE -- "$2" "$1" && bad "$1 has /$2/ ($3)" || ok; }
 compilers=()
 if [[ -n "${RC_TEST_CC:-}" ]]; then compilers=("$RC_TEST_CC"); else
   for c in gcc clang; do command -v "$c" >/dev/null && compilers+=("$c"); done; fi
-[[ ${#compilers[@]} -gt 0 ]] || echo "(no native C compiler on PATH: only the MinGW compile runs)"
+# No native compiler: the host half (every mode check) does not run; say so as a SKIP line (it printed a plain note,
+# so a run with neither gcc/clang nor MinGW ran 0 checks and still printed PASS; tools review 2026-12-07).
+[[ ${#compilers[@]} -gt 0 ]] || echo "SKIP: no native C compiler on PATH (gcc, clang): the host half did not run"
 
 FAKEHOME=/home/zq_fakeuser_77
 FAKEPROF='C:\Users\zq_fakeuser_77'
@@ -161,4 +163,6 @@ else
 fi
 
 echo "$checks checks, $fails failed"
+# PASS needs at least one check: 0 checks is a SKIP (tools/run-host-tests.sh: SKIP, a FAIL in strict mode), never PASS.
+(( checks > 0 )) || { echo "SKIP: no check ran"; exit 0; }
 [[ $fails -eq 0 ]] && echo PASS || { echo FAIL; exit 1; }

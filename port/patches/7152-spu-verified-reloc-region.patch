@@ -1,0 +1,110 @@
+R&C patch 7152 (2026-12-10): verified relocatable code regions, spu_overlay_register_verified_region_reloc.
+
+Why: A4O's igFXVis job (EA 0x00D0EC80, image 75) DMAs per-effect-type plugin blobs (99 blobs 0x00D55A00..0x00D7FB80)
+into up to 5 LS buffers carved from a heap, and calls them at buffer + entry. The heap base depends on a count the PPU
+passes in the job's parameter block (word +0x1878), so the buffer addresses change with it (the RE notes s.44) and a
+per-(EA, LS) verified region cannot cover them. The runtime already has relocatable regions
+(spu_overlay_register_region_reloc: lifted once with spu_lifter.py --reloc at a canonical base, a GET to any LS
+address makes that placement resident, dispatch looks up canon + offset and sets ctx->reloc_delta), but those carry no
+code bytes: residency proves which EA was loaded, not what the bytes are.
+What (runtime/spu/spu_channels.c, spu_overlay_residency.h):
+- spu_overlay_register_verified_region_reloc(ea, span, canon, image_id, segments, count): a relocatable region with
+  its code bytes at canonical addresses (canon <= lsa, inside canon..canon + span), copied as the verified call does.
+  Refused (returns 0) for canon 0 or past LS, an empty or too large span, bad segments, a full table, or
+  SPU_RELOC_OFF=1 (as the unverified call: the code then stays interpreted).
+- spu_ovl_lsa_ok: a verified source with canon != 0 matches a GET to any LS address (verified fixed-LS sources still
+  match only their load address).
+- spu_overlay_resident_verified: a relocatable source's segments are compared at placement + (lsa - canon); fixed
+  sources unchanged (shift 0).
+Default-preserving: only regions registered through the new call take the new paths; every existing registration
+(verified, plain, reloc) is handled as before.
+Test: port/rc/tests/run_igjob_plugin_test.sh (lift_igjobs.py "plugins": a plugin GET into igFXVis's seen buffer runs
+lifted, a second blob GET into the same buffer replaces it, a new placement runs lifted with its delta, a GET into the
+data tail keeps it, a changed constant fails verification and runs interpreted, SPU_RELOC_OFF=1 is off; mutants: no
+placement shift in the compare (6 FAIL), no `!o->canon` in spu_ovl_lsa_ok (7 FAIL)). Host only: not run in the game.
+
+diff --git a/runtime/spu/spu_overlay_residency.h b/runtime/spu/spu_overlay_residency.h
+--- a/runtime/spu/spu_overlay_residency.h
++++ b/runtime/spu/spu_overlay_residency.h
+@@ -29,6 +29,18 @@
+     uint32_t span, int image_id, const spu_overlay_code_segment* code,
+     unsigned count);
+ 
++/* R&C patch 7152: a position-independent code blob lifted once at the canonical LS base `canon` (spu_lifter.py
++ * --reloc) and placed by the title at an address that changes between loads (A4O igFXVis's plugin blobs, each GET into
++ * a buffer carved from a heap whose base depends on a count the PPU passes). As spu_overlay_register_region_reloc: a
++ * GET from content_ea to ANY LS address makes that placement resident (a new placement of the same image takes over
++ * its slot), dispatch looks a function up at canon + offset and sets reloc_delta. And as
++ * spu_overlay_register_verified_region: the segments (at CANONICAL addresses, canon <= lsa, inside canon..canon+span)
++ * are compared once, at the first dispatch into the placement, against the live bytes at placement + (lsa - canon); a
++ * mismatch leaves that placement interpreted until its next load. Returns 1 on success, 0 on invalid input, a full
++ * registry or SPU_RELOC_OFF=1 (then the blob stays interpreted, as with the unverified call). */
++int spu_overlay_register_verified_region_reloc(uint32_t content_ea, uint32_t span, uint32_t canon,
++    int image_id, const spu_overlay_code_segment* code, unsigned count);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2415,7 +2415,8 @@
+  * (code lifted for one load address) matches only a GET to that address: upstream's scan `continue`s past it, so a
+  * later source with the same EA or signature still matches (SPU pass 108: upstream 02bd95d5's prefilter test
+  * registers a plain source at the EA of an earlier verified region, and the old first-hit-only lookup missed it). */
+-static inline int spu_ovl_lsa_ok(const spu_ovl_src* o, uint32_t lsa) { return !(o->span && o->code && lsa != o->load_lsa && lsa + o->span <= SPU_LS_SIZE); }
++/* R&C patch 7152: a verified RELOCATABLE source (canon != 0) matches a GET to any LS address. */
++static inline int spu_ovl_lsa_ok(const spu_ovl_src* o, uint32_t lsa) { return !(o->span && o->code && !o->canon && lsa != o->load_lsa && lsa + o->span <= SPU_LS_SIZE); }
+ static int spu_ovl_find(uint32_t ea, const uint8_t* ls, uint32_t size, uint32_t lsa)
+ {
+     int best = -1;
+@@ -2544,14 +2545,48 @@
+     return 1;
+ }
+ 
++/* R&C patch 7152: spu_overlay_register_region_reloc with the code bytes, verified per placement (see the header). The
++ * segments are given at canonical addresses; spu_overlay_resident_verified compares them at placement + (lsa - canon). */
++int spu_overlay_register_verified_region_reloc(uint32_t content_ea, uint32_t span, uint32_t canon,
++    int image_id, const spu_overlay_code_segment* code, unsigned count)
++{
++    if (!canon || canon >= SPU_LS_SIZE || !span || span > SPU_LS_SIZE - canon || image_id <= 0 ||
++        !code || !count || count > SPU_OVERLAY_CODE_SEGMENTS || s_ovl_src_count >= SPU_OVL_SRC_MAX)
++        return 0;
++    { static int s_off = -1; if (s_off < 0) { const char* e = getenv("SPU_RELOC_OFF"); s_off = e && e[0] == '1'; }
++      if (s_off) return 0; }   /* SPU_RELOC_OFF=1: leave that code to the interpreter (A/B), as the unverified call */
++    size_t total = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        const spu_overlay_code_segment* c = &code[i];
++        if (!c->bytes || !c->size || c->lsa < canon || c->size > span || c->lsa - canon > span - c->size) return 0;
++        total += c->size;
++    }
++    spu_overlay_code_segment* copy = (spu_overlay_code_segment*)malloc(count * sizeof *copy + total);
++    if (!copy) return 0;
++    uint8_t* bytes = (uint8_t*)(copy + count);
++    for (unsigned i = 0; i < count; ++i) {
++        copy[i] = code[i];
++        memcpy(bytes, code[i].bytes, code[i].size);
++        copy[i].bytes = bytes;
++        bytes += code[i].size;
++    }
++    spu_overlay_register_region(content_ea, span, image_id);
++    spu_ovl_src* o = &s_ovl_src[s_ovl_src_count - 1];
++    o->load_lsa = canon; o->code = copy; o->code_count = count; o->canon = canon;
++    return 1;
++}
++
+ static int spu_overlay_resident_verified(spu_context* ctx, unsigned slot)
+ {
+     int* state = &ctx->resident_code[slot].verify_state;
+     if (*state == SPU_OVERLAY_PENDING) {
+         const spu_ovl_src* o = &s_ovl_src[ctx->resident_code[slot].source_index];
++        /* R&C patch 7152: a relocatable source's segments are canonical; compare them at this placement. The
++         * placement + span fits LS (spu_overlay_note_get), so every shifted segment does too. */
++        const uint32_t shift = o->canon ? ctx->resident_code[slot].lsa - o->canon : 0;
+         int match = 1;
+         for (unsigned i = 0; match && i < o->code_count; ++i)
+-            match = !memcmp(ctx->ls + o->code[i].lsa, o->code[i].bytes, o->code[i].size);
++            match = !memcmp(ctx->ls + ((o->code[i].lsa + shift) & SPU_LS_MASK), o->code[i].bytes, o->code[i].size);
+         *state = match ? SPU_OVERLAY_VERIFIED : SPU_OVERLAY_REJECTED;
+     }
+     return *state == SPU_OVERLAY_VERIFIED;

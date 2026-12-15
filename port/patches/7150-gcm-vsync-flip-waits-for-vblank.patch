@@ -1,0 +1,249 @@
+R&C patch 7150 (2026-12-09, opt-in: GCM_VSYNC_GATE=1; unset or 0 = the old behaviour, step for step): the VSYNC flip gate.
+
+What (GCM_VSYNC_GATE=1, CELL_GCM_DISPLAY_VSYNC flip mode only; the default mode, and RC3's literal SetFlipMode(2) at
+0x9688CC):
+(a) the FIFO walker parks IN FRONT of a flip word until a vblank beat has passed since the previous executed flip: `get`
+    stays on the word (also the published control-register get), the pass ends ("vsync-hold"), and nothing queued behind
+    it runs -- the frame's SET_REFERENCE and the next frame included. HSYNC modes are not gated.
+(b) a held flip completes on the beat that releases it: the walker, executing it, runs the tick's completion
+    (cellGcmTickFlip: flip sequence stamp, DONE + flip handler pending), because the frame thread's TickFlip of that beat
+    ran before the drain; without this every held flip would gain one vblank of latency. A flip that was never held
+    completes on the next beat, as before (ToD/QfB/ACiT, which flip at most once a beat, see no change in latency). The
+    guest flip handler fires on completion only (as GCM_FLIPCB_ONTICK=1), not also at request time.
+(c) every drain obeys it, port/rc/main.cpp rc_frame_drain (the 4 ms outer drain) included: it may drain between beats
+    and stops at a gated flip.
+(d) GCM_FIFO_CATCHUP_BYTES still decides whether a pass goes on after an executed flip, but a backlog never releases a
+    gated flip; only a beat does.
+Beats are counted in s_vsync_beats, moved only by the ticker (cellGcmTickVBlank, cellGcm_request_tick): s_vblank_count
+also moves on every cellGcmGetVBlankCount query. A held pass counts like a semaphore wait or a park for the stuck-get
+detector (no resync) and like a flip stop for the ring recycle (its backlog is the next frame, on purpose). Log: one
+"[gcm-vsync] GCM_VSYNC_GATE ... first hold" line, then "[gcm-vsync] flips=N beats=B held passes=H released=R" every
+4096 flips. Not gated: a flip outside the command stream (cellGcmSetFlipCommand called by the guest, a context with no
+room for the marker). The glue half (port/rc/main.cpp + port/rc/rc_vblank_clock.h, same switch) moves the beat to
+1001/60000 s off QueryPerformanceCounter (59.94 Hz) under GCM_VSYNC_GATE=1; unset, it keeps the 16 ms GetTickCount64
+steps (62.5 Hz), its arithmetic moved unchanged into rc_tick16_due.
+
+Why: without the gate the walker executes a flip word as soon as it reaches it and s_flip_mode is never read, so the
+only cap on a title's flip rate is the host's present.
+- [read, the RE notes s.37] Deadlocked HD's new-game hang is a latent game bug the port reaches because of that:
+  the transition clip pick func_002A9B44 rejects index r when r == cur [0x00B11C70], but cur holds a table VALUE; with
+  table 2 {1,0,2,3} (selector byte 0x010B811C set) the 4th pick of a cycle can have its one free index equal cur's value
+  and spins forever. [measured] dlhd-peek1 saw that state: table 1,0,2,3, used flags 0111, cur 0. A 4th pick only comes
+  when the level load outlasts three frame-counted clips (614 frames + ~1.7 s): 10.2 s at 60 Hz, 6.7 s at the port's
+  unpaced ~91 flips/s [measured 2026-11-23], against an 11.0 s port level1 load. DLHD waits
+  on the RSX reference behind the flip, not on flip status (it imports no GetFlipStatus / SetWaitFlip / SetFlipHandler,
+  read in its import list), so only a gate at the flip word paces it.
+- [measured] RC3 newgame under a hidden Xvfb (a newgame run of 2026-11-27, its stdout): "[fps] 102-124" for most of
+  340 s, "[perf] flips=108 presents=107" per second in level1; on a second test machine's display with host vsync a steady 52 fps:
+  the game speed followed the player's monitor.
+- [read] RPCS3 rpcs3/Emu/RSX/Core/RSXDisplayEngine.cpp, display_engine::handle_emu_flip (reached from rsx_methods.cpp
+  flip_command on the RSX thread): frame limit "Auto" waits at the flip until 1/vblank_rate after the previous flip;
+  "PS3" defers the flip while vblank_count == the count when it was reached, with requested_vsync set by
+  cellGcmSetFlipMode (Emu/Cell/lv2/sys_rsx.cpp). Either way nothing behind the flip runs first. Read only, nothing
+  copied.
+ASSUMPTION: the first flip after an idle beat executes at once (RPCS3 "Auto"); the console scans it out on the next
+vblank, which the host present does not model either way.
+ASSUMPTION: two completions on one tick (a flip executed between beats, then a held flip released by that tick's drain)
+may reach the guest as one handler call when no pump runs in between; the same merge exists without the gate for two
+flips between beats. The completion stamps the latest request (the existing rule), so a held flip requested before the
+previous flip's completion can read DONE from that completion.
+ASSUMPTION [guess]: with the gate DLHD's clips take ~10.2 s and pass the 11.0 s load only by ~0.9 s (the 2026-11-23 timing),
+so the gate alone may not clear the hang; the A/B (DLHD newgame with the gate off and on) measures it.
+default-on only after an A/B with no new rate-stall or NOT-REACHED in the guard games; until then opt-in.
+Host test: port/rc/tests/run_gcm_vsync_flip_test.sh (off path traced against the tree without 7150; mutants). Not run
+in a game.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -140,6 +140,71 @@
+  * 0xFEAD word the drain met), not completed yet. */
+ static volatile int s_flip_direct_pending = 0;
+ 
++/* R&C patch 7150: the VSYNC flip gate (GCM_VSYNC_GATE=1; unset or 0 = the old behaviour, step for step).
++ * On the console a VSYNC-mode flip (cellGcmSetFlipMode(CELL_GCM_DISPLAY_VSYNC), also the default) is shown on a
++ * vblank: the RSX does not execute the flip command, nor anything queued behind it (the frame's SET_REFERENCE, the
++ * next frame), while a flip has already been executed on the current vblank. RPCS3 does the same at the flip command
++ * (rpcs3/Emu/RSX/Core/RSXDisplayEngine.cpp, display_engine::handle_emu_flip; read, nothing copied). Without the gate
++ * the walker executes a flip word as soon as it reaches it and s_flip_mode is never read.
++ * With GCM_VSYNC_GATE=1, in VSYNC mode only:
++ *  (a) the walker parks IN FRONT of a flip word (`get` stays on it, published to the control register) until a vblank
++ *      beat has passed since the previous executed flip; HSYNC modes are not gated;
++ *  (b) a flip the gate held completes on the beat that releases it: the walker, executing it, does the tick's
++ *      completion at once (cellGcmTickFlip: flip sequence stamp + DONE/handler pending), so it gains no extra vblank;
++ *      a flip that was never held completes on the next beat, as before; the guest flip handler fires on completion
++ *      only (as GCM_FLIPCB_ONTICK=1), not also at request time; a completion is stamped with the request sequence
++ *      of the flip it completes while a newer flip is already queued (without the gate: the latest request), so a
++ *      held flip's status stays WAITING until its own beat;
++ *  (c) every drain obeys it, the frame thread's 4 ms drain included: it may drain between beats but stops at a gated
++ *      flip;
++ *  (d) the GCM_FIFO_CATCHUP_BYTES rule still decides whether a pass goes on after an executed flip, but a backlog
++ *      never releases a gated flip: only a beat does.
++ * Beats are counted here (s_vsync_beats, moved by cellGcmTickVBlank / cellGcm_request_tick only): s_vblank_count also
++ * moves on every cellGcmGetVBlankCount query.
++ * Not gated: a flip outside the command stream (cellGcmSetFlipCommand called by the guest, a context with no room for
++ * the marker).
++ * ASSUMPTION: the first flip after an idle beat executes at once (RPCS3's "Auto" frame limit does the same); the
++ * console would show it on the next vblank, which the host present does not model either way.
++ * ASSUMPTION: two completions on one tick (a flip executed between beats, then a held flip released by the same
++ * tick's drain) may reach the guest as one handler call when no pump runs in between; the same merge exists without
++ * the gate for two flips between beats. */
++static volatile u32 s_vsync_beats = 0;             /* vblank beats delivered by the ticker */
++static u32 s_vsync_flip_beat = 0xFFFFFFFFu;        /* the beat the walker last executed a flip on */
++static u32 s_vsync_held_at = 0xFFFFFFFFu;          /* the IO offset of the flip word the walker is parked on */
++static int s_vsync_hold_pass = 0;                  /* this drain stopped in front of a held flip */
++static unsigned long long s_vsync_holds = 0, s_vsync_flips = 0, s_vsync_released = 0;
++static u32 s_vsync_req_seq[256];                   /* request sequence of queued flip marker n, at [n & 255] */
++static u32 s_vsync_take_seq;                       /* the sequence the last gcm_flip_executed_take completed */
++static int gcm_vsync_gate_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("GCM_VSYNC_GATE"); on = (e && *e && *e != '0') ? 1 : 0; }
++    return on;
++}
++static int gcm_vsync_gated(void) { return gcm_vsync_gate_on() && s_flip_mode == CELL_GCM_DISPLAY_VSYNC; }
++/* The walker reached the flip word at IO offset `at`. 1 = execute it now (the beat is recorded; *released = 1 when the
++ * gate had held this word, so the caller completes it on this beat), 0 = park on it until the next beat. */
++static int gcm_vsync_flip_take(u32 at, int* released)
++{
++    *released = 0;
++    if (!gcm_vsync_gated()) return 1;
++    const u32 beat = s_vsync_beats;
++    if (beat == s_vsync_flip_beat) {
++        s_vsync_held_at = at;
++        if (s_vsync_holds++ == 0)
++            fprintf(stderr, "[gcm-vsync] GCM_VSYNC_GATE: a VSYNC-mode flip waits for the next vblank (first hold at "
++                    "beat %u)\n", beat);
++        return 0;
++    }
++    s_vsync_flip_beat = beat;
++    if (s_vsync_held_at == at) { *released = 1; s_vsync_released++; }
++    s_vsync_held_at = 0xFFFFFFFFu;
++    if ((++s_vsync_flips & 4095ull) == 0)
++        fprintf(stderr, "[gcm-vsync] flips=%llu beats=%u held passes=%llu released=%llu\n", s_vsync_flips, beat,
++                s_vsync_holds, s_vsync_released);
++    return 1;
++}
++
+ /* May this beat complete a flip? Yes if the drain has executed a flip marker
+  * since the last completion, or if a flip that never went through the stream
+  * is waiting. A flip that is queued, or written but not yet flushed, does not
+@@ -152,10 +217,21 @@
+ static int gcm_flip_executed_take(void)
+ {
+     const u32 r = s_fifo_flips_reached;
+-    if (r != s_fifo_flips_completed) { s_fifo_flips_completed = r; return 1; }
+-    if (s_flip_direct_pending) { s_flip_direct_pending = 0; return 1; }
++    if (r != s_fifo_flips_completed) {
++        s_fifo_flips_completed = r;
++        /* R&C patch 7150: the flip completed is marker r; with a newer one queued, its own request sequence. */
++        s_vsync_take_seq = (r != s_fifo_flips_queued) ? s_vsync_req_seq[r & 255u] : s_flip_req_seq;
++        return 1;
++    }
++    if (s_flip_direct_pending) { s_flip_direct_pending = 0; s_vsync_take_seq = s_flip_req_seq; return 1; }
+     return 0;
+ }
++/* The request sequence a completion is stamped with (s_flip_tick_seq; the pump marks DONE only when it is the latest
++ * request). R&C patch 7150: under GCM_VSYNC_GATE=1 in VSYNC mode, the completed flip's own; otherwise the latest. */
++static u32 gcm_flip_done_stamp(void)
++{
++    return gcm_vsync_gated() ? s_vsync_take_seq : s_flip_req_seq;
++}
+ /* ponytail: fixed headroom, far above one frame's commands (Simpsons ~10 KB);
+  * derive it from the observed per-frame volume if a title outgrows it. */
+ #define GCM_FLIP_WRAP_BYTES 0x40000u
+@@ -941,6 +1017,7 @@
+ void cellGcm_request_tick(void)
+ {
+     s_vblank_count++;
++    s_vsync_beats++;   /* R&C patch 7150 */
+     /* GCM_FLIP_NEEDS_FIFO=1: only mark a flip pending once the walker has
+      * actually consumed up to `put`.
+      *
+@@ -968,7 +1045,7 @@
+      * are unaffected. The completion is stamped with the flip requested last
+      * (see ppu_gcm_pump). */
+     if (gcm_flip_executed_take()) {
+-        FLIP_LOCK(); s_flip_tick_seq = s_flip_req_seq; FLIP_UNLOCK();
++        FLIP_LOCK(); s_flip_tick_seq = gcm_flip_done_stamp(); FLIP_UNLOCK();   /* R&C patch 7150: the stamp */
+         GCM_PENDING_SET(3);
+     } else {
+         GCM_PENDING_SET(1);
+@@ -1102,7 +1179,7 @@
+ 
+ /* Back-compat: the old direct entry points now just mark a tick pending (so any
+  * caller other than the ticker still works) -- delivery stays on the main thread. */
+-void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
++void cellGcmTickVBlank(void) { s_vblank_count++; s_vsync_beats++; GCM_PENDING_SET(1); }   /* R&C patch 7150: beats */
+ /* Only deliver a flip completion when a flip is actually outstanding.
+  *
+  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
+@@ -1121,7 +1198,7 @@
+      * not happened yet. */
+     FLIP_LOCK();
+     const int waiting = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
+-    if (waiting) s_flip_tick_seq = s_flip_req_seq;
++    if (waiting) s_flip_tick_seq = gcm_flip_done_stamp();   /* R&C patch 7150: the stamp */
+     FLIP_UNLOCK();
+     if (waiting) GCM_PENDING_SET(2);
+ }
+@@ -3786,6 +3863,10 @@
+             park_off = 0;
+ 
+         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
++            /* R&C patch 7150 (GCM_VSYNC_GATE=1): park on a VSYNC-mode flip word until a beat has passed since the
++             * previous executed flip; `get` stays on it, so nothing behind it runs either. */
++            int vsync_released = 0;
++            if (!gcm_vsync_flip_take(s_fifo_getoff, &vsync_released)) { why = "vsync-hold"; s_vsync_hold_pass = 1; break; }
+             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
+              * this word into the FIFO instead of calling any import. Fire the
+              * flip (status/count/handler) and STOP this drain so the ticker's
+@@ -3820,6 +3901,9 @@
+             } else {
+                 cellGcmSetFlipCommand(w & 0xFFu);
+             }
++            /* R&C patch 7150: a held flip completes on the beat that released it (the tick's TickFlip ran before
++             * this drain), not one beat later. */
++            if (vsync_released) cellGcmTickFlip();
+             /* ...unless the FIFO is badly backlogged. One flip per drain is
+              * right while `get` is keeping up with `put`; when it is megabytes
+              * behind it is a deadlock, because the title's ring can only be
+@@ -4417,9 +4501,9 @@
+      * for good that way in about one New Marais run in five ("stuck-get" at a
+      * self-jump with no "jump-park" before it). */
+     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
+-      if (s_sema_blocked_pass || s_park_pass || s_report_hold_pass) {
++      if (s_sema_blocked_pass || s_park_pass || s_report_hold_pass || s_vsync_hold_pass) {   /* 7150: a held flip */
+           stuck = 0; last = s_fifo_getoff;
+-          s_sema_blocked_pass = 0; s_park_pass = 0; s_report_hold_pass = 0; }
++          s_sema_blocked_pass = 0; s_park_pass = 0; s_report_hold_pass = 0; s_vsync_hold_pass = 0; }
+       else if (s_fifo_getoff == last && s_fifo_getoff != put) {
+           if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
+                              gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
+@@ -4497,7 +4581,7 @@
+          * writes included, so the title then waits on a reference that never
+          * comes (The Simpsons Arcade Game froze at its 4th recycle). The next
+          * pass drains to `put` and recycles then. */
+-        if (!strcmp(why, "flip") && s_fifo_getoff != put) head_consumed = 0;
++        if ((!strcmp(why, "flip") || !strcmp(why, "vsync-hold")) && s_fifo_getoff != put) head_consumed = 0;   /* 7150 */
+         /* Only once the title has been SEEN to overrun. Near `end` is also
+          * where a title whose callback does recycle sits just before calling
+          * it: Tornado Outbreak's steps its context through 64 KB segments of a
+@@ -4874,6 +4958,7 @@
+     FLIP_LOCK();
+     s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
+     s_flip_req_seq++;
++    if (in_fifo && gcm_vsync_gate_on()) s_vsync_req_seq[s_fifo_flips_queued & 255u] = s_flip_req_seq;   /* R&C 7150 */
+     FLIP_UNLOCK();
+     s_last_flip_time = get_timestamp_ns();
+     if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
+@@ -4888,7 +4973,8 @@
+      * handler against half-built state. Tokyo Jungle faults that way, in
+      * func_001F2D3C, dereferencing a singleton it has not constructed yet.
+      * GCM_FLIPCB_ONTICK=1 leaves the callback to the tick alone. */
+-    if (s_flip_handler_opd && g_ps3_guest_caller && !gcm_flipcb_on_tick_only())
++    /* R&C patch 7150: under GCM_VSYNC_GATE=1 a VSYNC-mode flip's handler fires on its completion only. */
++    if (s_flip_handler_opd && g_ps3_guest_caller && !gcm_flipcb_on_tick_only() && !gcm_vsync_gated())
+         g_ps3_guest_caller(s_flip_handler_opd, 0, 0, 0, 0, 0, 0, 0, 0);  /* head 0 = primary display */
+ 
+     return CELL_OK;

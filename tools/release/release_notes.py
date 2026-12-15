@@ -67,7 +67,7 @@ def downloads(version, link=lambda path, label=None: label or path):
             f"on your first Build. Unpack the whole folder, then start `{names.LAUNCHER_EXE}`.",
             f"- **Linux:** `{names.linux_tar_name(version)}` holds the native launcher and the build files. Unpack it "
             "and run `./install.sh` (for your user, no administrator rights; `--uninstall` removes it again). It "
-            "needs Python 3.10 or newer and glibc 2.34 or newer, and starts the games through Proton: see "
+            "needs Python 3.10 or newer and glibc 2.35 or newer, and starts the games through Proton: see "
             f"{link('docs/LINUX.md')}.",
             f"- **Linux AppImage:** `{names.linux_appimage_name(version)}` holds the same files in one program that runs "
             "where you keep it, without installing: make it executable (`chmod +x`) and start it. It keeps your "

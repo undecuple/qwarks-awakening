@@ -37,22 +37,8 @@ if [[ -n "${RC_RELEASE_TAG:-}" ]]; then
   exev="$(sed -nE 's/^[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$/\1/p' "$ROOT/port/rc/CMakeLists.txt" | head -1)"
   [[ "$tagv" == "$exev" ]] || { echo "build-rc: tag $RC_RELEASE_TAG but port/rc/CMakeLists.txt VERSION is ${exev:-none}" >&2; exit 3; }
 fi
-# Configure once: MinGW toolchain (port/cmake), the patched toolkit, the lift.
 GO="${RC_BUILD_GUARDS_ONLY:-0}"   # guards only: check, never configure (the remote client runs this outside the nix shell)
-if [[ "$GO" != 1 && ! -f "$DIR/CMakeCache.txt" ]]; then
-  cmake -S "$ROOT/port/rc" -B "$DIR" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/mingw-w64.cmake" \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPython3_EXECUTABLE="$(command -v python3)" -DRC_GAME="$GAME" -DRC_EXE="$EXE" \
-    -DPS3RECOMP_DIR="$PT" -DRECOMP_DIR="$OUT/recomp/$GAME" >"$DIR.configure.log" 2>&1 \
-    || { tail -20 "$DIR.configure.log" >&2; exit 4; }
-fi
-# Re-configure when the patched toolkit changed: ps3recomp collects its sources with file(GLOB_RECURSE) without
-# CONFIGURE_DEPENDS, so a patch that adds a source file (6003's cellSpursLFQueue.c) is not linked from an old cache
-# (the link then fails with undefined _cellSpursLFQueuePushBody).
 pt_stamp="$(cat "$PT/.rc-patchset" 2>/dev/null || true)"
-if [[ "$GO" != 1 && "$(cat "$DIR/.rc-toolkit-stamp" 2>/dev/null || true)" != "$pt_stamp" ]]; then
-  cmake -S "$ROOT/port/rc" -B "$DIR" >>"$DIR.configure.log" 2>&1 || { tail -20 "$DIR.configure.log" >&2; exit 4; }
-  echo "$pt_stamp" > "$DIR/.rc-toolkit-stamp"
-fi
 # Lifted SPU images (tools/spu/lift_spu.sh): point the cache at $OUT/spu/lift when it has a registration TU
 # (the CMake default port/rc/spu does not exist). RC_SPU=0 builds without them.
 SPU_LIFT="$OUT/spu/$GAME/lift"
@@ -63,9 +49,6 @@ if [[ "${RC_SPU:-1}" != 0 && ! -f "$SPU_LIFT/spu_workloads.c" ]]; then
   exit 5
 fi
 if [[ "${RC_SPU:-1}" != 0 ]]; then want_spu="$SPU_LIFT"; else want_spu="$ROOT/port/rc/$GAME/spu"; fi
-if [[ "$GO" != 1 && "$(sed -n 's/^SPU_DIR:[A-Z]*=//p' "$DIR/CMakeCache.txt" 2>/dev/null)" != "$want_spu" ]]; then
-  cmake -S "$ROOT/port/rc" -B "$DIR" -DSPU_DIR="$want_spu" >>"$DIR.configure.log" 2>&1 || { tail -20 "$DIR.configure.log" >&2; exit 4; }
-fi
 # The lift must announce exactly the overrides of the game's list port/rc/<game>/ppu_overrides.txt (a host override is
 # compiled only when the lift announced PPU_OVERRIDE_<addr>); RC_ALLOW_STALE_LIFT=1 overrides.
 recomp_l="$(sed -n 's/^RECOMP_DIR:[A-Z]*=//p' "$DIR/CMakeCache.txt" 2>/dev/null || true)"; recomp_l="${recomp_l:-$OUT/recomp/$GAME}"
@@ -86,19 +69,53 @@ if [[ -n "${RC_SPU_SSE41_IMAGES+x}" && ! "${RC_SPU_SSE41_IMAGES}" =~ $sse41_re ]
   echo "build-rc: RC_SPU_SSE41_IMAGES '$RC_SPU_SSE41_IMAGES' is not default, NONE, ALL or image names" >&2; exit 3
 fi
 # Guards only: the checks above passed, build nothing here.
-[[ "${RC_BUILD_GUARDS_ONLY:-0}" == 1 ]] && { echo "build-rc: guards ok" >&2; exit 0; }
+[[ "$GO" == 1 ]] && { echo "build-rc: guards ok" >&2; exit 0; }
 cache_val() { sed -n "s/^$1:[A-Z]*=//p" "$DIR/CMakeCache.txt" 2>/dev/null | head -1 || true; }
 cache_has() { grep -q "^$1:" "$DIR/CMakeCache.txt" 2>/dev/null; }
+# Configure at most once per build (2026-12-07; a fresh dir used to configure three times: the first configure, the
+# toolkit-stamp block, the SPU_DIR block, then once more for the ccache launchers, which re-wrote every rule).
+# One argument list, one cmake call when the cache is missing or any input differs: the patched toolkit
+# (.rc-configured-stamp; ps3recomp collects its sources with file(GLOB_RECURSE) without CONFIGURE_DEPENDS, so a patch
+# that adds a source file, 6003's cellSpursLFQueue.c, is not linked from an old cache: undefined
+# _cellSpursLFQueuePushBody), SPU_DIR, the ccache launchers and RC_SPU_SSE41_IMAGES.
+cfg=(); why=()
+if [[ ! -f "$DIR/CMakeCache.txt" ]]; then
+  cfg+=(-G Ninja -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/mingw-w64.cmake" -DCMAKE_BUILD_TYPE=RelWithDebInfo
+        -DPython3_EXECUTABLE="$(command -v python3)" -DRC_GAME="$GAME" -DRC_EXE="$EXE" -DPS3RECOMP_DIR="$PT"
+        -DRECOMP_DIR="$OUT/recomp/$GAME")
+  why+=("no cache")
+fi
+# Dirs from before 2026-12-07 have no .rc-configured-stamp: their .rc-toolkit-stamp was written at configure.
+cfg_have="$(cat "$DIR/.rc-configured-stamp" 2>/dev/null || cat "$DIR/.rc-toolkit-stamp" 2>/dev/null || true)"
+[[ "$cfg_have" == "$pt_stamp" ]] || why+=("toolkit ${cfg_have:-none} -> $pt_stamp")
+[[ "$(cache_val SPU_DIR)" == "$want_spu" ]] || why+=("SPU_DIR")
+cfg+=(-DSPU_DIR="$want_spu")
+if command -v ccache >/dev/null && [[ "${RC_CCACHE:-1}" != 0 ]]; then
+  export CCACHE_DIR="${RC_CCACHE_DIR:-$OUT/ccache}" CCACHE_BASEDIR="$ROOT" CCACHE_MAXSIZE=20G CCACHE_COMPRESS=1
+  cfg+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+  [[ "$(cache_val CMAKE_CXX_COMPILER_LAUNCHER)" == ccache && "$(cache_val CMAKE_C_COMPILER_LAUNCHER)" == ccache ]] || why+=("ccache")
+fi
 if [[ -n "${RC_SPU_SSE41_IMAGES+x}" ]]; then
   if [[ "$RC_SPU_SSE41_IMAGES" == default ]]; then
+    cfg+=(-U RC_SPU_SSE41_IMAGES)
     if ! cache_has RC_SPU_SSE41_IMAGES_AUTO || [[ "$(cache_val RC_SPU_SSE41_IMAGES)" != "$(cache_val RC_SPU_SSE41_IMAGES_AUTO)" ]]; then
-      cmake -S "$ROOT/port/rc" -B "$DIR" -U RC_SPU_SSE41_IMAGES >>"$DIR.configure.log" 2>&1 || { tail -20 "$DIR.configure.log" >&2; exit 4; }
+      why+=("RC_SPU_SSE41_IMAGES=default")
     fi
-  elif [[ "$(cache_val RC_SPU_SSE41_IMAGES)" != "${RC_SPU_SSE41_IMAGES//,/;}" ]]; then
-    cmake -S "$ROOT/port/rc" -B "$DIR" "-DRC_SPU_SSE41_IMAGES=${RC_SPU_SSE41_IMAGES//,/;}" >>"$DIR.configure.log" 2>&1 \
-      || { tail -20 "$DIR.configure.log" >&2; exit 4; }
+  else
+    cfg+=("-DRC_SPU_SSE41_IMAGES=${RC_SPU_SSE41_IMAGES//,/;}")
+    [[ "$(cache_val RC_SPU_SSE41_IMAGES)" == "${RC_SPU_SSE41_IMAGES//,/;}" ]] || why+=("RC_SPU_SSE41_IMAGES")
   fi
 fi
+if (( ${#why[@]} )); then
+  echo "build-rc: configure ($(IFS=,; echo "${why[*]}"))" >&2
+  rm -f "$DIR/.rc-configured-stamp"
+  cmake -S "$ROOT/port/rc" -B "$DIR" "${cfg[@]}" >>"$DIR.configure.log" 2>&1 || { tail -20 "$DIR.configure.log" >&2; exit 4; }
+  echo "$pt_stamp" > "$DIR/.rc-configured-stamp"
+fi
+# .rc-toolkit-stamp names the patch set of the exe in this dir (tools/level_sweep.py exe_status trusts it), so it is
+# written only after a build that returned 0 (2026-12-07: it was written at configure, and a compile that failed after
+# a re-configure left the old exe labelled with the new patch set). A stamp of another patch set goes before compiling.
+[[ "$(cat "$DIR/.rc-toolkit-stamp" 2>/dev/null || true)" == "$pt_stamp" ]] || rm -f "$DIR/.rc-toolkit-stamp"
 sse41_have="$(cache_val RC_SPU_SSE41_IMAGES)"; sse41_kind="no cache entry"
 if cache_has RC_SPU_SSE41_IMAGES; then
   sse41_kind=hand-set
@@ -133,20 +150,25 @@ if read -r cap_until cap_jobs < "$LOCKS/build-cap" 2>/dev/null && (( $(date +%s)
   (( jobs > cap_jobs )) && jobs=$cap_jobs; renice -n 10 -p $$ >/dev/null 2>&1 || true
 fi
 echo "build-rc: $DIR with -j$jobs ($(( avail_mb / 1024 )) GB available; build slot $SLOT)" >&2
-if command -v ccache >/dev/null && [[ "${RC_CCACHE:-1}" != 0 ]]; then
-  export CCACHE_DIR="${RC_CCACHE_DIR:-$OUT/ccache}" CCACHE_BASEDIR="$ROOT" CCACHE_MAXSIZE=20G CCACHE_COMPRESS=1
-  grep -q '^CMAKE_CXX_COMPILER_LAUNCHER:.*=ccache' "$DIR/CMakeCache.txt" 2>/dev/null \
-    || cmake -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "$DIR" >/dev/null
-fi
 t0=$(date +%s); rc=0
 cmake --build "$DIR" -j"$jobs" "$@" || rc=$?
 echo "build-rc: done in $(( $(date +%s) - t0 )) s (-j$jobs, exit $rc)" >&2
+(( rc == 0 )) && echo "$pt_stamp" > "$DIR/.rc-toolkit-stamp"
 # Stage the exe alone with SDL3.dll and its zlib licence in work/stage/<game>:
 # proton-test.sh copies the exe's whole directory, and the build dir's read-only CMake files broke that copy (2026-10-19).
 # RC_STAGE=0 skips it (the remote build, tools/remote/image/build.sh: the client stages the fetched exe here instead).
 if (( rc == 0 )) && [[ -f "$DIR/$EXE.exe" && "${RC_STAGE:-1}" != 0 ]]; then
   STAGE="$OUT/stage/$GAME"; mkdir -p "$STAGE"
-  cp "$DIR/$EXE.exe" "$STAGE/"
+  # Copy to a temporary name in the stage folder, then rename over the old exe (2026-12-07): a plain cp wrote into the
+  # staged file in place, so a killed copy left a partial exe (the 0-byte-exe case of tools/stage-exe.sh) and a run
+  # that had the old exe open saw it change under it.
+  stage_tmp="$(mktemp "$STAGE/.$EXE.exe.XXXXXX")"
+  trap 'rm -f "$stage_tmp"' EXIT
+  cp "$DIR/$EXE.exe" "$stage_tmp"
+  chmod --reference="$DIR/$EXE.exe" "$stage_tmp"
+  cmp -s "$DIR/$EXE.exe" "$stage_tmp" || { echo "build-rc: the staging copy of $EXE.exe differs from the build" >&2; exit 6; }
+  mv -f "$stage_tmp" "$STAGE/$EXE.exe"
+  trap - EXIT
   if python3 "$ROOT/tools/release/stage_sdl3.py" --out "$STAGE" >&2; then
     mv -f "$STAGE/LICENSE.txt" "$STAGE/SDL3-LICENSE.txt"
   else

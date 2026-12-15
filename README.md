@@ -28,14 +28,15 @@
 </div>
 
 > **Bring your own game.** This repository holds only the port: source code, patches to the recompiler, tools and
-> documentation. It contains no game code, game data, assets, keys or firmware, and it never will. To build a game you
+> documentation. It contains no game files (game code, game data or game assets), keys or firmware, and it never will; the screenshots
+> are of the port running ([NOTICE](NOTICE.md#rights-holders)). To build a game you
 > need your own copy of it and the decrypted `EBOOT.elf` made from that copy ([What you need](#what-you-need)).
 
 *Qwark's Awakening* is a fan project's name, after a character from the series. It is not official and not
 affiliated with or endorsed by Sony Interactive Entertainment or Insomniac Games.
 
-**Status: early work, not playable yet.** Version <!-- version -->0.4.2<!-- /version -->: *All 4 One* runs faster and draws its
-fourth location without ghost frames, and the games' code moves to ps3recomp 0.19.0 ([CHANGELOG](CHANGELOG.md)).
+**Status: early work, not playable yet.** Version <!-- version -->0.4.3<!-- /version -->: the launcher accepts a disc folder under any name and
+says why it skips a disc image, and a game that cannot load its program says why ([CHANGELOG](CHANGELOG.md)).
 The launcher builds the games on your PC from your own copy. The project tested the Windows programs under Proton
 on Linux. A contributor reported a native Windows source build and *Tools of Destruction* boot (see the
 [status table](#status)). The current focus is *Ratchet & Clank: All 4 One*. A scripted save run recorded movement
@@ -74,10 +75,10 @@ can download the compiler tools and Proton with your confirmation.
 | | Needed | Notes |
 |---|---|---|
 | **Your game** | Your own copy of each game, as a decrypted folder or ISO | Title IDs and updates per game: the table below |
-| **Decrypted EBOOT** | `EBOOT.elf`, made from your own copy | This project gives no decryption tools or instructions. [RPCS3](https://rpcs3.net) and its documentation are the place to start. |
+| **Decrypted EBOOT** | `EBOOT.elf` (the Collection: `RC1.ppu.elf`, `RC2.ppu.elf`, `RC3.ppu.elf`, one per game), made from your own copy | This project gives no decryption tools or instructions. [RPCS3](https://rpcs3.net) and its documentation are the place to start. |
 | **Collection programs** | One decrypted program per game: Ratchet & Clank 1, 2 and 3 | The *Ratchet & Clank Collection* needs one for each of its three games; the disc's own `EBOOT` is only the Collection's menu and builds nothing. |
 | **Windows** | Windows 10 or 11, 64-bit | Project game tests ran under Proton on Linux. A contributor reported a native Windows source build and ToD boot (see [Status](#status)) |
-| **Linux** | x86-64 with glibc 2.34 or newer, Python 3.10 or newer and a 64-bit Vulkan driver | The launcher runs natively (Linux download, or built from source) and starts each game through Proton. The download was installed, started and removed in an Ubuntu 22.04 container (2026-11-16); on NixOS the download built *Tools of Destruction* and started it to its title screen (2026-11-17): [docs/LINUX.md](docs/LINUX.md) |
+| **Linux** | x86-64 with glibc 2.35 or newer, Python 3.10 or newer and a 64-bit Vulkan driver | The launcher runs natively (Linux download, or built from source) and starts each game through Proton. The download was installed, started and removed in an Ubuntu 22.04 container (2026-11-16); on NixOS the download built *Tools of Destruction* and started it to its title screen (2026-11-17): [docs/LINUX.md](docs/LINUX.md) |
 | **GPU** | Direct3D 12 | Project runs include an NVIDIA GeForce RTX 4060. See the [changelog](CHANGELOG.md) for the laptop runs and [Status](#status) for the contributor's Windows smoke test |
 | **CPU and memory** | x86-64 with SSE4.1 for every game; 16 GB of memory to build | Tested only on an Intel Core i7-12700KF. If SSE4.1 is missing, the Windows program shows a processor warning and exits with code 3 before starting the game. |
 | **Disk** | The install, plus several GB for each game you build | The setup download is about 100 MB. One Linux launcher build of *Tools of Destruction* used about 0.7 GB ([Linux builds](docs/LINUX.md#building-games-on-linux)) |

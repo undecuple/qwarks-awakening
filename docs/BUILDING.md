@@ -102,7 +102,8 @@ nix develop --command tools/proton-test.sh --seconds 60 --name boot work/stage/t
 ```
 
 Pass the decrypted EBOOT path to the program. By default it derives the game root from
-`<root>/PS3_GAME/USRDIR/EBOOT.elf`. The launcher can set `PS3_VFS_ROOT` to supply a different game root.
+`<root>/PS3_GAME/USRDIR/EBOOT.elf` (or `<root>/USRDIR/EBOOT.elf`; from any other folder it uses that folder and logs a
+warning). The launcher can set `PS3_VFS_ROOT` to supply a different game root.
 
 The lift and the build are the slow parts. Each lifted source chunk can take 1 to 2 GB of memory to compile.
 `build-rc.sh` picks the number of compiler jobs from the free memory (override with `RC_BUILD_JOBS_MAX`). On the

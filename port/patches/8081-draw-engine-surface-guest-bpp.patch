@@ -1,0 +1,253 @@
+R&C patch 8081 (2026-12-08): draw-engine surfaces keep the guest colour format's bytes per pixel; the colour window, the
+2D transfer lookup and the present compose use them instead of 4 (the engine's side of live-draw 7142; batch 3A).
+
+Problem: the engine holds every colour format but FP16 / FP32 as an RGBA8 host image, keeps no guest format, and
+8061's rsx_colour_window_fit took x = (byte in row) / 4, unknown pitch = w * 4 and 'w * 4 > pitch'. A B8 target (1
+byte per pixel; A4O location 4's 960x704 at pitch 960, 7142's evidence) or an
+R5G6B5 one looked like an A8R8G8B8 surface a quarter or half as wide: refused only by accident for A4O's unpadded
+pitch, but a padded one (240 px B8 at pitch 960) was windowed into as 4-byte texels. eng_surface_at (the transfer
+lookup of rsx_draw_engine_guest_read / _wrote) took a byte as held when it fell inside w * host bytes, and pushed or
+read 4-byte texels into a B8 target.
+Change (rsx_draw_engine.c, rsx_colour_window.h):
+1. eng_surface.gbpp = rsx_surface_color_bytes of SET_SURFACE_FORMAT's colour field (7141's table: B8 1; X1R5G5B5,
+   R5G6B5, G8B8 2; X8R8G8B8, A8R8G8B8, F_X32, X8B8G8R8, A8B8G8R8 4; FP16 8; FP32x4 16), set wherever
+   eng_current_target_set names a target (A and the MRT members); the compose's display surface is 4.
+   eng_surf_bytes: gbpp, or the host texel's when unknown (the old rule).
+2. rsx_colour_window_fit takes the surface's bytes and is 7142's rsx_ld_window_fit (an A8R8G8B8 texture is a window
+   only of a 4-byte surface; x = byte / bytes; unknown pitch = w * bytes; 7129's strict refusals) plus 8061's own
+   'inside the surface's columns'.
+3. eng_surface_at: a surface holds the byte only inside its own bytes per pixel (row and column), the closest base is
+   chosen first and refused, not passed over, when its guest bytes per pixel are not its host texel's (7142's //
+   lessons): the transfer keeps the guest bytes.
+4. The present compose (8080) passes the bytes, so a B8 surface inside a display buffer is not placed.
+5. The write-back helpers eng_surface_to_guest and eng_surface_writeback fail and keep the surface dirty when its guest
+   bytes per pixel are not the stored texel's (the read in 3 refuses it): before, they returned success with nothing
+   stored and cleared guest_dirty (refuter B1, measured with a padded B8 target).
+6. An A8R8G8B8 texture at the base of a surface of other guest bytes per pixel (B8, 16-bit) reads the guest bytes, as
+   8054's pitch skip (stored first when the surface can be), instead of binding the host image texel for texel (one
+   texel is 4 / bytes guest pixels; refuter B2, no title known). Other formats at a base: unchanged, as 7142.
+8054's pitch-strict base match compares pitches only (rsx_surf_pitch.h, no divide by 4): read in code, not changed.
+Log: '[rsx engine] transfer L:0x.. pitch P: surface 0x.. has B guest bytes per pixel, H per host texel: guest bytes
+kept' for the first 8; '[rsx engine] surf-bpp: texture L:0x.. WxH (4 bytes) skips surface i WxH of B bytes per pixel'
+for the first 16.
+Default on, no switch (a correctness fix of the rule 8061 already applies; PS3RECOMP_ENG_CWIN=0 still turns the windows
+off).
+Host test: port/rc/tests/run_eng_gbpp_test.sh (test_engp_gbpp.c: the pure rule incl. A4O loc-4's B8 960x704 pitch-960
+target and the padded B8 case; the engine: padded B8 read as A8R8G8B8 (guest bytes), the 4-byte control (window), A4O
+geometry, a transfer into a B8 target, a B8 surface beside an A8R8G8B8 one in one pitch, a B8 surface inside a display
+buffer not composed, the write-back helpers on a padded B8 target, an A8R8G8B8 texture at a B8 base; 9 mutants
+caught). test_engp_cwin.c passes the 4 bytes of its RGBA8 surfaces. Not run in the game.
+
+--- a/libs/video/rsx_colour_window.h
++++ b/libs/video/rsx_colour_window.h
+@@ -4,36 +4,36 @@
+  * On the RSX a linear texture simply reads guest rows at its own pitch, so an A8R8G8B8 texture whose base lies in a
+  * render surface of the same pitch reads the rows that surface's draws wrote. The engine matched surfaces by base
+  * offset only, so such a texture read guest bytes, which hold a local surface's pixels only after a store. A window
+- * is accepted only where host texel (x, y) of the surface is guest byte y * pitch + x * 4 of it and the whole texture
++ * is accepted only where host texel (x, y) of the surface is guest byte y * pitch + x * bytes of it and the whole texture
+  * lies inside it (7129: the host row fits the pitch, no wrap past the pitch, nothing past the surface's last row);
+  * anything else keeps the old path (guest bytes). Pure function so a host test can check it. */
+ #ifndef RSX_COLOUR_WINDOW_H
+ #define RSX_COLOUR_WINDOW_H
+ 
+ #include <stdint.h>
++#include "rsx_surface_bpp.h"   /* R&C patch 8081: rsx_ld_window_fit, 7142's rule by bytes per pixel */
+ 
+ /* 1 and the window's top-left texel (*dx, *dy) when a texture of SET_TEXTURE_FORMAT byte `tex_format` at guest
+  * offset `tex_offset` (pitch `tex_pitch`, `tw` x `th`) lies inside an RGBA8, single-sample colour surface at
+- * `s_offset` (guest pitch `s_pitch`, 0 = unknown, then w * 4; host size `s_w` x `s_h`), same location (the caller
+- * checks it), not at its base. */
++ * `s_offset` (guest pitch `s_pitch`, 0 = unknown, then w * s_bytes; host size `s_w` x `s_h`; `s_bytes` guest bytes
++ * per pixel of its colour format), same location (the caller checks it), not at its base.
++ * R&C patch 8081 (the engine's side of 7142): the surface's guest bytes per pixel, not a fixed 4. Live surfaces hold
++ * every colour format but FP16 / FP32 as RGBA8, so a B8 target (1 byte per pixel) looked like a quarter-width
++ * A8R8G8B8 one; an A8R8G8B8 texture is a window only of a surface of 4 guest bytes per pixel (rsx_ld_window_fit). */
+ static inline int rsx_colour_window_fit(uint32_t tex_format, uint32_t tex_offset, uint32_t tex_pitch,
+                                         uint32_t tw, uint32_t th,
+                                         uint32_t s_offset, uint32_t s_pitch, uint32_t s_w, uint32_t s_h,
+-                                        uint32_t* dx, uint32_t* dy)
++                                        uint32_t s_bytes, uint32_t* dx, uint32_t* dy)
+ {
+     /* A8R8G8B8 (0x85) laid out linearly (LN, 0x20): the RGBA8 surface's own bytes, row by row. The UN bit (0x40)
+      * changes only the coordinates. */
+-    if ((tex_format & 0xBFu) != 0xA5u || !tw || !th || !tex_pitch || !s_w || !s_h) return 0;
+-    const uint32_t gp = s_pitch ? s_pitch : s_w * 4u;
+-    if (gp != tex_pitch || tex_offset <= s_offset) return 0;
+-    const uint32_t d = tex_offset - s_offset;
+-    if ((d % gp) % 4u) return 0;                       /* not on a texel */
+-    const uint32_t y = d / gp, x = (d % gp) / 4u;
+-    if (y >= s_h || x >= s_w) return 0;                /* starts outside the surface */
+-    /* 7129: host texel x of a row is guest byte x * 4 only when the host row fits the guest pitch; a window running
+-     * past the pitch would wrap into the next guest row, one past the last row would leave the surface. */
+-    if ((uint64_t)s_w * 4u > gp || (uint64_t)x + tw > gp / 4u || (uint64_t)x + tw > s_w ||
+-        (uint64_t)y + th > s_h)
++    if ((tex_format & 0xBFu) != 0xA5u) return 0;
++    uint32_t x, y;
++    /* 7129 (strict): host texel x of a row is guest byte x * bytes only when the host row fits the guest pitch; a
++     * window running past the pitch would wrap into the next guest row, one past the last row would leave the
++     * surface; and none may leave the surface's columns. */
++    if (rsx_ld_window_fit(4u, tex_offset, tex_pitch, tw, th, s_offset, s_pitch, s_w, s_h, s_bytes, 1, &x, &y) != 1 ||
++        (uint64_t)x + tw > s_w)
+         return 0;
+     *dx = x;
+     *dy = y;
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -127,6 +127,8 @@
+     u64 content_serial;     /* R&C patch 8080: g.write_serial of the last content write (draw, clear, a guest
+                              * transfer into it, a present compose), or 0 */
+     u32 winoff;             /* R&C patch 8080: last declared through a non-zero window offset */
++    u32 gbpp;               /* R&C patch 8081: guest bytes per pixel of its colour format (B8 1 .. FP32x4 16), 0 =
++                             * unknown (then the host texel's, eng_surf_bytes) */
+ } eng_surface;
+ 
+ typedef struct {
+@@ -931,6 +933,7 @@
+     s->color_serial = 0;
+     s->content_serial = 0;   /* R&C patch 8080 */
+     s->winoff = 0;
++    s->gbpp = 0;   /* R&C patch 8081: the declaring caller sets it */
+     s->guest_dirty = 0;
+     s->last_use = g.frames;
+     if (slot == g.n_surfaces) g.n_surfaces++;
+@@ -961,6 +964,7 @@
+     if (first == ENG_INVALID) return 0;
+     g.surfaces[first].pitch = sf.color_pitch[sel];
+     g.surfaces[first].winoff = (sf.win_shifted >> sel) & 1u;   /* R&C patch 8080 */
++    g.surfaces[first].gbpp = rsx_surface_color_bytes(sf.color_format);   /* R&C patch 8081 */
+     slots[0] = first;
+     u32 n = 1;
+ 
+@@ -987,6 +991,7 @@
+         if (slot == ENG_INVALID) break;
+         g.surfaces[slot].pitch = sf.color_pitch[i + 1];
+         g.surfaces[slot].winoff = (sf.win_shifted >> (i + 1)) & 1u;   /* R&C patch 8080 */
++        g.surfaces[slot].gbpp = rsx_surface_color_bytes(sf.color_format);   /* R&C patch 8081 */
+         /* A set naming one buffer twice would attach the same target twice,
+          * which no host API allows. */
+         int seen = 0;
+@@ -999,6 +1004,15 @@
+ 
+ /* ---- coherence with guest memory around 2D transfers ------------------- */
+ 
++static u32 eng_transfer_bpp(rsx_be_format fmt);
++/* R&C patch 8081 (the engine's side of 7142): a surface's guest bytes per pixel; unknown (0) falls back to its host
++ * texel's (the old rule): every colour format but FP16 / FP32 is held as RGBA8, so the host format cannot tell a B8
++ * target (1 byte per pixel) from an A8R8G8B8 one. */
++static u32 eng_surf_bytes(const eng_surface* s)
++{
++    return s->gbpp ? s->gbpp : (eng_transfer_bpp(s->fmt) ? eng_transfer_bpp(s->fmt) : 4u);
++}
++
+ /* Bytes per pixel of a surface a 2D transfer can touch: A8R8G8B8, and the
+  * FP16 RGBA target an HDR pass renders into (Twisted Metal copies its bloom
+  * out of one for the SPU post-FX). 0 for any other format. */
+@@ -1032,12 +1046,23 @@
+         const u32 bpp = eng_transfer_bpp(s->fmt);
+         if (!bpp || s->pitch != pitch) continue;
+         const u32 d = offset - s->offset;
+-        if (d / pitch >= s->h || d % pitch >= s->w * bpp) continue;
++        /* R&C patch 8081: the surface holds the byte in its own guest bytes per pixel (a B8 row is w bytes) */
++        if (d / pitch >= s->h || (u64)(d % pitch) >= (u64)s->w * eng_surf_bytes(s)) continue;
+         if (best != ENG_INVALID && g.surfaces[best].offset > s->offset) continue;
+         best = i;
+         *xb = d % pitch;
+         *y = d / pitch;
+     }
++    /* R&C patch 8081 (7142's rule): the closest base is refused, not passed over, when its guest pixels are not its
++     * host texels (a B8 or R5G6B5 target held as RGBA8): the transfer's bytes are not the image's (refuters /) */
++    if (best != ENG_INVALID && eng_surf_bytes(&g.surfaces[best]) != eng_transfer_bpp(g.surfaces[best].fmt)) {
++        static u32 logs;
++        if (PS3_LOG_FIRST(logs, 8))
++            fprintf(stderr, "[rsx engine] transfer %u:0x%08X pitch %u: surface 0x%08X has %u guest bytes per pixel,"
++                    " %u per host texel: guest bytes kept\n", location, offset, pitch, g.surfaces[best].offset,
++                    eng_surf_bytes(&g.surfaces[best]), eng_transfer_bpp(g.surfaces[best].fmt));
++        return ENG_INVALID;
++    }
+     return best;
+ }
+ 
+@@ -1867,7 +1892,9 @@
+ {
+     eng_surface* s = &g.surfaces[slot];
+     if (!s->guest_dirty) return 1;
+-    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || s->pitch < s->w * 4u || !g.be->readback)
++    /* R&C patch 8081: a surface of other guest bytes per pixel (a B8 or 16-bit target held as RGBA8) cannot be
++     * stored as 4-byte pixels; rsx_draw_engine_guest_read refuses it (eng_surface_at), so it stays dirty here. */
++    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || eng_surf_bytes(s) != 4u || s->pitch < s->w * 4u || !g.be->readback)
+         return 0;
+     rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
+     s->guest_dirty = 0;
+@@ -2006,7 +2033,8 @@
+     eng_surface* s = &g.surfaces[slot];
+     if (!s->guest_dirty) return 1;
+     const u32 bpp = eng_transfer_bpp(s->fmt);
+-    if (!bpp || !s->pitch || s->pitch < s->w * bpp || !g.be->readback) return 0;
++    /* R&C patch 8081: guest bytes per pixel other than the host texel's: refused by the read, so not stored (dirty) */
++    if (!bpp || eng_surf_bytes(s) != bpp || !s->pitch || s->pitch < s->w * bpp || !g.be->readback) return 0;
+ #ifdef __linux__
+     if (eng_fp32_bpp(s->fmt)) {
+         if (!eng_fp32_guest_read(s, 0, 0, s->w * bpp / 4u, s->h)) return 0;
+@@ -3158,7 +3186,7 @@
+             (s->aa_grid != 0x101u && s->aa_grid != 0u))   /* host texel = guest pixel only without AA */
+             continue;
+         if (!rsx_colour_window_fit(t->format, t->offset, t->pitch, t->width, t->height,
+-                                   s->offset, s->pitch, s->w, s->h, &x, &y))
++                                   s->offset, s->pitch, s->w, s->h, eng_surf_bytes(s), &x, &y))
+             continue;
+         if (src < 0 || s->color_serial > g.surfaces[src].color_serial) { src = (int)i; dx = x; dy = y; }
+     }
+@@ -3271,6 +3299,18 @@
+                 pitch_skip = (int)i;
+                 continue;
+             }
++            /* R&C patch 8081 (7142): an A8R8G8B8 texture at the base of a surface of other guest bytes per pixel (B8,
++             * 16-bit) reads one texel from 4 / bytes of its pixels, not the host image's texel (x, y): it reads the
++             * bytes, as 8054's pitch skip (stored first when the surface can be). */
++            if (base_fmt == RSX_TEX_FMT_A8R8G8B8 && eng_surf_bytes(&g.surfaces[i]) != 4u) {
++                static u32 logs;
++                if (PS3_LOG_FIRST(logs, 16))
++                    fprintf(stderr, "[rsx engine] surf-bpp: texture %u:0x%08X %ux%u (4 bytes) skips surface %u"
++                            " %ux%u of %u bytes per pixel\n", t.location, t.offset, t.width, t.height, i,
++                            g.surfaces[i].w, g.surfaces[i].h, eng_surf_bytes(&g.surfaces[i]));
++                pitch_skip = (int)i;
++                continue;
++            }
+             surface_at = (int)i;
+             g.surfaces[i].last_use = g.frames;
+             /* A current attachment requires an ordered immutable copy; it
+@@ -4406,7 +4446,7 @@
+ 
+ static int eng_present_target_fits(const eng_surface* s, const eng_display_buffer* d)
+ {
+-    return s->fmt == RSX_BE_FMT_R8G8B8A8 && (s->aa_grid == 0x101u || s->aa_grid == 0u) &&
++    return s->fmt == RSX_BE_FMT_R8G8B8A8 && (s->aa_grid == 0x101u || s->aa_grid == 0u) && eng_surf_bytes(s) == 4u &&
+            s->w >= d->width && s->h >= d->height && (!s->pitch || s->pitch == d->pitch);
+ }
+ 
+@@ -4431,7 +4471,7 @@
+         const eng_surface* s = &g.surfaces[i];
+         if ((fits && i == base) || !s->handle || s->location != d->location) continue;
+         ps[n].offset = s->offset; ps[n].pitch = s->pitch; ps[n].w = s->w; ps[n].h = s->h;
+-        ps[n].bytes = 0u;   /* unknown: the plan takes 4, the display's */
++        ps[n].bytes = eng_surf_bytes(s);   /* R&C patch 8081: a B8 surface inside the buffer is not composed */
+         ps[n].same_fmt = s->fmt == RSX_BE_FMT_R8G8B8A8 && (s->aa_grid == 0x101u || s->aa_grid == 0u);
+         ps[n].shifted = s->winoff != 0;
+         ser[n] = s->content_serial;
+@@ -4465,6 +4505,7 @@
+         dst = eng_surface_get(d->location, d->offset, d->width, d->height, RSX_BE_FMT_R8G8B8A8, d->pitch, 0x101u);
+         if (dst == ENG_INVALID) return ENG_INVALID;
+         g.surfaces[dst].pitch = d->pitch;
++        g.surfaces[dst].gbpp = 4u;   /* R&C patch 8081 */
+     }
+     const u32 dst_handle = grown ? grown : g.surfaces[dst].handle;
+     for (int k = 0; k < np; k++) {
+@@ -4484,6 +4525,7 @@
+         t->handle = grown;
+         t->w = d->width; t->h = d->height; t->fmt = RSX_BE_FMT_R8G8B8A8; t->aa_grid = 0x101u;
+         t->pitch = d->pitch;
++        t->gbpp = 4u;   /* R&C patch 8081: the display buffer's A8R8G8B8 */
+         eng_cwin_forget(dst);
+     }
+     t->winoff = 0;

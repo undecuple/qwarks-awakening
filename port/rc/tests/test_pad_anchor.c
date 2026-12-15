@@ -26,6 +26,10 @@
  *    a port run of location 7 (guest paths as the port's cellFsOpen / sys_fs_open see them, with the decoys: the
  *    install copy's opens of every menu bank, the lobby's level_uncached, each menu echo before the next screen's
  *    movie, the character-select and launch echoes): every anchor fires on its own screen's open, and every event fires.
+ * 9. (2026-12-09) fixtures/pad/qfb-newgame-play.txt (chain: A = the USRDIR/game.psarc probe after the install, B = the
+ *    next prologue level_textures open) and rc2-newgame-play.txt (one anchor, level0/sound.bnk): parse with no bad token,
+ *    replay qfb-s1's / rc2-play3's open order with the install copies and the boot sound bank as decoys: each anchor
+ *    fires on its own open, every event fires, the level part starts at B + its first second.
  * No game data. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -229,9 +233,72 @@ int main(int argc, char** argv)
         }
     }
 
-    /* 7. the chained A4O pads against the port's open order */
+    /* 7. the chained A4O pads against the port's open order; 9. the QfB / RC2 newgame pads (2026-12-09) */
     for (int a = 2; a < argc; a++) {
         const char* name = strrchr(argv[a], '/') ? strrchr(argv[a], '/') + 1 : argv[a];
+        if (!strncmp(name, "qfb-", 4) || !strncmp(name, "rc2-", 4)) {
+            /* 9. qfb-newgame-play: A = the USRDIR/game.psarc probe after the install (not the install copy of
+             * packed/game/game.psarc), B = the prologue level_textures open after A (not the install copy before A);
+             * rc2-newgame-play: one anchor on level0/sound.bnk (not global/boot/sound.bnk). Opens in qfb-s1 / rc2-play3
+             * order and seconds. */
+            int qfb = !strncmp(name, "qfb-", 4), i;
+            char* txt = pad_script_read_file(argv[a]);
+            CHECK(txt != NULL, "cannot read %s", argv[a]);
+            if (!txt) continue;
+            memset(&s, 0, sizeof s);
+            pad_script_parse(&s, txt); free(txt);
+            int nw = qfb ? 2 : 1;
+            CHECK(s.bad == 0 && s.dropped == 0 && s.anchor.set == nw, "%s: %d events, %d bad, %d dropped, %d anchors (want %d)",
+                  name, s.n, s.bad, s.dropped, s.anchor.set, nw);
+            struct { double t; const char* path; const char* role; } fx[16]; int nf = 0;
+#define FX(t_, p_, r_) do { fx[nf].t = (t_); fx[nf].path = (p_); fx[nf].role = (r_); nf++; } while (0)
+#define QH "/dev_hdd0/game/BCES00301/USRDIR/"
+            if (qfb) {
+                FX(45.0, "/dev_bdvd/PS3_GAME/USRDIR/packed/game/game.psarc", "-");
+                FX(45.1, QH "packed/game/game.psarc", "-");
+                FX(60.0, "/dev_bdvd/PS3_GAME/USRDIR/packed/levels/prologue/level_textures.psarc", "-");
+                FX(60.1, QH "packed/levels/prologue/level_textures.psarc", "-");
+                FX(70.0, QH "game_data_installed.txt", "-");
+                FX(72.8, QH "game.psarc", "A");
+                FX(72.9, QH "packed/game/game.psarc", "-");
+                FX(120.0, QH "packed/levels/level_transitions/level_textures.psarc", "-");
+                FX(120.6, QH "packed/levels/prologue/level_textures.psarc", "B");
+            } else {
+                FX(10.0, "/dev_bdvd/PS3_GAME/USRDIR/rc2/ps3data/global/boot/sound.bnk", "-");
+                FX(204.0, "/dev_bdvd/PS3_GAME/USRDIR/rc2/ps3data/level0/engine.ps3", "-");
+                FX(223.1, "/dev_bdvd/PS3_GAME/USRDIR/rc2/ps3data/level0/sound.bnk", "B");
+                FX(230.0, "/dev_bdvd/PS3_GAME/USRDIR/rc2/ps3data/level0/sound.bnk", "-");
+            }
+#undef QH
+#undef FX
+            const char* want[2] = {qfb ? "A" : "B", "B"};
+            const char* got[2] = {0}; int j = 0, nfired = 0;
+            double first_b = -1;
+            for (double now = 0.05; now < 1200.0; now += 0.05) {
+                while (j < nf && fx[j].t <= now) {
+                    int k = s.anchor.armed;
+                    if (k < 2 && pad_anchor_note(&s.anchor, fx[j].path)) got[k] = fx[j].role;
+                    j++;
+                }
+                int f = pad_script_poll_quiet(&s, now);
+                if (f && first_b < 0 && s.anchor.armed == nw) {
+                    for (i = 0; i < s.n; i++) if (s.ev[i].anchored == nw && s.ev[i].fired) { first_b = now; break; }
+                }
+                nfired += f;
+            }
+            int ok = s.anchor.armed == nw;
+            for (i = 0; i < nw; i++) if (!got[i] || strcmp(got[i], want[i])) ok = 0;
+            CHECK(ok, "%s: anchors fired on the wrong opens (armed %d of %d; got %s/%s)", name, s.anchor.armed, nw,
+                  got[0] ? got[0] : "-", got[1] ? got[1] : "-");
+            CHECK(nfired == s.n, "%s: %d of %d events fired", name, nfired, s.n);
+            /* the first event of the level part fires at its own second after B (qfb: CROSS B+30, rc2: CROSS B+4) */
+            double want_b = qfb ? 120.6 + 30.0 : 223.1 + 4.0;
+            CHECK(first_b > want_b - 0.2 && first_b < want_b + 0.3, "%s: first level-part event at %.2f s, want %.2f",
+                  name, first_b, want_b);
+            printf("%s: %d events, %d anchors fired on their opens, %d events fired, level part from %.2f s\n", name, s.n,
+                   s.anchor.armed, nfired, first_b);
+            continue;
+        }
         int loc = 0; const char* q = strstr(name, "loc-");
         if (q) loc = atoi(q + 4);
         int pause = strstr(name, "-pause") != NULL;

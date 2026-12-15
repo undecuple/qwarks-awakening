@@ -11,7 +11,9 @@
 # Release rules: the version comes from the tag and must equal tools/release/names.py VERSION, for a launcher tag (in
 # the build and the publish job; bump_version.py keeps the same string in the launcher, the port's CMakeLists.txt and
 # CITATION.cff) and for a game tag too: a game's release names the release whose build kit builds it, so a game tag is
-# only made together with the launcher tag of the same version, from the same commit. The launcher release is a full
+# only made together with the launcher tag of the same version, from the same commit. That commit must be on main
+# (since 0.4.3, review F5): the launcher, linux and game-notes jobs refuse a tag whose commit is not an ancestor of
+# origin/main before anything is built, so a tag pushed from a side branch cannot publish. The launcher release is a full
 # release marked latest at every version (one clear download); a game release stays a pre-release
 # while its game is not playable start to finish. The notes are written from the version's CHANGELOG.md section (tools/release/release_notes.py --tag, which
 # refuses a version without a section, an unknown game and a tag with no item) before anything is built; SHA256SUMS
@@ -27,7 +29,8 @@
 # full build zip's unpacked folder, taken from the launcher job's artifact (no rebuild: the installed files are the zip's
 # bytes); its steps are adapted from the Killzone 3 workflow's.
 #
-# Third-party pieces: actions/checkout and actions/upload-artifact (GitHub, MIT), the gh CLI (MIT, on the image),
+# Third-party pieces: actions/checkout, actions/upload-artifact, actions/download-artifact and
+# actions/attest-build-provenance (GitHub, MIT), the gh CLI (MIT, on the image),
 # Dear ImGui (MIT, the third_party/imgui submodule), ps3recomp (MIT, the third_party/ps3recomp submodule, with this
 # port's patches applied by tools/ps3recomp_patched.py; it ships in the full build zip). Downloads at build time, each pinned by SHA-256 in
 # tools/release/toolchain.json: llvm-mingw (Apache-2.0 WITH LLVM-exception; MinGW-w64 and winpthreads licences),
@@ -52,6 +55,16 @@
 #   button fetches it), Qwarks-Awakening-<version>-setup-windows-x64.exe (the installer),
 #   qwarks-awakening-launcher-<version>-linux-x86_64.tar.gz (the Linux launcher), and SHA256SUMS (the setup exe, the
 #   three zips and the Linux tarball)
+#
+# Build provenance (since 0.4.3, 2026-12-11 review F1): the attest job signs one SLSA provenance attestation
+# (actions/attest-build-provenance, Sigstore) for the six files the launcher, installer and linux jobs upload for
+# publish, stored with the repository, so `gh attestation verify FILE -R undecuple/qwarks-awakening` shows that a
+# download was built by this workflow and from which commit and ref. It is a job of its own with no checkout and no
+# build: it downloads those three artifacts from this run and attests them, so it is the only job holding `id-token:
+# write` (the short-lived OIDC token the signing certificate is issued for) and `attestations: write` (storing the
+# attestation), and no step that runs a downloaded toolchain can ask for either. publish needs it, so nothing is
+# published unattested. The dry run attests its files too, so a dispatch shows that the job works. SHA256SUMS (made by
+# publish from the attested files) is not attested itself.
 name: release
 
 on:
@@ -71,7 +84,7 @@ on:
   workflow_dispatch:   # dry run of the launcher only: no inputs, version = names.py VERSION, publishing is skipped
 
 permissions:
-  contents: read    # default for every job; only the publish job below gets write
+  contents: read    # default for every job; only the publish jobs write contents, only the attest job attestations
 
 concurrency:
   group: release-${{ github.ref }}
@@ -106,6 +119,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      # A tag must point at a commit on main (2026-12-11 review F5), so a tag pushed from a side branch cannot build
+      # or publish. Before anything is built. main is fetched without credentials (the repository is public); the
+      # checkout is one commit deep, and the fetch brings main's history down to the commits already here, so a tagged
+      # commit on main is reached from origin/main and one on a side branch is not. A dispatch dry run on a branch is
+      # not a tag and is not checked (it never publishes).
+      - name: Tag on main (the tagged commit must be on origin/main)
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main: release tags are made on main only"
+              exit 1
+            fi
+            echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is on origin/main"
+          fi
 
       # Dear ImGui for the launcher, ps3recomp for the build kit in the full zip. Not `submodules: true` on the
       # checkout: that would also fetch any other submodule.
@@ -177,15 +207,18 @@ jobs:
           cat build/release-out/release-body.md 2>/dev/null || true
 
       - name: Host tests of the release tools
-        # every test runs; the step fails at the end and names the failed ones. test_catalog.py and the rest run on
-        # Linux in ci.yml.
+        # the list in tools/release/windows-tests.txt, which ci.yml's release-tools-windows job runs the same way on
+        # every push (test_workflows.py checks the two steps match); every test runs; the step fails at the end and
+        # names the failed ones. test_catalog.py and the rest run on Linux in ci.yml.
         run: |
-          failed=""
-          for t in test_names test_release_notes test_fetch_toolchain test_pack_zip test_kit test_stage_sdl3 \
-                   test_workflows test_pe_imports test_launcher_src test_rc_iss test_ps3recomp_patched; do
-            python3 "tools/release/$t.py" || failed="$failed $t"
+          failed=""; n=0
+          for t in $(grep -vE '^[[:space:]]*(#|$)' tools/release/windows-tests.txt | tr -d '\r'); do
+            n=$((n + 1))
+            python3 "$t" || failed="$failed $t"
           done
+          if [ "$n" -eq 0 ]; then echo "::error::no test listed in tools/release/windows-tests.txt"; exit 1; fi
           if [ -n "$failed" ]; then echo "::error::failed host tests:$failed"; exit 1; fi
+          echo "$n Windows host tests passed"
 
       - name: Toolchain manifest (every download pinned)
         run: python3 tools/release/fetch_toolchain.py --check --strict
@@ -281,6 +314,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      # A tag must point at a commit on main (2026-12-11 review F5), so a tag pushed from a side branch cannot build
+      # or publish. Before anything is built. main is fetched without credentials (the repository is public); the
+      # checkout is one commit deep, and the fetch brings main's history down to the commits already here, so a tagged
+      # commit on main is reached from origin/main and one on a side branch is not. A dispatch dry run on a branch is
+      # not a tag and is not checked (it never publishes).
+      - name: Tag on main (the tagged commit must be on origin/main)
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main: release tags are made on main only"
+              exit 1
+            fi
+            echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is on origin/main"
+          fi
 
       # Dear ImGui for the launcher, ps3recomp for the build files (as the launcher job)
       - name: Dear ImGui and ps3recomp submodules
@@ -486,14 +536,57 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Launcher tag pushes only; a dispatch never publishes (the job is skipped). One of the two jobs with write access
+  # Build provenance (F1, header): one attestation for the six files the launcher, installer and linux jobs upload for
+  # publish. Launcher tags and the dry run, like those jobs. No checkout and no build: it downloads the three artifacts
+  # of this run (actions/download-artifact with the run's own runtime token, no GitHub token) and attests the named
+  # files, so it is the only job with id-token: write and attestations: write. publish needs it.
+  attest:
+    needs: [launcher, installer, linux]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'launcher-v')
+    permissions:
+      contents: read        # the attest action's repository read (GitHub's documented permission set for it)
+      id-token: write       # the OIDC token the Sigstore signing certificate is issued for
+      attestations: write   # stores the attestation with the repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Launcher zips (the launcher job's artifact)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ needs.launcher.outputs.artifact }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Setup exe (the installer job's artifact)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ needs.installer.outputs.artifact }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Linux tarball and AppImage (the linux job's artifact)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ needs.linux.outputs.artifact }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Build provenance of the published files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release-assets/${{ needs.launcher.outputs.setup_exe }}
+            ${{ runner.temp }}/release-assets/${{ needs.launcher.outputs.zip }}
+            ${{ runner.temp }}/release-assets/${{ needs.launcher.outputs.build_zip }}
+            ${{ runner.temp }}/release-assets/${{ needs.launcher.outputs.symbols_zip }}
+            ${{ runner.temp }}/release-assets/${{ needs.linux.outputs.tarball }}
+            ${{ runner.temp }}/release-assets/${{ needs.linux.outputs.appimage }}
+
+  # Launcher tag pushes only; a dispatch never publishes (the job is skipped). One of the two jobs with contents: write
   # (the other is game-publish); it checks out no code. A draft full release (not a pre-release), titled
   # "Launcher vX.Y.Z", marked latest. If a release for the tag already exists the job
   # fails: nothing is edited, re-uploaded or clobbered, and no tag is touched (--verify-tag refuses to create one).
   # The assets and the notes are the launcher and installer jobs' artifacts (gh run download of this run needs actions:
   # read).
   publish:
-    needs: [launcher, installer, linux]
+    needs: [launcher, installer, linux, attest]   # attest: nothing is published unattested
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'launcher-v')
     permissions:
       contents: write   # gh release create; nothing else is written
@@ -548,6 +641,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      # A tag must point at a commit on main (2026-12-11 review F5), so a tag pushed from a side branch cannot build
+      # or publish. Before anything is built. main is fetched without credentials (the repository is public); the
+      # checkout is one commit deep, and the fetch brings main's history down to the commits already here, so a tagged
+      # commit on main is reached from origin/main and one on a side branch is not. A dispatch dry run on a branch is
+      # not a tag and is not checked (it never publishes).
+      - name: Tag on main (the tagged commit must be on origin/main)
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main: release tags are made on main only"
+              exit 1
+            fi
+            echo "tag $GITHUB_REF_NAME ($GITHUB_SHA) is on origin/main"
+          fi
 
       - name: Game id and version (the version must equal names.py VERSION; the id must be a catalogue game)
         id: ver

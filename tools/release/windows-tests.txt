@@ -1,0 +1,16 @@
+# Release-tool host tests that run on a Windows runner: release.yml's launcher job runs them before the toolchain is
+# fetched (a tag fails there), and ci.yml's release-tools-windows job runs the same list the same way on every push
+# and pull request, so a Windows-only failure shows before a tag (Project Helghast 0.1.13; Qwark's Awakening 0.4.2's test_workflows on Windows).
+# One path per line, from the repository root; lines starting with # and empty lines are skipped.
+# test_workflows.py checks that both workflows read this file and that every listed test exists.
+tools/release/test_names.py
+tools/release/test_release_notes.py
+tools/release/test_fetch_toolchain.py
+tools/release/test_pack_zip.py
+tools/release/test_kit.py
+tools/release/test_stage_sdl3.py
+tools/release/test_workflows.py
+tools/release/test_pe_imports.py
+tools/release/test_launcher_src.py
+tools/release/test_rc_iss.py
+tools/release/test_ps3recomp_patched.py

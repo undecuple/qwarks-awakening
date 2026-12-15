@@ -24,6 +24,8 @@ the first start. Choose "More info", then "Run anyway".
 
 Some antivirus programs flag new programs that have no signature. Compare the file with
 `SHA256SUMS` on the release page. If it matches, restore the file or allow it.
+From 0.4.3 on, each downloaded file also has a signed build record: with the GitHub CLI,
+`gh attestation verify FILE -R undecuple/qwarks-awakening` checks that this project's release workflow built it.
 
 ### Windows game test coverage
 

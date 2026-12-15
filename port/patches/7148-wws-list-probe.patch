@@ -1,0 +1,380 @@
+R&C patch 7148 (2026-12-09): WWS job-list probe, RC_WWS_PROBE=<report seconds>[,<sample ms>] (diagnostic, default
+off; no behaviour change when unset).
+
+Why: RC1's frame rate in a level is bound by the main thread spinning in func_00542850 (the RE notes s.28: 92-96 %
+of main-thread samples, 13-27 fps desktop, 6 flips/s on a second test machine). The open question for the planned newgame-sample /
+newgame-linger run is whether the list's jobs sit on SPUs (held), wait for an SPU (SPURS dispatch / wake latency) or
+wait on a dependency. The counters it waits on are now named (the RE notes s.42), so the split can be read from guest
+memory. "held" is not pure SPU compute (see below); the probe does not split it further.
+
+What the wait object is (read, RC1 lift and pdg output, host only through tools/sandbox.sh; RC1 0x01161800 object):
+- obj 0x015E2020 = 0x01161800 + 0x480820 is a WWS JobList: func_00542AA4(obj, 0x01161880, 0x80000, "WwsLightTfrag")
+  from func_0053A320; func_0053FE3C stores the header EA 0x01161880 at obj+0 and copies the name to obj+0x10 (so
+  AddWorkloadWA's attr+0x2C nameInstance = 0x015E2030 = obj+0x10); func_00541180 makes obj+0x20 the list descriptor
+  (entries 0x01161900, size 0x7FF80 >> 3, write index obj+0x28: the wait target u16 at obj+0x2A is the number of
+  entries pushed); func_0053FCE8(obj, 3, ..) sets list 3 (header +0x3C entries EA, +0x2C size - 1); header +8 = 3.
+- the seven u16 at header + 0x40 + 3*16 + 2..0xF are record[1] = the grab cursor and record[2..7] = per-SPU "lowest
+  job index still held", 0xFFFF = none (PPU reset func_0053F250 writes [2..7] = 0xFFFF, [0..1] = 0). They are written
+  by the policy module (PM 0x006D2D80) with GETLLAR/PUTLLC on the header line: AllocateJob LS 0x23C8..0x2554 reads
+  entry[cursor] and acts by its type (be u16 at entry bytes 2..3; LS 0x2480): 0 = nothing (returns, LS 0x252C);
+  1 = a job: [1] + 1 and [2 + spuNum] = min([2 + spuNum], cursor), taken; 3 = control: [1] + 1, next entry; 4 =
+  control: [1] + 1, header +8 (the list in use) = entry bytes 4..7 and header +0xC - 1 (LS 0x2538), next entry;
+  any other type = a dependency (LS 0x24E0): GET 16 bytes at EA & ~15 (EA = entry bytes 4..7) and test the be u16 at
+  the EA itself (rotqby by EA + 14 = EA - 2 to the preferred halfword): nonzero = blocked, returns 0 and takes
+  nothing (LS 0x252C); zero = [1] + 1, next entry. Every step also sets [0] = max([0], cursor + 1). The release loop
+  (LS 0x345C..0x34E8, after a job ends) rewrites [2 + spuNum] as the lowest index of the jobs of this list the SPU
+  still has in its three LS job buffers (LS 0x1460 + 0/0x20/0x40), 0xFFFF when none. So a slot is held from the take
+  until that rescan: prefetched-not-started, running, finished-not-released and host-thread starvation all count. spuNum = PM LS 0x1330 = kernel LS 0x1C8 (func 0x3640 at PM entry 0x2BA0); the runtime
+  gives 0..5 (spurs_policy.c spu_num < 6). So the "seven counters" are 1 cursor + 6 SPU slots, not seven workers.
+- the jobs on the list: four job modules registered by func_0053BE60 as descriptors 0x1161780/88/90/98:
+  JobLightTfrag (EA 0x95A180, 0x1690 bytes; lifted jobmod_d7e104e4f409_e1368), JobLightTie (0x95B880, 0x1E10;
+  jobmod_1e418ea71e52_e1A58), JobSkinLightMoby (0x957080, 0x3090; jobmod_8e652d4dae31_e2D48), JobLightShrubs
+  (0x955900, 0x1710; jobmod_24a6b4a806a9_e1390) (names: strings at 0x6A8D88/98/A8/C0; image match by entry offset in
+  data/titles/collection_rc1_spu_jobs.json). Queued per frame by func_0053A65C / 0053AA3C / 0053B2E4 / 0053AEFC into
+  the double buffer at obj+0x38, pushed by func_0053BB7C (callers func_0008A614, func_00090188, func_00090724), which first waits for the previous
+  list (func_00542850), then ReadyCountStore; the second wait is func_0053BAB4 via 0x0052BFFC (rank-4 watchdog chain).
+  func_0053B820 puts NV406E semaphore acquires on labels 0x40-0x48 (TfragWait / TieWait / ShrubWait / MobyWait) into
+  the RSX stream; the PPU clears those labels after the list wait (func_0053BAE8 / 0053BB7C), so the RSX front end
+  waits on the same jobs through the PPU (guess: part of rank 1's RSX stall).
+Change:
+- runtime/diag/wws_list_probe.h: the header layout above, AllocateJob's entry rule (wws_entry_kind), a pure sampler
+  (wws_probe_sample: held = an SPU slot is held; else by entry[cursor]: wait = a job, blocked = a dependency with a
+  nonzero u16, ctl = control or a satisfied dependency, idle = empty; busy SPUs; queued = type-1 jobs takeable from the
+  cursor, scan up to 64 entries; the instance's readyCount and current contention bytes) and the report format. Host test port/rc/tests/run_wws_list_probe_test.sh.
+- runtime/diag/wws_list_probe.c: RC_WWS_PROBE=<s>[,<ms>] (unset/0: off, nothing registered, no thread). One host
+  thread samples every registered header every <ms> (default 1) and prints per workload every <s> seconds:
+  "[wws-probe] t=.. spurs=.. wid=.. <name> hdr=.. list3 n=.. idle=..% held=..% wait=..% blocked=..% ctl=..%
+  busy=.. queued=../max .. ready=.. cont=.. cur=.. min=..". Reads guest memory only.
+- libs/spurs/cellSpurs.c: cellSpursAddWorkloadWithAttribute registers each workload whose name class is "Wws_Job"
+  (spurs EA, wid read back from the guest out-parameter, data = header EA, instance name) after a CELL_OK add.
+ASSUMPTION: record[0] is not part of the wait (the PPU test reads [1..7]); header layout shared by every Wws_Job
+workload of the Collection's PM (BrBDblBufWrkld wid 2 is registered too; its lists are read with the same rule).
+ENHANCEMENT: none (diagnostic only).
+Sources: the RC1 PPU lift (ppu_recomp_049/062/063), the lifted policy module pm_6d2d80, the decompiler output
+(oracle), the stdout of an RC1 newgame run of 2026-11-27, l.218-236 (measured).
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -23,6 +23,7 @@
+ #include "../../runtime/platform/ps3_evcv.h"   /* KZ3 patch 1148 */
+ #include "../../runtime/ppu/ppu_context.h"  /* g_active_ctx: 9th argument on the guest stack */
+ #include "../../runtime/spu/spu_host_stack.h"
++#include "../../runtime/diag/wws_list_probe.h"   /* R&C patch 7148 */
+ #include <stdio.h>
+ #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
+ #include <string.h>
+@@ -2153,10 +2154,16 @@
+     }
+ 
+     /* Forward the BE-decoded values (priority as guest EA of the 8-byte table). */
+-    return cellSpursAddWorkload(spurs, wid, (const void*)(uintptr_t)pm_ea,
++    const s32 rc = cellSpursAddWorkload(spurs, wid, (const void*)(uintptr_t)pm_ea,
+                                pm_sz, data,
+                                (const u8*)(uintptr_t)(attr_ea + WKATTR_PRIORITY),
+                                minc, maxc);
++    /* R&C patch 7148 (RC_WWS_PROBE, default off): a WWS job-manager workload's data is its job-list header line
++     * (runtime/diag/wws_list_probe.h); the probe samples what the list is doing. */
++    if (rc == CELL_OK && nmcls && !strcmp((const char*)(vm_base + nmcls), "Wws_Job"))
++        wws_probe_register((u32)(uintptr_t)spurs, vm_read32((u32)(uintptr_t)wid), (u32)data,
++                           nmins ? (const char*)(vm_base + nmins) : "-");
++    return rc;
+ }
+ 
+ /* cellSpursGetWorkloadFlag(spurs, CellSpursWorkloadFlag** flag): the flag the
+--- /dev/null
++++ b/runtime/diag/wws_list_probe.c
+@@ -0,0 +1,107 @@
++/* R&C patch 7148: the WWS job-list probe's sampler (RC_WWS_PROBE=<report seconds>[,<sample ms>]; the rule and the
++ * header layout are in wws_list_probe.h). cellSpursAddWorkloadWithAttribute registers every "Wws_Job" workload; one
++ * host thread samples each registered header every <sample ms> (default 1) and prints one [wws-probe] line per
++ * workload every <report seconds>. It only reads guest memory. Off (no thread, no registration kept) unless the
++ * variable is set to a number > 0. */
++#include "wws_list_probe.h"
++#include <stdlib.h>
++#ifdef _WIN32
++#  include <windows.h>
++#else
++#  include <pthread.h>
++#  include <time.h>
++#endif
++
++extern uint8_t* vm_base;
++
++enum { WWS_PROBE_MAX = 16 };
++/* Guest EAs a header may have: main memory below the 0xE0000000 mark (main.cpp's vm size). */
++static const uint32_t k_wws_mem = 0xE0000000u;
++
++static struct { uint32_t spurs, wid, hdr; char name[32]; wws_probe_acc acc; } s_wl[WWS_PROBE_MAX];
++static volatile long s_nwl;
++static unsigned s_report_ms, s_sample_ms;
++
++static double wws_now_s(void)
++{
++#ifdef _WIN32
++    return (double)GetTickCount64() / 1000.0;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
++#endif
++}
++
++static void wws_sleep_ms(unsigned ms)
++{
++#ifdef _WIN32
++    Sleep(ms);
++#else
++    struct timespec ts = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };
++    nanosleep(&ts, NULL);
++#endif
++}
++
++static void wws_probe_loop(void)
++{
++    const double t0 = wws_now_s();
++    double next = t0 + s_report_ms / 1000.0;
++    for (;;) {
++        const long n = __atomic_load_n(&s_nwl, __ATOMIC_ACQUIRE);
++        for (long i = 0; i < n; i++)
++            wws_probe_sample(vm_base, k_wws_mem, s_wl[i].hdr, s_wl[i].spurs, s_wl[i].wid, &s_wl[i].acc);
++        const double now = wws_now_s();
++        if (now >= next) {
++            for (long i = 0; i < n; i++) {
++                char line[256];
++                wws_probe_format(&s_wl[i].acc, line, sizeof line);
++                fprintf(stderr, "[wws-probe] t=%.1fs spurs=0x%08X wid=%u %s hdr=0x%08X %s\n", now - t0, s_wl[i].spurs,
++                        s_wl[i].wid, s_wl[i].name, s_wl[i].hdr, line);
++                memset(&s_wl[i].acc, 0, sizeof s_wl[i].acc);
++            }
++            fflush(stderr);
++            next = now + s_report_ms / 1000.0;
++        }
++        wws_sleep_ms(s_sample_ms);
++    }
++}
++
++#ifdef _WIN32
++static DWORD WINAPI wws_probe_thread(LPVOID p) { (void)p; wws_probe_loop(); return 0; }
++#else
++static void* wws_probe_thread(void* p) { (void)p; wws_probe_loop(); return NULL; }
++#endif
++
++void wws_probe_register(uint32_t spurs_ea, uint32_t wid, uint32_t hdr, const char* name)
++{
++    static int s_on = -1;
++    if (s_on < 0) {
++        const char* e = getenv("RC_WWS_PROBE");
++        char* q = NULL;
++        const double secs = e ? strtod(e, &q) : 0.0;
++        s_on = secs > 0.0;
++        s_report_ms = (unsigned)(secs * 1000.0 + 0.5);
++        s_sample_ms = (q && *q == ',') ? (unsigned)strtoul(q + 1, NULL, 10) : 1u;
++        if (!s_sample_ms) s_sample_ms = 1;
++        if (s_on) fprintf(stderr, "[wws-probe] on: report every %u ms, sample every %u ms\n", s_report_ms, s_sample_ms);
++    }
++    if (!s_on) return;
++    const long i = __atomic_load_n(&s_nwl, __ATOMIC_ACQUIRE);
++    if (i >= WWS_PROBE_MAX) return;
++    s_wl[i].spurs = spurs_ea;
++    s_wl[i].wid = wid;
++    s_wl[i].hdr = hdr;
++    snprintf(s_wl[i].name, sizeof s_wl[i].name, "%s", name ? name : "-");
++    memset(&s_wl[i].acc, 0, sizeof s_wl[i].acc);
++    __atomic_store_n(&s_nwl, i + 1, __ATOMIC_RELEASE);
++    fprintf(stderr, "[wws-probe] watch spurs=0x%08X wid=%u %s hdr=0x%08X\n", spurs_ea, wid, s_wl[i].name, hdr);
++    if (i == 0) {
++#ifdef _WIN32
++        CreateThread(NULL, 1u << 16, wws_probe_thread, NULL, 0, NULL);
++#else
++        pthread_t th;
++        if (pthread_create(&th, NULL, wws_probe_thread, NULL) == 0) pthread_detach(th);
++#endif
++    }
++}
+--- /dev/null
++++ b/runtime/diag/wws_list_probe.h
+@@ -0,0 +1,185 @@
++/* R&C patch 7148 (diagnostic, opt-in: RC_WWS_PROBE=<report seconds>[,<sample ms>], unset/0 = off).
++ *
++ * What a WWS job list is doing while the PPU waits for it. Every "Wws_Job" SPURS workload's `data` argument is its
++ * job-list header line (128 bytes, the policy module GETLLARs/PUTLLCs it). Layout, read in RC1's lifted policy module
++ * (PM 0x006D2D80, AllocateJob LS 0x23C8..0x2554, release LS 0x345C..0x34E8) and in RC1's PPU job-list code
++ * (func_0053FE3C init, func_0053FCE8 list setup, func_00540A9C push, func_0053F3B8 wait test); the same addresses as
++ * KZ3's PM (cellSpurs.c, KZ3 patch 1076 notes):
++ *   +0x08            be u32 t: the list in use (RC1's WwsLightTfrag: 3)
++ *   +0x20 + 4*t      be u32 number of 8-byte entries - 1 (the list size)
++ *   +0x30 + 4*t      be u32 EA of the entries
++ *   +0x40 + 16*t     record of eight be u16:
++ *                      [0]     not read by the wait; AllocateJob writes max([0], cursor + 1) on every entry it steps over
++ *                      [1]     grab cursor: the next entry AllocateJob looks at (+1 per entry it steps over)
++ *                      [2 + n] SPU n's held slot: the lowest job index SPU n still has in one of its three LS job
++ *                              buffers, 0xFFFF = none; n is the SPURS spuNum (kernel LS 0x1C8, copied to PM LS 0x1330),
++ *                              0..5
++ *   entry e: 8 bytes at EA + 8*e; be u16 at bytes 2..3 = type, be u32 at bytes 4..7 = an EA (the PPU zeroes the
++ *   entries with dcbz when it resets the list). AllocateJob (LS 0x2480) by type:
++ *     0        nothing to take: returns, cursor unchanged (LS 0x252C);
++ *     1        a job: cursor + 1 and [2 + spuNum] = min([2 + spuNum], cursor); the SPU takes it (falls through to 0x24B8);
++ *     3        control: cursor + 1 only, then the next entry (LS 0x24B8 loops to 0x23DC);
++ *     4        control: cursor + 1, header +0x08 = entry bytes 4..7 (switches the list in use), header +0x0C - 1
++ *              (LS 0x2538), then the next entry;
++ *     other    a dependency (LS 0x24E0): GETs the 16 bytes at EA & ~15 and tests the be u16 AT the EA (rotqby by
++ *              EA + 14 = EA - 2 puts that halfword in the preferred slot); nonzero = blocked: returns 0, cursor
++ *              unchanged (LS 0x252C); zero = satisfied: cursor + 1, then the next entry.
++ *   The held slot is rewritten only by the release loop (LS 0x345C..0x34E8, after a job ends), which rescans the three
++ *   LS job buffers (LS 0x1460 + 0/0x20/0x40). So a slot is "held" from the take until that rescan: it covers a job
++ *   that is prefetched and not started, running, finished and not yet released, and any time the SPU's host thread
++ *   is not scheduled. It is not pure SPU compute.
++ * The PPU's "list finished up to N" test (RC1 func_0053F3B8, its main-thread spin func_00542850) is
++ * min(record[1..7]) >= N: every entry below N stepped over and no job below N still held. wws_rec_min is that minimum.
++ *
++ * Each sample puts list t in one state (first match):
++ *   held     at least one SPU holds a job of the list (busy = how many);
++ *   wait     entry[cursor] is a job (type 1) and no SPU holds one: work an SPU could take now and none has
++ *            (SPURS dispatch / wake latency, or the kernel busy with another workload);
++ *   blocked  entry[cursor] is a dependency whose u16 is nonzero: AllocateJob refuses it until it clears;
++ *   ctl      entry[cursor] is a control entry (3, 4) or a satisfied dependency: the next AllocateJob steps over it;
++ *   idle     entry[cursor] is empty (type 0) or the cursor is past the list.
++ * queued = the jobs (type 1) an SPU could take from the cursor on: the scan steps over 3 and satisfied dependencies,
++ * stops at an empty entry, a blocked dependency, a list switch (4), the list end or WWS_QUEUE_SCAN entries.
++ * The report line per workload and window: the five shares, mean busy SPUs in held samples, mean and max queued, the
++ * workload's readyCount (instance byte +wid) and current contention (+0x20+wid) means, and the record's last cursor
++ * and minimum. A run where the PPU spins on the list (PS3_SAMPLE_MAIN in func_00542850) reads: held high = the jobs
++ * hold SPUs (compute, prefetch, release lag or host starvation, not split here); wait high = ready jobs no SPU takes;
++ * blocked high = the list waits on a dependency.
++ * ASSUMPTION: record[0] has no meaning for the wait (the PM test reads [1..7]). */
++#ifndef WWS_LIST_PROBE_H
++#define WWS_LIST_PROBE_H
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++enum { WWS_IDLE = 0, WWS_HELD = 1, WWS_WAIT = 2, WWS_BLOCKED = 3, WWS_CTL = 4, WWS_NSTATE = 5 };
++/* What AllocateJob does with one entry. */
++enum { WWS_E_EMPTY = 0, WWS_E_JOB = 1, WWS_E_CTL = 2, WWS_E_SWITCH = 3, WWS_E_BLOCKED = 4, WWS_E_PASS = 5 };
++enum { WWS_QUEUE_SCAN = 64 };
++
++static inline unsigned wws_be16(const uint8_t* p) { return (unsigned)p[0] << 8 | p[1]; }
++static inline uint32_t wws_be32(const uint8_t* p)
++{
++    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++}
++
++/* SPUs that hold a job of this list: record[2..7] != 0xFFFF. */
++static inline unsigned wws_rec_busy(const uint8_t rec[16])
++{
++    unsigned n = 0;
++    for (unsigned k = 2; k < 8; k++) n += wws_be16(rec + 2 * k) != 0xFFFFu;
++    return n;
++}
++
++/* The minimum the PPU's wait compares against its target: record[1..7]. */
++static inline unsigned wws_rec_min(const uint8_t rec[16])
++{
++    unsigned m = wws_be16(rec + 2);
++    for (unsigned k = 2; k < 8; k++) { const unsigned v = wws_be16(rec + 2 * k); if (v < m) m = v; }
++    return m;
++}
++
++/* AllocateJob's rule for the 8-byte entry at `ent` (LS 0x2480 / 0x24E0). A dependency's counter is the be u16 at its
++ * EA; one outside guest memory counts as blocked (the probe cannot read it). */
++static inline int wws_entry_kind(const uint8_t* mem, uint32_t mem_size, const uint8_t* ent)
++{
++    const unsigned type = wws_be16(ent + 2);
++    if (type == 0) return WWS_E_EMPTY;
++    if (type == 1) return WWS_E_JOB;
++    if (type == 3) return WWS_E_CTL;
++    if (type == 4) return WWS_E_SWITCH;
++    const uint32_t ea = wws_be32(ent + 4);
++    if (ea > mem_size - 2u) return WWS_E_BLOCKED;
++    return wws_be16(mem + ea) ? WWS_E_BLOCKED : WWS_E_PASS;
++}
++
++/* Jobs an SPU could take from the cursor on (see the header comment), never past the list's last entry (index
++ * `last`), at most `max` entries scanned. `entries` points at entry 0 of the list. */
++static inline unsigned wws_list_queued(const uint8_t* mem, uint32_t mem_size, const uint8_t* entries, unsigned cursor,
++                                       unsigned last, unsigned max)
++{
++    unsigned n = 0, scanned = 0;
++    for (unsigned e = cursor; e <= last && scanned < max; e++, scanned++) {
++        const int k = wws_entry_kind(mem, mem_size, entries + 8u * e);
++        if (k == WWS_E_JOB) n++;
++        else if (k != WWS_E_CTL && k != WWS_E_PASS) break;
++    }
++    return n;
++}
++
++/* The state from the busy SPUs and the kind of entry[cursor] (-1: the cursor is past the list). */
++static inline int wws_list_state(unsigned busy, int kind)
++{
++    if (busy) return WWS_HELD;
++    switch (kind) {
++    case WWS_E_JOB: return WWS_WAIT;
++    case WWS_E_BLOCKED: return WWS_BLOCKED;
++    case WWS_E_CTL: case WWS_E_SWITCH: case WWS_E_PASS: return WWS_CTL;
++    default: return WWS_IDLE;
++    }
++}
++
++typedef struct {
++    uint64_t n, st[WWS_NSTATE];
++    uint64_t busy_sum;      /* over held samples */
++    uint64_t queued_sum;    /* over all samples */
++    uint64_t ready_sum, cont_sum;
++    unsigned queued_max, last_cursor, last_min, t;
++} wws_probe_acc;
++
++/* One sample of the list a header names. `mem` is guest memory (vm_base), hdr the header EA (128-aligned),
++ * spurs_ea/wid name the instance bytes (spurs_ea 0: not read). Returns the state, or -1 when the header does not
++ * describe a list (no entries EA, or EA out of range). */
++static inline int wws_probe_sample(const uint8_t* mem, uint32_t mem_size, uint32_t hdr, uint32_t spurs_ea,
++                                   uint32_t wid, wws_probe_acc* a)
++{
++    if (!hdr || (hdr & 127u) || hdr > mem_size - 128u) return -1;
++    uint8_t H[128];
++    memcpy(H, mem + hdr, sizeof H);
++    const unsigned t = wws_be32(H + 8) & 3u;
++    const uint32_t last = wws_be32(H + 0x20 + 4 * t), base = wws_be32(H + 0x30 + 4 * t);
++    if (!base || base >= mem_size || last >= (mem_size - base) / 8u) return -1;
++    const uint8_t* rec = H + 0x40 + 16 * t;
++    const unsigned cursor = wws_be16(rec + 2), busy = wws_rec_busy(rec);
++    const int kind = cursor <= last ? wws_entry_kind(mem, mem_size, mem + base + 8u * cursor) : -1;
++    const unsigned queued = cursor <= last ? wws_list_queued(mem, mem_size, mem + base, cursor, last, WWS_QUEUE_SCAN) : 0;
++    const int s = wws_list_state(busy, kind);
++    a->n++;
++    a->st[s]++;
++    if (s == WWS_HELD) a->busy_sum += busy;
++    a->queued_sum += queued;
++    if (queued > a->queued_max) a->queued_max = queued;
++    if (spurs_ea && wid < 16 && spurs_ea <= mem_size - 0x30u) {
++        a->ready_sum += mem[spurs_ea + wid];
++        a->cont_sum += mem[spurs_ea + 0x20 + wid];
++    }
++    a->last_cursor = cursor;
++    a->last_min = wws_rec_min(rec);
++    a->t = t;
++    return s;
++}
++
++/* "listT n=.. idle=..% held=..% wait=..% blocked=..% ctl=..% busy=.. queued=../max .. ready=.. cont=.. cur=.. min=..". */
++static inline int wws_probe_format(const wws_probe_acc* a, char* out, size_t cap)
++{
++    if (!a->n) return snprintf(out, cap, "n=0");
++    const double n = (double)a->n;
++    return snprintf(out, cap,
++                    "list%u n=%llu idle=%.1f%% held=%.1f%% wait=%.1f%% blocked=%.1f%% ctl=%.1f%% busy=%.2f "
++                    "queued=%.2f/max %u ready=%.2f cont=%.2f cur=%u min=%u",
++                    a->t, (unsigned long long)a->n, 100.0 * a->st[WWS_IDLE] / n, 100.0 * a->st[WWS_HELD] / n,
++                    100.0 * a->st[WWS_WAIT] / n, 100.0 * a->st[WWS_BLOCKED] / n, 100.0 * a->st[WWS_CTL] / n,
++                    a->st[WWS_HELD] ? (double)a->busy_sum / a->st[WWS_HELD] : 0.0, a->queued_sum / n, a->queued_max,
++                    a->ready_sum / n, a->cont_sum / n, a->last_cursor, a->last_min);
++}
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* wws_list_probe.c: remember a Wws_Job workload (no-op unless RC_WWS_PROBE is set); the first call starts the
++ * sampler thread. */
++void wws_probe_register(uint32_t spurs_ea, uint32_t wid, uint32_t hdr, const char* name);
++#ifdef __cplusplus
++}
++#endif
++#endif

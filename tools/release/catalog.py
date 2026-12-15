@@ -7,9 +7,9 @@ owner) but is written fresh: it prefers the Joliet tree (the primary tree's name
 multi-extent files, and reads files in place.
 
     catalog.py scan [DIR...] [--library FILE] [--json] [--depth N] [--rpcs3 FOLDER]... [--find-rpcs3]
-
 With --library the file is read for build records (built games) and rewritten atomically with the new scan.
-
+Shared use: supply data/titles/catalog.json with game entries, title IDs, required versions and known EBOOT hashes.
+Call scan with that catalogue (load(path) for a custom location), search folders and optional RPCS3 folders or find=True.
     catalog.py override --library FILE --game ID --slot disc|update|eboot|saves PATH
     catalog.py clear-override --library FILE --game ID --slot SLOT
     catalog.py set-location --library FILE KEY [VALUE] [--add|--remove|--reset]
@@ -227,11 +227,11 @@ def _pick(sfo):
     return {k: sfo.get(k) for k in SFO_KEYS}
 
 
-def sfo_from_folder(path):
+def sfo_from_folder(path, allowed=None):
     """A disc folder (PS3_GAME/PARAM.SFO), a PS3_GAME folder or a PSN folder (PARAM.SFO) -> (kind, sfo dict, root)
     or None. kind is 'disc' or 'psn'."""
     for rel, kind in ((("PS3_GAME", "PARAM.SFO"), "disc"), (("PARAM.SFO",), "psn")):
-        p = _ci_path(path, rel)
+        p = _ci_path(path, rel, allowed)
         if p and os.path.isfile(p):
             try:
                 with open(p, "rb") as f:
@@ -241,14 +241,26 @@ def sfo_from_folder(path):
     return None
 
 
-def folder_gap(root):
+def folder_kind(kind, path, sfo):
+    """The kind of a folder that holds PARAM.SFO itself (sfo_from_folder's 'psn'): a disc game (CATEGORY "DG") is the
+    disc's PS3_GAME folder whatever the folder is called (players copy or rename it: "BCUS98127", "Ratchet ToD", ...),
+    and so is a folder named PS3_GAME. An update ("GD") or an installed game ("HG") keeps 'psn'. The port reads such a
+    folder as the disc: PS3_VFS_ROOT names it, the runtime's sys_fs/cellFs PS3_GAME fallback drops the missing
+    PS3_GAME level and main.cpp reads its own PARAM.SFO."""
+    if kind == "psn" and (os.path.basename(path.rstrip("/\\")).upper() == "PS3_GAME" or sfo.get("CATEGORY") == "DG"):
+        return "disc"
+    return kind
+
+
+def folder_gap(root, allowed=None):
     """What a game or update folder lacks to be usable -> text or None. A folder holding only PARAM.SFO (a copy that
     stopped early, or only the metadata) must not pass: the game's files are USRDIR/EBOOT.BIN and what sits beside it.
     ASSUMPTION: every installed game and update folder carries USRDIR/EBOOT.BIN (RPCS3 installs and discs do)."""
-    usr = _ci_path(root, ("USRDIR",))
+    usr = _ci_path(root, ("USRDIR",), allowed)
     if not usr or not os.path.isdir(usr):
         return "USRDIR"
-    if not (_ci_path(usr, ("EBOOT.BIN",)) and os.path.isfile(_ci_path(usr, ("EBOOT.BIN",)))):
+    eboot = _ci_path(usr, ("EBOOT.BIN",), allowed)
+    if not eboot or not os.path.isfile(eboot):
         return "USRDIR/EBOOT.BIN"
     return None
 
@@ -258,7 +270,7 @@ def game_folder_problem(it):
     gap = it.get("gap")
     if not gap:
         return None
-    where = "its PS3_GAME folder" if it.get("kind") == "disc" else "the folder"
+    where = "its PS3_GAME folder" if it.get("kind") == "disc" and not it.get("flat") else "the folder"
     return (f"The game folder is incomplete: {gap} is missing from {where}. Copy the whole game folder "
             "(not only PARAM.SFO).")
 
@@ -282,8 +294,10 @@ def update_problem(path):
     return None
 
 
-def _ci_path(base, parts):
+def _ci_path(base, parts, allowed=None):
     cur = base
+    if allowed and not allowed(cur):
+        return None
     for part in parts:
         try:
             names = os.listdir(cur)
@@ -293,6 +307,8 @@ def _ci_path(base, parts):
         if hit is None:
             return None
         cur = os.path.join(cur, hit)
+        if allowed and not allowed(cur):
+            return None
     return cur
 
 
@@ -442,18 +458,33 @@ class Iso:
 def sfo_from_iso(path):
     """-> sfo dict (and .encrypted flag via the second value) or None when the image has no PARAM.SFO.
     Returns (sfo or None, encrypted)."""
+    sfo, enc, _why = iso_sfo_why(path)
+    return sfo, enc
+
+
+def iso_sfo_why(path):
+    """sfo_from_iso with the reason -> (sfo or None, encrypted, None or the player's words for why the image could not
+    be read: the scan names every .iso it skips instead of leaving it out silently)."""
     try:
         with Iso(path) as iso:
             data = iso.read("PS3_GAME/PARAM.SFO")
             enc = iso.encrypted
-    except (IsoError, OSError):
-        return None, False
+    except OSError:
+        return None, False, "the file cannot be opened (check that it is still there and that you may read it)"
+    except IsoError as e:
+        return None, False, f"it is not a readable disc image ({e}; the copy may be incomplete or damaged)"
     if data is None:
-        return None, enc
+        return None, enc, "it holds no PS3_GAME/PARAM.SFO, so it is not a PS3 game disc image"
     try:
-        return _pick(read_param_sfo(data)), enc
+        return _pick(read_param_sfo(data)), enc, None
     except ValueError:
-        return None, enc
+        return None, enc, ("its PARAM.SFO cannot be read: the image is still encrypted; use a decrypted disc image or "
+                           "the disc as a folder" if enc else "its PARAM.SFO is damaged")
+
+
+def iso_skip_line(path, why):
+    """One line of the scan's `scan_problems` (library.json; the launcher shows them on the Library page)."""
+    return f"Skipped {path}: {why}."
 
 
 # ------------------------------------------------------------------------------------------------ PKG
@@ -619,6 +650,7 @@ def check_eboot(entry, path, known=(), title_id=None, sha=None):
         return None
     known = list(known) or [(entry, r) for r in entry.get("eboots", [])]
     title = entry["title"]
+    src, prog = make_target(entry)      # EBOOT.BIN / EBOOT.elf; RC1.ppu.self / RC1.ppu.elf on the Collection
 
     def res(level, tag, msg, **kw):
         d = {"level": level, "tag": tag, "message": msg}
@@ -637,19 +669,19 @@ def check_eboot(entry, path, known=(), title_id=None, sha=None):
         if mine:
             r = mine[0][1]
             return res("fail", "Encrypted", f"This is the encrypted {r.get('file') or 'EBOOT.BIN'} from {title} "
-                       f"({_where(r)}). The port needs the decrypted EBOOT.elf made from it; {DOCS_HINT}",
+                       f"({_where(r)}). The port needs the decrypted {prog} made from it; {DOCS_HINT}",
                        sha256=sha, size=size, match={"game": entry["id"], **_brief(r)})
         if hit:
             g, r = hit[0]
             return res("fail", "Other game", f"This is the encrypted {r.get('file') or 'EBOOT.BIN'} from {g['title']} "
-                       f"({_where(r)}), not from {title}. Choose the decrypted EBOOT.elf made from your own copy of "
+                       f"({_where(r)}), not from {title}. Choose the decrypted {prog} made from your own copy of "
                        f"{title}.", sha256=sha, size=size, match={"game": g["id"], **_brief(r)})
-        return res("fail", "Encrypted", "This file is still encrypted. The port needs the decrypted EBOOT.elf made "
+        return res("fail", "Encrypted", f"This file is still encrypted. The port needs the decrypted {prog} made "
                    f"from your own copy of {title}; {DOCS_HINT}", sha256=sha, size=size)
     if not (len(head) == 20 and head[:4] == b"\x7fELF" and head[4] == 2 and head[5] == 2
             and struct.unpack_from(">H", head, 18)[0] == 21):
         return res("fail", "Not a game program", "This file is not a PS3 game program. Choose the decrypted "
-                   f"EBOOT.elf made from your own copy of {title}.", sha256=sha, size=size)
+                   f"{prog} made from your own copy of {title}.", sha256=sha, size=size)
     how = "sha256"
     hit = [(g, r) for g, r in known if _lc(r, "sha256") == sha]
     seg = None
@@ -663,14 +695,14 @@ def check_eboot(entry, path, known=(), title_id=None, sha=None):
     if not hit:
         ids = set(_flat_ids(entry))
         mine = f" Your game files are {title_id}." if title_id and title_id in ids else ""
-        return res("warn", "Unknown build", "Unknown build, may still work. This EBOOT.elf matches none of the builds "
-                   f"the port knows.{mine} If the build or the game fails, make EBOOT.elf again from your own copy.",
+        return res("warn", "Unknown build", f"Unknown build, may still work. This {prog} matches none of the builds "
+                   f"the port knows.{mine} If the build or the game fails, make {prog} again from your own copy.",
                    **kw)
     mine = [(g, r) for g, r in hit if g["id"] == entry["id"]]
     if not mine:
         g, r = hit[0]
         want = next((x.get("file") for x in entry.get("eboots", []) if x.get("file")), "EBOOT.BIN")
-        return res("fail", "Other game", f"This EBOOT.elf is from {g['title']} ({_where(r)}). {title} needs the one "
+        return res("fail", "Other game", f"This {prog} is from {g['title']} ({_where(r)}). {title} needs the one "
                    f"made from its own {want}.", match={"game": g["id"], **_brief(r)}, **kw)
     # several records can share a file only in theory; prefer the player's title ID, then the newest version
     mine.sort(key=lambda gr: (gr[1].get("title_id") == title_id, _vkey(gr[1].get("app_ver") or "")), reverse=True)
@@ -680,7 +712,7 @@ def check_eboot(entry, path, known=(), title_id=None, sha=None):
         sup = [x for x in entry.get("eboots", []) if x.get("status") == "tested" and x.get("media") == r.get("media")
                and x.get("app_ver") == r.get("app_ver")]
         ok = ", ".join(sorted({x["title_id"] for x in sup})) or "another version"
-        return res("fail", "Not supported yet", f"This EBOOT.elf is {title}, {_where(r)}: a different program from "
+        return res("fail", "Not supported yet", f"This {prog} is {title}, {_where(r)}: a different program from "
                    f"the one the port is built from ({ok}), so the port cannot use it yet.", **kw)
     # the version rule reads the record that matched (the player's title ID first, above): a disc program never
     # has the update; an update record, a PSN game with the update installed over it ('digital-patched') or a PSN game
@@ -689,11 +721,11 @@ def check_eboot(entry, path, known=(), title_id=None, sha=None):
     need = (entry.get("update") or {}).get("version")
     if need and (r.get("media") not in DIGITAL_MEDIA + ("update",) or _vkey(r.get("app_ver") or "") < _vkey(need)):
         frm = "the disc" if r.get("media") == "disc" else _where(r) if r.get("media") == "update" else "the PSN game"
-        return res("fail", "Wrong version", f"This EBOOT.elf comes from {frm}; {title} needs the one from update "
-                   f"{need}. Choose the EBOOT.elf made from that update's EBOOT.BIN.", **kw)
+        return res("fail", "Wrong version", f"This {prog} comes from {frm}; {title} needs the one from update "
+                   f"{need}. Choose the {prog} made from that update's {src}.", **kw)
     if title_id and r.get("title_id") and r["title_id"] != title_id:
-        return res("warn", "Other region", f"This EBOOT.elf is the {r.get('region') or '?'} build ({r['title_id']}) "
-                   f"and your game files are {title_id}. It may still work; if it does not, use the EBOOT.elf made "
+        return res("warn", "Other region", f"This {prog} is the {r.get('region') or '?'} build ({r['title_id']}) "
+                   f"and your game files are {title_id}. It may still work; if it does not, use the {prog} made "
                    "from the same copy as your game files.", **kw)
     msg = f"Known build: {title}, {_where(r)}."
     if how == "segments":
@@ -759,10 +791,11 @@ def _item_from_folder(path, source=None):
     if not r:
         return None
     kind, sfo, sfo_path = r
-    if kind == "psn" and os.path.basename(path.rstrip("/\\")).upper() == "PS3_GAME":
-        kind = "disc"                   # the player picked the PS3_GAME folder itself
+    kind = folder_kind(kind, path, sfo)
     it = {"kind": kind, "path": path, "title_id": sfo.get("TITLE_ID"), "version": sfo.get("APP_VER"),
           "sfo": sfo, "category": sfo.get("CATEGORY")}
+    if kind == "disc" and os.path.dirname(sfo_path) == path.rstrip("/\\"):
+        it["flat"] = True               # PS3_GAME's contents (PARAM.SFO, USRDIR) directly in the chosen folder
     base = os.path.dirname(sfo_path)
     it["gap"] = folder_gap(base)
     for key, nm in (("icon", "ICON0.PNG"), ("background", "PIC1.PNG")):
@@ -773,9 +806,10 @@ def _item_from_folder(path, source=None):
     return it
 
 
-def discover(paths, depth=DEFAULT_DEPTH, excluded=()):
+def discover(paths, depth=DEFAULT_DEPTH, excluded=(), problems=None):
     """Recognise items below the given folders. Item: {kind, path, title_id, version, ...}.
-    kinds: disc, iso, psn, update_pkg, game_pkg, update_folder, eboot."""
+    kinds: disc, iso, psn, update_pkg, game_pkg, update_folder, eboot. `problems` (a list) gets one line per .iso
+    that could not be read (iso_skip_line)."""
     items, consumed, seen = [], set(), set()
     for root in paths:
         root = os.path.abspath(root)
@@ -797,11 +831,13 @@ def discover(paths, depth=DEFAULT_DEPTH, excluded=()):
                 continue
             low = path.lower()
             if low.endswith(".iso"):
-                sfo, enc = sfo_from_iso(path)
+                sfo, enc, why = iso_sfo_why(path)
                 if sfo:
                     items.append({"kind": "iso", "path": path, "title_id": sfo.get("TITLE_ID"),
                                   "version": sfo.get("APP_VER"), "sfo": sfo, "encrypted": enc,
                                   "icon": None, "background": None})
+                elif problems is not None:
+                    problems.append(iso_skip_line(path, why))
             elif low.endswith(".pkg"):
                 h = pkg_header(path)
                 if h and h["title_id"]:
@@ -856,6 +892,7 @@ def _empty(entry, state, reason):
     e = {k: entry[k] for k in ("id", "title", "year", "order", "readme_state", "supported")}
     e.update({k: entry.get(k) for k in PLAYABILITY_KEYS})     # the disclaimer beside Build
     e.update(state=state, reason=reason, title_id=None, version=None, needs_update=(entry.get("update") or {}).get("version"),
+             program=program_name(entry),       # the decrypted program's file name the launcher names (RC1.ppu.elf ...)
              files={"disc": None, "update": None, "eboot": None}, art={"icon": None, "background": None}, build=None,
              estimate=entry.get("estimate") and {"minutes": entry["estimate"]["minutes"],
                                                  "disk_gb": entry["estimate"]["disk_gb"]},
@@ -981,7 +1018,7 @@ def _resolve_found(entry, items, prior, port_version, saves=(), known=()):
         r.update(state="not_ported", reason="Not ported yet")
         return r
     if not r["files"]["eboot"]:
-        r.update(state="needs_attention", reason="EBOOT.elf missing")
+        r.update(state="needs_attention", reason=f"{make_target(entry)[1]} missing")   # e.g. "RC2.ppu.elf missing"
         return r
     if (r.get("eboot_check") or {}).get("level") == "fail":
         r.update(state="needs_attention", reason=r["eboot_check"]["message"])
@@ -1001,7 +1038,7 @@ def _check_override(entry, slot, path, known=()):
     """The player's path for one slot, checked like a found item -> (item or None, problem or None). Forbidden paths
     (licence files, firmware ...) are refused by name before any filesystem call."""
     ids = set(_flat_ids(entry))
-    noun = {"disc": "disc", "update": "update", "eboot": "EBOOT.elf", "saves": "save folder"}[slot]
+    noun = {"disc": "disc", "update": "update", "eboot": make_target(entry)[1], "saves": "save folder"}[slot]
     if _forbidden(path):
         return None, f"The {noun} you chose is in a place that is never read (licence or firmware files)"
     p = os.path.abspath(path)
@@ -1010,9 +1047,9 @@ def _check_override(entry, slot, path, known=()):
         if low.endswith(".iso"):
             if not os.path.isfile(p):
                 return None, "The disc image you chose is missing"
-            sfo, enc = sfo_from_iso(p)
+            sfo, enc, why = iso_sfo_why(p)
             if not sfo:
-                return None, "The disc image you chose cannot be read as a PS3 disc"
+                return None, f"The disc image you chose cannot be read as a PS3 disc: {why}"
             it = {"kind": "iso", "path": p, "title_id": sfo.get("TITLE_ID"), "version": sfo.get("APP_VER"), "sfo": sfo,
                   "encrypted": enc, "icon": None, "background": None, "source": "override"}
         else:
@@ -1054,9 +1091,9 @@ def _check_override(entry, slot, path, known=()):
         return it, None
     if slot == "eboot":
         if os.path.isdir(p):
-            return None, "The EBOOT.elf you chose is a folder"
+            return None, f"The {noun} you chose is a folder"
         if not os.path.isfile(p):
-            return None, "The EBOOT.elf you chose is missing"
+            return None, f"The {noun} you chose is missing"
         sha = _sha256(p)
         chk = check_eboot(entry, p, known, sha=sha)
         if chk and chk["level"] == "fail":
@@ -1139,7 +1176,8 @@ def _children_why(kids, states=("needs_attention",)):
     bad = [k for k in kids if k.get("state") in states]
     if not bad:
         return ""
-    why = ["decrypted program not found" if k.get("reason") == "EBOOT.elf missing" else (k.get("reason") or k["state"])
+    why = ["decrypted program not found" if (k.get("reason") or "").endswith(".elf missing") and
+           not (k.get("files") or {}).get("eboot") else (k.get("reason") or k["state"])
            for k in bad]
     if len(set(why)) == 1 and why[0] != "decrypted program not found" and len(bad) == len(kids):
         return why[0]
@@ -1188,6 +1226,12 @@ def rpcs3_folders_for(library=None, extra=(), find=False):
     return res
 
 
+class ScanResult(list):
+    """scan()'s list of entries plus `problems`: one line per game file the scan found but could not read (today the
+    .iso images, iso_skip_line). make_library writes them to library.json `scan_problems`."""
+    problems = ()
+
+
 def scan(paths, library=None, catalog=None, depth=DEFAULT_DEPTH, rpcs3=None, find=False):
     """Scan folders -> list of per-entry dicts (library.json 'games' shape), one per catalogue entry in order.
     `library` is a prior library.json dict (build records of built games are kept). `rpcs3` is a list of RPCS3
@@ -1197,16 +1241,19 @@ def scan(paths, library=None, catalog=None, depth=DEFAULT_DEPTH, rpcs3=None, fin
     cat = catalog or load()
     pv = cat.get("port_version", "0.1.0")
     loc = (library or {}).get("locations") or {}
+    problems = []
     items = discover(list(paths) + [x for x in loc.get("library_folders") or [] if x not in paths], depth,
-                     loc.get("excluded") or ())
+                     loc.get("excluded") or (), problems)
     saves = []
     for rf in rpcs3_folders_for(library, rpcs3 or (), find):
         r3 = scan_rpcs3(rf, cat)
         items += r3["items"]
         saves += r3["saves"]
+        problems += [x for x in r3["problems"] if x not in problems]
     prior = {g["id"]: g for g in (library or {}).get("games", [])}
     known = eboot_index(cat)
-    out = []
+    out = ScanResult()
+    out.problems = problems
     for entry in cat["games"]:
         if entry.get("children"):
             # what the player chose on the Collection itself (disc, update, a game's program) feeds the games inside
@@ -1299,16 +1346,30 @@ def _isfile(path, base=None):
     return not _forbidden(path, base) and os.path.isfile(path)
 
 
+def _rpcs3_safe(path, root):
+    """Apply the path exclusions to both the spelling and the target of a link."""
+    if _forbidden(path, root):
+        return False
+    return not _forbidden(os.path.realpath(path), os.path.realpath(root))
+
+
+def _rpcs3_config_file(folder, name):
+    for p in (os.path.join(folder, "config", name), os.path.join(folder, name)):
+        if _rpcs3_safe(p, folder) and _isfile(p, folder):
+            return p
+    return None
+
+
+def _rpcs3_path(folder, value):
+    value = value.replace("$(EmulatorDir)", folder.rstrip("/\\") + os.sep)
+    return os.path.normpath(os.path.join(folder, value))
+
+
 def _rpcs3_layout(folder):
     """-> (games_yml or None, dev_hdd0 or None) by fixed names, no listing."""
-    games = None
-    for rel in (("config", "games.yml"), ("games.yml",)):
-        p = os.path.join(folder, *rel)
-        if _isfile(p, folder):
-            games = p
-            break
+    games = _rpcs3_config_file(folder, "games.yml")
     d = _vfs_dev_hdd0(folder) or os.path.join(folder, "dev_hdd0")
-    return games, (d if _isdir(d, folder) else None)
+    return games, (d if _rpcs3_safe(d, folder) and _isdir(d, folder) else None)
 
 
 def _vfs_dev_hdd0(folder):
@@ -1316,64 +1377,176 @@ def _vfs_dev_hdd0(folder):
     a line '/dev_hdd0/: <path>' where <path> may start with $(EmulatorDir) (= the RPCS3 folder). Checked against
     RPCS3's sources (rpcs3/Emu/vfs_config.{h,cpp}: default "$(EmulatorDir)dev_hdd0/", file under the config dir)
     2026-11-03. None = not moved (or unreadable): the default folder is used."""
-    for rel in (("config", "vfs.yml"), ("vfs.yml",)):
-        p = os.path.join(folder, *rel)
-        if not _isfile(p, folder):
-            continue
-        try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                text = f.read(1 << 16)
-        except OSError:
-            return None
-        for line in text.splitlines():
-            m = re.match(r"""\s*['"]?/dev_hdd0/['"]?\s*:\s*(.+?)\s*$""", line)
-            if not m:
-                continue
-            v = m.group(1).strip().strip("'\"")
-            if not v:
-                return None
-            v = v.replace("$(EmulatorDir)", folder.rstrip("/\\") + os.sep)
-            return os.path.normpath(v)
+    p = _rpcs3_config_file(folder, "vfs.yml")
+    if p is None:
         return None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            text = f.read(1 << 16)
+    except OSError:
+        return None
+    for line in text.splitlines():
+        m = re.match(r"""\s*['"]?/dev_hdd0/['"]?\s*:\s*(.+?)\s*$""", line)
+        if m:
+            v = m.group(1).strip().strip("'\"")
+            return _rpcs3_path(folder, v) if v else None
     return None
 
 
-def _looks_like_rpcs3(folder):
+def _rpcs3_hint(path):
+    """Resolve a file pick or a portable install's config/dev_hdd0/dev_flash child to its install folder."""
+    path = os.path.abspath(path)
+    parent = os.path.dirname(path)
+    exe = os.path.join(parent, "rpcs3.exe")
+    if os.path.basename(path).lower() in ("config", "dev_hdd0", "dev_flash"):
+        if _rpcs3_safe(exe, parent) and _isfile(exe, parent):
+            return parent
+    return parent if _rpcs3_safe(path, parent) and _isfile(path, parent) else path
+
+
+# Known locations and portable-layout checks adapted from the Killzone 3 port's tools/release/rpcs3_locate.py (MIT).
+_RPCS3_SHELL_FOLDERS = ("Desktop", "Personal", "{374DE290-123F-4565-9164-39C4925E467B}")
+_RPCS3_PORTABLE_LIMIT = 40
+_RPCS3_ENTRY_LIMIT = 800
+
+
+def _rpcs3_shell_folders(env, winreg):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+            for name in _RPCS3_SHELL_FOLDERS:
+                try:
+                    value, _type = winreg.QueryValueEx(key, name)
+                except OSError:
+                    continue
+                if isinstance(value, str) and value.strip():
+                    path = re.sub(r"%([^%]+)%", lambda m: env.get(m[1].upper(), m[0]), value.strip())
+                    if "%" not in path and os.path.isabs(path):
+                        yield path
+    except OSError:
+        return
+
+
+def _rpcs3_children(base, named_only):
+    """Check a bounded number of direct children from a known base, without recursively walking it."""
+    if not _rpcs3_safe(base, base) or not _isdir(base):
+        return []
+    paths = []
+    try:
+        with os.scandir(base) as entries:
+            for index, entry in enumerate(entries):
+                if index == _RPCS3_ENTRY_LIMIT:
+                    break
+                if (not named_only or "rpcs3" in entry.name.lower()) and _rpcs3_safe(entry.path, base):
+                    if _isdir(entry.path, base):
+                        paths.append(entry.path)
+    except OSError:
+        return []
+    return sorted(paths)[:_RPCS3_PORTABLE_LIMIT]
+
+
+def _rpcs3_candidate(folder, portable=False, hinted=False, known=False):
+    if not _rpcs3_safe(folder, folder) or not _isdir(folder):
+        return None
+    if known:
+        games, hdd = _rpcs3_layout(folder)
+        return {"path": folder, "games_yml": games, "dev_hdd0": hdd}
+    exe = os.path.join(folder, "rpcs3.exe")
+    exe = _rpcs3_safe(exe, folder) and _isfile(exe, folder)
+    if portable and not exe:
+        return None
+    marker = _rpcs3_config_file(folder, "games.yml") or _rpcs3_config_file(folder, "vfs.yml")
+    cfg = os.path.join(folder, "config")
+    cfg_dir = _rpcs3_safe(cfg, folder) and _isdir(cfg, folder)
+    hdd = os.path.join(folder, "dev_hdd0")
+    has_hdd = _rpcs3_safe(hdd, folder) and _isdir(hdd, folder)
+    if not (marker or (exe and (hinted or cfg_dir or has_hdd))
+            or (has_hdd and _rpcs3_config_file(folder, "config.yml"))):
+        return None
     games, hdd = _rpcs3_layout(folder)
-    exe = os.path.isfile(os.path.join(folder, "rpcs3.exe"))
-    cfg = games is not None or os.path.isfile(os.path.join(folder, "config", "config.yml"))
-    return (exe and (cfg or hdd is not None)) or (cfg and hdd is not None)
+    return {"path": folder, "games_yml": games, "dev_hdd0": hdd}
 
 
-def find_rpcs3(extra_paths=(), env=None, launcher_dir=None):
-    """RPCS3 folders -> [{path, games_yml, dev_hdd0}]. Candidates: extra_paths, the launcher's folder, Downloads,
-    Desktop, Documents, %LOCALAPPDATA%, C:\\RPCS3, D:\\RPCS3 (Windows), $HOME/.config/rpcs3; each is checked itself and its
-    direct sub-folders only (depth 1). `env` (a dict) replaces os.environ so a test never looks at the real machine."""
-    env = os.environ if env is None else env
-    home = env.get("USERPROFILE") or env.get("HOME") or ""
-    cands = [os.path.abspath(p) for p in extra_paths]
-    ld = launcher_dir if launcher_dir is not None else os.path.dirname(os.path.abspath(sys.argv[0] or "."))
-    if ld:
-        cands.append(ld)
+def find_rpcs3(extra_paths=(), env=None, launcher_dir=None, *, cwd=None, drive_roots=None, winreg=None):
+    """Find RPCS3 at named installs and usual portable bases -> [{path, games_yml, dev_hdd0}].
+
+    Injecting env disables implicit launcher/current folders, drive roots and registry access. Tests may supply them.
+    """
+    if env is None:
+        env = os.environ
+        if launcher_dir is None:
+            launcher_dir = os.path.dirname(os.path.abspath(sys.argv[0] or "."))
+        if cwd is None:
+            cwd = os.getcwd()
+        if os.name == "nt":
+            if drive_roots is None:
+                drive_roots = [d + ":\\" for d in "CDEFGH"]
+            if winreg is None:
+                import winreg
+    env = {k.upper(): v for k, v in env.items()}
+    home = env.get("USERPROFILE") or env.get("HOME")
+    hints = [_rpcs3_hint(p) for p in extra_paths]
+    legacy_bases = hints + ([launcher_dir] if launcher_dir else [])
     if home:
-        cands += [os.path.join(home, x) for x in ("Downloads", "Desktop", "Documents")]
-        cands.append(os.path.join(home, ".config", "rpcs3"))
-    if env.get("LOCALAPPDATA"):
-        cands.append(env["LOCALAPPDATA"])
-    if os.name == "nt":
-        cands += ["C:\\RPCS3", "D:\\RPCS3"]
-    found, seen = [], set()
-    for c in cands:
-        if _forbidden(c) or not os.path.isdir(c):
-            continue
-        for f in [c] + [p for _n, p in _ls(c) if os.path.isdir(p)]:
-            real = os.path.realpath(f)
-            if real in seen:
+        legacy_bases += [os.path.join(home, n) for n in ("Downloads", "Desktop", "Documents")]
+    local = env.get("LOCALAPPDATA")
+    if local:
+        legacy_bases.append(local)
+
+    exact = []
+    for var, parts in (("LOCALAPPDATA", ("Programs", "rpcs3")), ("APPDATA", ("rpcs3",)),
+                       ("XDG_CONFIG_HOME", ("rpcs3",))):
+        if env.get(var):
+            exact.append(os.path.join(env[var], *parts))
+    wine_home = env.get("WINEHOMEDIR", "")
+    if wine_home.startswith("\\??\\"):
+        wine_home = wine_home[4:]
+    for base in (home, wine_home):
+        if base:
+            exact += [os.path.join(base, *parts) for parts in ((".config", "rpcs3"),
+                      (".var", "app", "net.rpcs3.RPCS3", "config", "rpcs3"))]
+
+    portable_bases = list(_rpcs3_shell_folders(env, winreg)) if winreg is not None else []
+    if home:
+        portable_bases += [home, os.path.join(home, "Games"), os.path.join(home, "Emulators")]
+    portable_bases += [env[k] for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "PUBLIC") if env.get(k)]
+    for drive in drive_roots or ():
+        exact.append(os.path.join(drive, "RPCS3"))
+        portable_bases += [os.path.join(drive, n) for n in ("", "Games", "Emulators", "Emulator", "PS3")]
+    for base in (launcher_dir, cwd):
+        if base:
+            portable_bases += [base, os.path.dirname(os.path.abspath(base))]
+
+    found, seen, scanned = [], set(), set()
+
+    def add(path, **rules):
+        if not _rpcs3_safe(path, path):
+            return False
+        key = os.path.normcase(os.path.realpath(path))
+        if key in seen:
+            return True
+        candidate = _rpcs3_candidate(path, **rules)
+        if candidate:
+            seen.add(key)
+            found.append(candidate)
+        return candidate is not None
+
+    for path in hints:
+        add(path, hinted=True)
+    for path in exact:
+        if os.path.isabs(path):
+            add(path, known=True)
+    for bases, named_only in ((legacy_bases, False), (portable_bases, True)):
+        for base in bases:
+            if not os.path.isabs(base):
                 continue
-            seen.add(real)
-            if _looks_like_rpcs3(f):
-                games, hdd = _rpcs3_layout(f)
-                found.append({"path": f, "games_yml": games, "dev_hdd0": hdd})
+            base = os.path.normpath(base)
+            if base in scanned:
+                continue
+            scanned.add(base)
+            install = add(base, portable=named_only)
+            for path in _rpcs3_children(base, named_only or install):
+                add(path, portable=named_only)
     return found
 
 
@@ -1419,12 +1592,14 @@ def parse_games_yml(text):
     return out
 
 
-def _tree_bytes(path, base):
+def _tree_bytes(path, base, allowed):
     """Size of a save folder from directory entries (no file is opened; links are not followed)."""
     total, stack = 0, [path]
     while stack:
         d = stack.pop()
         for _n, p in _ls(d, base):
+            if not allowed(p):
+                continue
             try:
                 st = os.lstat(p)
             except OSError:
@@ -1436,101 +1611,142 @@ def _tree_bytes(path, base):
     return total
 
 
-def _eboot_beside(parent, base):
-    """USRDIR/EBOOT.elf (beside USRDIR/EBOOT.BIN) -> eboot item or None."""
-    for n, p in _ls(os.path.join(parent, "USRDIR"), base):
-        if n.lower() == "eboot.elf" and _isfile(p, base) and _elf_ok(p):
-            return {"kind": "eboot", "path": p, "sha256": _sha256(p), "source": "rpcs3"}
-    return None
+def _rpcs3_sfo(folder, allowed):
+    path = os.path.join(folder, "PARAM.SFO")
+    if not allowed(path) or not os.path.isfile(path):
+        return {}, None
+    try:
+        with open(path, "rb") as f:
+            return _pick(read_param_sfo(f.read(1 << 20))), None
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError):
+        return {}, "unreadable PARAM.SFO"
 
 
 def scan_rpcs3(folder, catalog=None):
-    """Read one RPCS3 folder -> {folder, items, disc_folders, saves}. Only catalogue title IDs are looked at: a
-    games.yml disc or a dev_hdd0/game/<ID> folder with another ID is never opened. items use the discover() shapes
-    with source='rpcs3'; GD (installed update) becomes kind 'update_folder' with its real APP_VER, HG kind 'psn'.
-    saves: [{user, dir, bytes, path}] for dev_hdd0/home/<user>/savedata/<dir> starting with a catalogue title ID
-    (names and sizes only). disc_folders: every (title_id, path) games.yml names."""
+    """Read one install. `items` feeds the library using discover() shapes and source='rpcs3'.
+
+    `disc_folders` keeps the original games.yml registrations. `discs`, `installs` and `saves` report metadata for
+    catalogue IDs, including incomplete registered discs and installed data that cannot be used as an update.
+    Save metadata comes from the folder and PARAM.SFO. Save payloads are never opened.
+    """
     cat = catalog or load()
     ids = set()
     for e in cat["games"]:
         ids.update(i.upper() for i in _flat_ids(e))
         for c in e.get("children", []):
             ids.update(i.upper() for i in _flat_ids(c))
-    folder = os.path.abspath(folder)
-    out = {"folder": folder, "items": [], "disc_folders": [], "saves": []}
+    folder = _rpcs3_hint(folder)
+    out = {"folder": folder, "items": [], "disc_folders": [], "discs": [], "installs": [], "saves": [], "problems": []}
+    if not _rpcs3_safe(folder, folder):
+        return out
     games_yml, hdd = _rpcs3_layout(folder)
     seen_eb = set()
 
-    def add_eboot(parent):
-        eb = _eboot_beside(parent, folder)
-        if eb and eb["path"] not in seen_eb:
-            seen_eb.add(eb["path"])
-            out["items"].append(eb)
+    def allowed(path):
+        return _rpcs3_safe(path, folder) and (not hdd or _rpcs3_safe(path, hdd))
+
+    def add_eboots(parent):
+        for rel in (("USRDIR", "EBOOT.elf"), ("PS3_GAME", "USRDIR", "EBOOT.elf")):
+            p = _ci_path(parent, rel, allowed)
+            if not p or p in seen_eb or not os.path.isfile(p) or not _elf_ok(p):
+                continue
+            seen_eb.add(p)
+            try:
+                size, sha = os.path.getsize(p), _sha256(p)
+            except OSError:
+                continue
+            out["items"].append({"kind": "eboot", "path": p, "sha256": sha, "size_hint": size, "source": "rpcs3"})
 
     if games_yml:
         try:
             with open(games_yml, encoding="utf-8", errors="replace") as f:
-                entries = parse_games_yml(f.read())
+                entries = parse_games_yml(f.read(4 << 20))
         except OSError:
             entries = []
         out["disc_folders"] = entries
-        for tid, p in entries:
-            if tid not in ids or _forbidden(p):
+        for tid, value in entries:
+            if tid not in ids:
                 continue
+            p = _rpcs3_path(folder, value)
+            if not allowed(p):
+                continue
+            info = {"serial": tid, "path": p, "is_iso": False, "has_ps3_game": False, "has_psn_game": False,
+                    "title_id": None, "version": None, "app_ver": None}
+            out["discs"].append(info)
             if p.lower().endswith(".iso") and os.path.isfile(p):
-                sfo, enc = sfo_from_iso(p)
+                info.update(is_iso=True, has_ps3_game=True)
+                sfo, enc, why = iso_sfo_why(p)
                 if sfo:
+                    info.update(title_id=sfo.get("TITLE_ID"), version=sfo.get("VERSION"), app_ver=sfo.get("APP_VER"))
                     out["items"].append({"kind": "iso", "path": p, "title_id": sfo.get("TITLE_ID"),
                                          "version": sfo.get("APP_VER"), "sfo": sfo, "encrypted": enc,
                                          "icon": None, "background": None, "source": "rpcs3"})
+                else:
+                    out["problems"].append(iso_skip_line(p, why))
                 continue
             if not os.path.isdir(p):
                 continue
-            r = sfo_from_folder(p)
+            ps3 = _ci_path(p, ("PS3_GAME",), allowed)
+            usr = _ci_path(p, ("USRDIR",), allowed)
+            info["has_ps3_game"] = bool(ps3 and os.path.isdir(ps3))
+            info["has_psn_game"] = bool(not info["has_ps3_game"] and usr and os.path.isdir(usr))
+            add_eboots(p)
+            r = sfo_from_folder(p, allowed)
             if not r:
                 continue
             kind, sfo, sfo_path = r
-            if os.path.basename(p.rstrip("/\\")).upper() == "PS3_GAME":
-                kind = "disc"
+            kind = folder_kind(kind, p, sfo)
+            info.update(title_id=sfo.get("TITLE_ID"), version=sfo.get("VERSION"), app_ver=sfo.get("APP_VER"))
             it = {"kind": kind, "path": p, "title_id": sfo.get("TITLE_ID"), "version": sfo.get("APP_VER"), "sfo": sfo,
                   "category": sfo.get("CATEGORY"), "source": "rpcs3"}
             sfo_dir = os.path.dirname(sfo_path)
-            it["gap"] = folder_gap(sfo_dir)
+            it["gap"] = folder_gap(sfo_dir, allowed)
             for key, nm in (("icon", "ICON0.PNG"), ("background", "PIC1.PNG")):
-                q = _ci_path(sfo_dir, (nm,))
+                q = _ci_path(sfo_dir, (nm,), allowed)
                 it[key] = q if q and _isfile(q) else None
             out["items"].append(it)
-            add_eboot(sfo_dir if kind == "disc" else p)
     if hdd:
-        for name, p in _ls(os.path.join(hdd, "game"), folder):
-            if name.upper() not in ids or not _isdir(p, folder):
+        game_root = os.path.join(hdd, "game")
+        for name, p in _ls(game_root, folder) if allowed(game_root) else ():
+            if name[:9].upper() not in ids or not allowed(p) or not _isdir(p, folder):
                 continue
-            sp = os.path.join(p, "PARAM.SFO")
-            if not _isfile(sp, folder):
-                continue
-            try:
-                with open(sp, "rb") as f:
-                    sfo = _pick(read_param_sfo(f.read(1 << 20)))
-            except (OSError, ValueError):
-                continue
+            sfo, error = _rpcs3_sfo(p, allowed)
             cat_ = sfo.get("CATEGORY")
-            if cat_ not in ("HG", "GD"):
+            is_update = cat_ == "GD" or sfo.get("APP_VER") is not None
+            installed = {"name": name, "path": p, "title_id": sfo.get("TITLE_ID"), "app_ver": sfo.get("APP_VER"),
+                         "kind": "update" if is_update else "game_data"}
+            if error:
+                installed["sfo_error"] = error
+            out["installs"].append(installed)
+            # APP_VER can stand in for a missing category. A stated non-game/update category remains report-only.
+            if name.upper() not in ids or (cat_ not in ("HG", "GD") and not (cat_ is None and is_update)):
                 continue
             # a PSN (NP..) game's update installs over the game in the same game/<ID> folder; if its PARAM.SFO
             # says GD there (UNVERIFIED which one RPCS3 leaves), the folder is still the game itself, now updated.
             # A disc (BC..) game's GD folder is only its update.
             tid_ = (sfo.get("TITLE_ID") or name).upper()
-            kind_ = "psn" if cat_ == "HG" or not tid_.startswith("BC") else "update_folder"
+            kind_ = "psn" if cat_ == "HG" or (cat_ == "GD" and not tid_.startswith("BC")) else "update_folder"
             out["items"].append({"kind": kind_, "path": p,
                                  "title_id": sfo.get("TITLE_ID") or name, "version": sfo.get("APP_VER"), "sfo": sfo,
                                  "category": cat_, "source": "rpcs3", "icon": None, "background": None,
-                                 "gap": folder_gap(p)})
-            add_eboot(p)
-        for user, up in _ls(os.path.join(hdd, "home"), folder):
+                                 "gap": folder_gap(p, allowed)})
+            add_eboots(p)
+        home = os.path.join(hdd, "home")
+        for user, up in _ls(home, folder) if allowed(home) else ():
             # fixed name: the user folder itself is never listed (it holds exdata)
-            for name, p in _ls(os.path.join(up, "savedata"), folder):
-                if name.upper().startswith(tuple(ids)) and _isdir(p, folder):
-                    out["saves"].append({"user": user, "dir": name, "bytes": _tree_bytes(p, folder), "path": p})
+            savedata = os.path.join(up, "savedata")
+            for name, p in _ls(savedata, folder) if allowed(savedata) else ():
+                if name[:9].upper() not in ids or not allowed(p) or not _isdir(p, folder):
+                    continue
+                try:
+                    mtime = os.stat(p).st_mtime
+                except OSError:
+                    continue
+                sfo, _error = _rpcs3_sfo(p, allowed)
+                out["saves"].append({"user": user, "dir": name, "bytes": _tree_bytes(p, folder, allowed), "path": p,
+                                     "mtime": mtime, "title_id": sfo.get("TITLE_ID")})
     return out
 
 
@@ -1956,6 +2172,8 @@ def make_library(games, catalog=None, prior=None):
     cat = catalog or load()
     lib = {"schema": 1, "port_version": cat.get("port_version", "0.1.0"),
            "generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "games": games}
+    if getattr(games, "problems", None):
+        lib["scan_problems"] = list(games.problems)     # the files the scan skipped, each with its reason
     if isinstance((prior or {}).get("locations"), dict) and prior["locations"]:
         lib["locations"] = dict(prior["locations"])
     if isinstance((prior or {}).get("prefs"), dict) and prior["prefs"]:
@@ -2646,6 +2864,23 @@ def run_play(library, gid, out=sys.stdout, dry_run=False, popen=subprocess.Popen
     return game_status(gid, rc, result_out) if exit_with_game else 0
 
 
+# ------------------------------------------------------------------------------------------------ program names
+def make_target(entry):
+    """-> (the encrypted program's file name, the made program's file name): EBOOT.BIN -> EBOOT.elf, RC1.ppu.self ->
+    RC1.ppu.elf (the names firstrun expects)."""
+    f = next((r.get("file") for r in entry.get("eboots", []) if r.get("file")), None) or "EBOOT.BIN"
+    return f, os.path.splitext(f)[0] + ".elf"
+
+
+def program_name(entry):
+    """The decrypted program's file name as the player sees it: EBOOT.elf, RC1.ppu.elf; for an entry with games inside
+    (the Collection) each game's own, "RC1.ppu.elf, RC2.ppu.elf or RC3.ppu.elf"."""
+    kids = [make_target(c)[1] for c in entry.get("children") or ()]
+    if kids:
+        return ", ".join(kids[:-1]) + " or " + kids[-1] if len(kids) > 1 else kids[0]
+    return make_target(entry)[1]
+
+
 def _parse_bool(v):
     return {"true": True, "yes": True, "1": True, "on": True, "false": False, "no": False, "0": False,
             "off": False}.get(str(v).lower())
@@ -2982,6 +3217,8 @@ def main(argv=None):
         print(f"{g['order']}  {g['id']:<11} {g['state']:<15} {g['reason']}")
         for c in g["children"]:
             print(f"     {c['id']:<11} {c['state']:<15} {c['reason']}")
+    for line in lib.get("scan_problems") or ():
+        print(line)
     return 0
 
 

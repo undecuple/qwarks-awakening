@@ -1,0 +1,48 @@
+R&C patch 8094 (2026-12-08): the Vulkan engine's color_copy_rect (8080) is recorded into the open batch, as 8091 made
+vk_eng_color_copy (batch 3A on 3B).
+
+Problem: vk_eng_color_copy_rect (8080's hook for the present's window-offset compose and 8082's gather bands) began
+its own command buffer with vk_begin and waited with vk_submit_and_wait for each copy. Correct with frames in flight
+(8090's vk_begin orders after everything in flight) but a full queue wait per compose copy and per gather colour band,
+which stalls the frames in flight (refuter A3 on batch 3A, 2026-12-08).
+Change (rsx_vulkan_backend.c): vk_op_begin / vk_op_end around the copy, the barriers unchanged: with VK_DRAW_BATCH=1
+the copy is one more operation of the open batch (no submission, no wait); without batching, vk_begin and a submission
+with its wait as before. Numbered after 8093 so it applies on 8091 (vk_op_begin); 8080-8082 keep their numbers.
+Host test: port/rc/tests/run_vk_copy_rect_test.sh (lavapipe: a 6x4 copy between offsets read back per pixel and the
+refusals, run with batching off, with VK_DRAW_BATCH=1 and two frames in flight, and with VK_DRAW_BATCH=1 under the
+Khronos validation layer with synchronization validation; mutants include the copy left unrecorded). Not run in the game.
+
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -3280,7 +3280,9 @@
+ }
+ 
+ /* R&C patch 8080: a rectangle of one colour target copied into another at a destination offset (the present's
+- * window-offset compose), in command order like vk_eng_color_copy: one synchronous submission. */
++ * window-offset compose, 8082's texture gather), in command order like vk_eng_color_copy. R&C patch 8094: recorded
++ * into the open batch through vk_op_begin / vk_op_end as 8091 made vk_eng_color_copy (with frames in flight, 8090), a
++ * submission of its own and a wait only without batching: no stall per compose copy or gather band. */
+ static int vk_eng_color_copy_rect(void* user, u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h)
+ {
+     (void)user;
+@@ -3289,7 +3291,8 @@
+     if (!s || !d || src == dst || d->snapshot || s->fmt != d->fmt || !w || !h ||
+         sx >= s->w || sy >= s->h || w > s->w - sx || h > s->h - sy ||
+         dx >= d->w || dy >= d->h || w > d->w - dx || h > d->h - dy) return 0;
+-    if (vk_begin()) return 0;
++    const int op = vk_op_begin();   /* R&C patch 8094 */
++    if (op < 0) return 0;
+     vk_barrier_image(s->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     vk_barrier_image(d->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkImageCopy c = {
+@@ -3300,8 +3303,9 @@
+         .extent = { w, h, 1 },
+     };
+     pvkCmdCopyImage(s_vk.cmd, s->im.img, VK_IMAGE_LAYOUT_GENERAL, d->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
++    /* The copy, made visible to whatever samples, copies or presents the destination next. */
+     vk_barrier_image(d->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+-    return vk_submit_and_wait() ? 0 : 1;
++    return vk_op_end(op) ? 0 : 1;   /* R&C patch 8094 */
+ }
+ 
+ /* ---- E4: depth snapshots --------------------------------------------------

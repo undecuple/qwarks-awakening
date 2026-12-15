@@ -3,6 +3,45 @@
 All notable user-facing changes, newest first, in the style of [Keep a Changelog](https://keepachangelog.com/). The
 project is early work, not playable yet: see [RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
 
+## [0.4.3] - 2026-12-17 (pre-release)
+
+Summary: the launcher accepts a disc folder under any name and says why it skips a disc image, a game that cannot load its program now says why, and the games carry 39 new patches (SPU and Vulkan draw work).
+
+This is a pre-release. Every game was tested with scripted runs only (a script presses the pad's buttons at set times); the one exception is *Tools of Destruction*'s first level, which was also played by hand. Testing was done only under Proton on Linux, with three NVIDIA GPUs. Native Windows is known from one contributor's report only. No AMD or Intel GPU was run by us. The binaries are unsigned: check every download against `SHA256SUMS`. The games use a new Vulkan pipeline cache on disk, so the first start after the update builds it again. The port needs the decrypted program made from your own copy of the game; the project ships no decryption tools or instructions. Launcher check, from a build kit made for this release: a build kit made for this release found all ten games' files and built each of them from a fresh install, and each game, started from the launcher in a scripted run, reached its first level (*Ratchet & Clank* after the trophy fix in this release); a real decrypted game disc image was not tested. *Ratchet: Deadlocked HD*: the launcher builds and starts it; the game shows a content error message at start, because this release cannot pass its start-up licence check, then reaches its first level in a scripted run; later effects are untested. Patch numbers name this repository's own fixes on top of ps3recomp, the files in [`port/patches/`](port/patches/). All known issues: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+
+### [Launcher]
+- A folder holding the contents of a disc's `PS3_GAME` folder (`PARAM.SFO`, `USRDIR`, ...) is accepted as the game files
+  under any folder name, not only when it is called `PS3_GAME`. Before, such a folder named for example after the game
+  was taken for an update ("The disc you chose is an update, not a game") or not found at all
+  ([#58](https://github.com/undecuple/qwarks-awakening/issues/58)). Updates are recognised as before.
+- A scan no longer leaves out an ISO it cannot read without a word: the Library page lists each skipped image with the
+  reason (cannot be opened, not a readable disc image, no `PS3_GAME/PARAM.SFO`, still encrypted). Choosing such an
+  image by hand also says why.
+- *Ratchet: Deadlocked HD*: its Library card now says "Shows a content error message at start: the release cannot pass its start-up licence check. A scripted run reached the first level after it; later effects are untested."
+- The texts for the Collection's games name each game's own program, `RC1.ppu.elf`, `RC2.ppu.elf` and `RC3.ppu.elf`,
+  instead of `EBOOT.elf` (the Add drawer, the game details, the Files page and the program checks).
+
+### [All games]
+- When a game cannot load its program it now says why: the file cannot be opened (with its path), it is still
+  encrypted, or it is not a PS3 game program. Before, every cause showed "could not load the game program (the build
+  may be incomplete: see the log)" ([#59](https://github.com/undecuple/qwarks-awakening/issues/59)).
+- Started without the launcher, a game finds its files next to a program in `<folder>/USRDIR/` as well as in
+  `<folder>/PS3_GAME/USRDIR/`; from anywhere else it uses the program's own folder and writes a warning to its log.
+  Checked with host tests only; not yet confirmed in a game run.
+- A game started from a folder holding the contents of `PS3_GAME` under another name now finds its trophy list (`TROPDIR`) there. Before, it did not, and *Ratchet & Clank* stayed on a black screen after the start (patch 8095). Checked with host tests and a scripted run of *Ratchet & Clank* from such a folder, which reached its first level.
+- 39 new patches since 0.4.2 (SPU and Vulkan draw work). An SPU recompiler fix: code that runs past the end of a recompiled range now continues in the interpreter instead of repeating itself. Corrected code ranges in the SPU tables of several games.
+- The build kit ships the SPU recompile step's hook tool; without it the kit's SPU step would stop.
+- The games use a new on-disk Vulkan pipeline cache, so the first start after the update builds it again.
+
+### [A4O] *All 4 One*: scripted progress
+- *All 4 One*, Luminopolis: a stall is fixed. Four scripted runs on the fixed build ran without a stall; three of four stalled on the build before.
+
+### [R&C 2] *Going Commando*
+- *Going Commando*: span reuse is on by default (same output, checked).
+
+### Test setup
+- The 0.4.3 runs used the Windows programs under Proton on Linux, with three NVIDIA GPUs. No AMD or Intel GPU was used.
+
 ## [0.4.2] - 2026-12-02 (early-work release)
 
 Summary: *All 4 One* runs faster and draws its fourth location without ghost frames, scripted runs from saves reach its first eight locations, and the games move to ps3recomp 0.19.0; the launcher handles the Collection's discs and follows your desktop's scale.

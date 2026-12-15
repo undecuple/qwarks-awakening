@@ -1,0 +1,396 @@
+R&C patch 7145 (2026-12-09): reuse of uploaded GPU-fetch spans inside one vertex-ring lap (LD_VG_SPAN_REUSE, default off).
+
+Problem: RC2 level0's intro flyover is walker-bound (rc2-walkprof2-1209, exe 3a225ef6: about 10k draws per flip, 10 fps;
+the walker's draw time 866 ms/s, 294 ms of it the GPU-fetch block copy, about 66 KB per draw). Patch 7144 reuses only
+whole blocks and its count run found about 15 % of draws reusable (forget-by-method 7 per flip). ASSUMPTION (not yet
+measured, LD_VG_SPAN_REUSE=3 counts it): draws read different element ranges of the same large guest vertex arrays, so
+their spans lie inside a span an earlier draw of the lap already copied while the blocks as a whole differ.
+Change: a draw that uploads a block copies its 512-byte table and only the spans that are not contained in a span
+indexed earlier in the same lap (same host source range); its table rows point at the earlier ring bytes. The shader
+reads t20 + 0 (table) and t20 + base + e * stride (u32, no negative offsets), so tables go into a slab of 16,384 slots
+(8 MB) reserved in the ring before every span its tables may reach: the draw that opens a slab puts it after its payload
+and its own spans after it; later draws take the next slot and put their fresh spans at the cursor. The span index (32
+entries, round robin, ring offset per span) is emptied when a slab opens and wherever 7144 forgets kept blocks (ring lap
+g_vgr_epoch, walker pass, frame slot, ld_vgr_method's guest-visible methods); spans are indexed only after the draw
+committed its ring bytes. No shader, root-signature or pipeline-key change: rows are rebased by delta = ring offset of
+the span - table offset - span.dst, which moves every address of the row by delta (rsx_vg_span_reuse.h has the proof).
+Never with LD_VB_DEVICE or inline vertices; a 7144 hit binds its kept table as before (its rows reach the same lap).
+LD_GLOW_TC gets a plain copy of the block when the bound one is a kept block or a slab table (its decode uses the draw's
+own rows; this also corrects the 7144 kept-block case).
+Switch: LD_VG_SPAN_REUSE=1 on, =2 on and every reused span's ring bytes are compared with the guest first (a difference
+is counted, logged and that span copied fresh), =3 count only (blocks as before; index and slab simulated), 0/unset =
+today's code path. [vg-span] every 60 frames.
+Host test: port/rc/tests/run_vg_span_reuse_test.sh (containment edges, mode 0 bytes = rsx_vg_write_block, a simulated
+ring with laps, slabs, passes, forgets and dropped draws, every reference decoded through the slab table over the ring,
+through a fresh block and by the CPU fetch, bit for bit). Not run in the game.
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 4323d90..063ccae 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -119,6 +119,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include "rsx_vertex_compact.h"
+ #include "rsx_vtx_gpu.h"   /* KZ3 patch 2076 */
+ #include "rsx_vg_reuse.h"  /* R&C patch 7144 */
++#include "rsx_vg_span_reuse.h"  /* R&C patch 7145 */
+ #include "rsx_upload_ring.h"   /* KZ3 patch 2142: a texture level that does not fit submits the list first */
+ #include "rsx_cb_ring.h"       /* R&C patch 2176: vertex-constant ring without a drain, block reuse */
+ static int ld_vtx_gpu_on(void);   /* patch 2076, defined with the draw context */
+@@ -12055,6 +12056,38 @@ static struct {
+     rsx_vgr_key cur;
+     unsigned long long draws, hits, hit_bytes, up_bytes, inval_method, verify_bad, frames;
+ } g_vgr = { .mode = -1 };
++/* R&C patch 7145: LD_VG_SPAN_REUSE (default 0 = off, the bytes and bindings of today). A GPU-fetch draw that uploads a
++ * block copies only its table and the spans that are not contained in a span uploaded earlier in the same vertex-ring
++ * lap; its table rows point at the earlier ring bytes (rsx_vg_span_reuse.h: the slab of tables, the rule and the
++ * proof). 1 = on, 2 = on and every reused span's ring bytes are compared with the guest first (a difference is counted
++ * and that span copied fresh), 3 = count only (blocks written as today; the index and the slab are simulated). The
++ * index is forgotten exactly where 7144 forgets kept blocks: ring lap (g_vgr_epoch), walker pass, frame slot, the
++ * guest-visible methods of ld_vgr_method; and when a new slab opens. Never with LD_VB_DEVICE or inline vertices.
++ * [vg-span] every 60 frames while LD_VG_SPAN_REUSE is set. */
++#define LD_VGS_SLAB_SLOTS 16384u   /* tables per slab: 8 MB of the 256 MB ring. ASSUMPTION: about a frame of draws */
++#define LD_VGS_SLAB_BYTES (LD_VGS_SLAB_SLOTS * RSX_VG_TABLE_BYTES)
++static struct {
++    int mode;
++    rsx_vgs_index x;
++    rsx_vgs_layout l;            /* this draw's (ld_vgs_plan) */
++    int new_slab;                /* this draw opens a slab */
++    u32 tab, fresh_off, slab_at; /* this draw's table, fresh spans and (new_slab) slab ring offsets */
++    int slab_ok; u32 slab_off, slab_used, slab_epoch; const u8* slab_mapped;
++    unsigned long long draws, spans, contained, contained_bytes, block_bytes, span_bytes, forget_method, forget_stamp,
++        slabs, verify_bad, frames;
++} g_vgs = { .mode = -1 };
++static int ld_vgs_mode(void)
++{
++    if (g_vgs.mode < 0) {
++        const char* e = getenv("LD_VG_SPAN_REUSE");
++        g_vgs.mode = (e && *e >= '1' && *e <= '3' && !e[1]) ? *e - '0' : 0;
++        if (e && *e)
++            fprintf(stderr, "[vg-span] LD_VG_SPAN_REUSE=%s: %s\n", e,
++                    g_vgs.mode == 1 ? "on" : g_vgs.mode == 2 ? "on, verify every reused span" :
++                    g_vgs.mode == 3 ? "count only (blocks as before)" : "off (1, 2 or 3)");
++    }
++    return g_vgs.mode;
++}
+ static int ld_vgr_mode(void)
+ {
+     if (g_vgr.mode < 0) {
+@@ -12075,11 +12108,11 @@ static void ld_vgr_forget(void)
+ /* A method that may change guest memory or let the guest change it (see above). */
+ static inline void ld_vgr_method(u32 method)
+ {
+-    if (!g_vgr.n_valid) return;
++    if (!g_vgr.n_valid && !g_vgs.x.n) return;   /* R&C 7145: the span index too */
+     const u32 c = method & 0x1FFCu;
+     if (((method >> 13) & 7u) != 0u || (c < 0x0200u && c != 0x0100u) || c == 0x1D70u || c == 0x1D74u || c == 0x1800u) {
+-        ld_vgr_forget();
+-        g_vgr.inval_method++;
++        if (g_vgr.n_valid) { ld_vgr_forget(); g_vgr.inval_method++; }
++        if (g_vgs.x.n) { rsx_vgs_clear(&g_vgs.x); g_vgs.forget_method++; }   /* R&C 7145 */
+     }
+ }
+ /* The kept block this GPU-fetch draw can bind (index), or -1. Mode 3 counts and returns -1. */
+@@ -12142,6 +12175,63 @@ static void ld_vgr_frame(void)   /* at each flip, from ld_vg_frame */
+             g_vgr.hit_bytes / n / 1024.0, g_vgr.up_bytes / n / 1024.0, g_vgr.inval_method / n, g_vgr.verify_bad);
+     g_vgr.draws = g_vgr.hits = g_vgr.hit_bytes = g_vgr.up_bytes = g_vgr.inval_method = g_vgr.frames = 0;
+ }
++/* R&C patch 7145: plan the ring layout of this draw's block (mode 1-3; a draw that uploads a block, no LD_VB_DEVICE, no
++ * inline vertices). Returns the ring bytes the block takes after the 256-byte-aligned payload end: today's block for
++ * mode 3, else the new slab (when this draw opens one) and the fresh spans. */
++static u64 ld_vgs_plan(int mode)
++{
++    if (rsx_vgs_check(&g_vgs.x, g_vgr_epoch, g_gcm_walk_pass, g.vb_mapped)) g_vgs.forget_stamp++;
++    g_vgs.new_slab = !(g_vgs.slab_ok && g_vgs.slab_epoch == g_vgr_epoch && g_vgs.slab_mapped == g.vb_mapped &&
++                       g_vgs.slab_used < LD_VGS_SLAB_SLOTS);
++    /* a new slab lies above every indexed span, so its tables cannot reach them: nothing reused (cleared at commit) */
++    rsx_vgs_place(&dc.vg_d, g_vgs.new_slab ? NULL : &g_vgs.x, mode == 2 ? g.vb_mapped : NULL, &g_vgs.l);
++    if (mode == 3) return dc.vg_d.block_bytes;
++    return (g_vgs.new_slab ? (u64)LD_VGS_SLAB_BYTES : 0u) + g_vgs.l.fresh_bytes;
++}
++/* Mode 1/2: write the table and the fresh spans; at = the 256-aligned ring offset after the payload. Returns the
++ * table's host address (the bound block: t20 = g.vb + g_vgs.tab). */
++static u8* ld_vgs_write(u32 at)
++{
++    if (g_vgs.new_slab) { g_vgs.slab_at = at; g_vgs.tab = at; g_vgs.fresh_off = at + LD_VGS_SLAB_BYTES; }
++    else { g_vgs.tab = g_vgs.slab_off + g_vgs.slab_used * RSX_VG_TABLE_BYTES; g_vgs.fresh_off = at; }
++    rsx_vgs_write(&dc.vg_d, &g_vgs.l, g.vb_mapped, g_vgs.tab, g_vgs.fresh_off);
++    return g.vb_mapped + g_vgs.tab;
++}
++/* After the draw committed its ring bytes: take the slot (open the slab) and index the fresh spans. */
++static void ld_vgs_commit(int mode)
++{
++    if (g_vgs.new_slab) {
++        g_vgs.slab_ok = 1; g_vgs.slab_off = mode == 3 ? 0u : g_vgs.slab_at; g_vgs.slab_used = 0;
++        g_vgs.slab_epoch = g_vgr_epoch; g_vgs.slab_mapped = g.vb_mapped;
++        if (g_vgs.x.n) g_vgs.forget_stamp++;
++        rsx_vgs_clear(&g_vgs.x);
++        g_vgs.slabs++;
++    }
++    if (g_vgs.l.verify_bad && g_vgs.verify_bad < 8)
++        fprintf(stderr, "[vg-span] verify: frame %u %u reused span(s) differ from the guest bytes: copied fresh\n",
++                g_ld_frames, g_vgs.l.verify_bad);
++    g_vgs.slab_used++;
++    rsx_vgs_commit(&g_vgs.x, &dc.vg_d, &g_vgs.l, mode == 3 ? 0u : g_vgs.fresh_off);
++    g_vgs.draws++; g_vgs.spans += dc.vg_d.n_span; g_vgs.contained += g_vgs.l.n_reused;
++    g_vgs.contained_bytes += g_vgs.l.reused_bytes; g_vgs.verify_bad += g_vgs.l.verify_bad;
++    g_vgs.block_bytes += dc.vg_d.block_bytes;
++    g_vgs.span_bytes += RSX_VG_TABLE_BYTES + g_vgs.l.fresh_bytes;
++}
++static void ld_vgs_frame(void)   /* at each flip, from ld_vg_frame */
++{
++    if (g_vgs.mode <= 0) return;
++    if (++g_vgs.frames < 60) return;
++    const double n = (double)g_vgs.frames;
++    fprintf(stderr, "[vg-span] frame=%u mode=%d per-frame: block draws=%.1f spans=%.1f contained=%.1f (%.1fKB)"
++                    " copied-without=%.1fKB copied-with=%.1fKB (%s) slabs=%.2f forget-by-method=%.1f"
++                    " forget-lap-pass-slot-slab=%.1f verify-bad=%llu\n",
++            g_ld_frames, g_vgs.mode, g_vgs.draws / n, g_vgs.spans / n, g_vgs.contained / n,
++            g_vgs.contained_bytes / n / 1024.0, g_vgs.block_bytes / n / 1024.0, g_vgs.span_bytes / n / 1024.0,
++            g_vgs.mode == 3 ? "with = would be" : "with = copied", g_vgs.slabs / n, g_vgs.forget_method / n,
++            g_vgs.forget_stamp / n, g_vgs.verify_bad);
++    g_vgs.draws = g_vgs.spans = g_vgs.contained = g_vgs.contained_bytes = g_vgs.block_bytes = g_vgs.span_bytes = 0;
++    g_vgs.forget_method = g_vgs.forget_stamp = g_vgs.slabs = g_vgs.frames = 0;
++}
+ 
+ /* R&C patch 7012 (diagnostic, default off): LD_VTX_GPU_VERIFY=1 decodes every GPU-fetch draw on the CPU twice -- through
+  * the shared decode in rsx_vtx_gpu.h compiled as C over the block the walker uploads, and through the CPU fetch
+@@ -12214,6 +12304,7 @@ static void ld_vg_verify(const rsx_vertex_layout_plan* layout)
+ static void ld_vg_frame(void)   /* at each flip */
+ {
+     ld_vgr_frame();   /* R&C patch 7144 */
++    ld_vgs_frame();   /* R&C patch 7145 */
+     if (g_vg.on <= 0) return;
+     if (++g_vg.frames < 60) return;
+     const double n = (double)g_vg.frames;
+@@ -16367,6 +16458,20 @@ static void ld_glow_gpu_draw(u32 slot, u32 sampler, D3D12_GPU_DESCRIPTOR_HANDLE
+ static int g_glow_tc_done;   /* matches captured so far */
+ 
+ /* LD_GLOW_TC=N captures the first N matching draws (1-64; v2: the first match can be a zero-area instance). */
++/* R&C patch 7145: LD_GLOW_TC decodes with this draw's own table (dc.vg_d, block-relative rows) over a block host pointer;
++ * a kept block (7144) or a slab table (7145) is laid out differently, so the diagnostic gets a plain copy instead. */
++static const u8* ld_vg_plain_block(const u8* bound, int other_layout)
++{
++    static u8* buf; static u32 cap;
++    if (!other_layout) return bound;
++    if (cap < dc.vg_d.block_bytes) {
++        u8* n = (u8*)realloc(buf, dc.vg_d.block_bytes);
++        if (!n) return NULL;
++        buf = n; cap = dc.vg_d.block_bytes;
++    }
++    rsx_vg_write_block(&dc.vg_d, buf);
++    return buf;
++}
+ static int ld_glow_tc_active(void)
+ {
+     static int on = -1;
+@@ -16757,7 +16862,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     int vgr_way = (dc.vg && ld_vgr_mode()) ? ld_vgr_find() : -1;
+     /* patch 2076: the draw's block follows the payload at the next 256-byte offset of the ring (the ring offset
+      * stays 4-aligned: payload 4 n, padding <= 252, block a multiple of 16; 256 + block bounds it) */
+-    u64 draw_vb_bytes = draw_payload_bytes + (dc.vg && vgr_way < 0 ? 256u + (u64)dc.vg_d.block_bytes : 0u);
++    /* R&C patch 7145: span reuse for a draw that uploads its own block (LD_VG_SPAN_REUSE; 0 = today's block) */
++    int vgs = (dc.vg && vgr_way < 0 && !g.vbd && !dc.inl) ? ld_vgs_mode() : 0;
++    u64 draw_vb_bytes = draw_payload_bytes + (dc.vg && vgr_way < 0
++        ? 256u + (vgs ? ld_vgs_plan(vgs) : (u64)dc.vg_d.block_bytes) : 0u);
+     const u64 draw_ib_bytes = indexed ? (u64)n_tri * sizeof(u32) : 0;
+     const u64 vb_capacity = VERT_BUFFER_SIZE;
+     if (draw_vb_bytes > vb_capacity || draw_ib_bytes > INDEX_BUFFER_SIZE) {
+@@ -16789,6 +16897,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                 return;
+             }
+         }
++        if (dc.vg && !g.vbd && !dc.inl && ld_vgs_mode()) {   /* R&C 7145: the lap moved: plan again (a new slab) */
++            vgs = ld_vgs_mode();
++            draw_vb_bytes = draw_payload_bytes + 256u + ld_vgs_plan(vgs);
++            if (draw_vb_bytes > vb_capacity) {
++                g_ld_current_pso.valid = 0;
++                live_draw_csv_emit(prim, n_tri, "drop_vbring_oversize");
++                g_ld_stats.group_drop_ring++;
++                return;
++            }
++        }
+         g.ib_used = 0;
+         g.cb_used = 0;
+         g.ps_cb_used = 0;
+@@ -16812,9 +16930,14 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         vg_block_host = g.vb_mapped + g_vgr.e[vgr_way].off;
+     } else if (dc.vg) {
+         vg_block_off = (u32)((((u64)g.vb_used + draw_payload_bytes + 255u) & ~(u64)255u) - g.vb_used);
++        if (vgs == 1 || vgs == 2) {   /* R&C 7145: table in the slab, fresh spans only */
++            vg_block_host = ld_vgs_write(g.vb_used + vg_block_off);
++            if (g_vgr.mode > 0) vgr_store_off = g_vgs.tab;   /* 7144 keeps the table (its rows reach the same lap) */
++        } else {
+         vg_block_host = g.vb_mapped + g.vb_used + vg_block_off;
+         rsx_vg_write_block(&dc.vg_d, vg_block_host);
+         if (g_vgr.mode > 0) vgr_store_off = g.vb_used + vg_block_off;   /* R&C 7144 */
++        }
+     }
+     if (vd_hit) {
+         /* patch 2092: bound below */
+@@ -17899,6 +18022,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                                 : vb_src->lpVtbl->GetGPUVirtualAddress(vb_src) + g.vb_used;
+     const D3D12_GPU_VIRTUAL_ADDRESS vg_block_va = vgr_way >= 0   /* R&C 7144: a kept block lives in g.vb (no LD_VB_DEVICE) */
+         ? g.vb->lpVtbl->GetGPUVirtualAddress(g.vb) + g_vgr.e[vgr_way].off
++        : (vgs == 1 || vgs == 2) ? g.vb->lpVtbl->GetGPUVirtualAddress(g.vb) + g_vgs.tab   /* R&C 7145: the slab slot */
+         : vbv.BufferLocation + vg_block_off;   /* R&C 7013: the ring, always */
+     vbv.StrideInBytes = vertex_stride;
+     vbv.SizeInBytes = (u32)draw_payload_bytes;   /* patch 2076: the block after it is not vertex data */
+@@ -17958,7 +18082,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         ld_glow_gpu_draw(slots[0], smp_slots[0], table);
+         if (ld_glow_tc_active())
+             ld_glow_tc_draw(prim, indexed, n_tri, target, smp_slots[0], &sf, &vp, &dvp, &sc,
+-                            vp_layout, glow_tc_cb, dc.vg ? vg_block_host : NULL);
++                            vp_layout, glow_tc_cb, dc.vg ? ld_vg_plain_block(vg_block_host, vgr_way >= 0 || vgs == 1 || vgs == 2)
++                                                         : NULL);
+     }
+     if (oq_pred < 0) {
+         /* conditional render: the report says 0 samples, the RSX skips the draw */
+@@ -18090,6 +18215,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     g.ib_used += (u32)draw_ib_bytes;
+     }
+     if (vgr_store_off != 0xFFFFFFFFu && !vd_hit) ld_vgr_store(vgr_store_off);   /* R&C 7144: the block is in the ring for good */
++    if (vgs && !vd_hit) ld_vgs_commit(vgs);   /* R&C 7145: the slot and the fresh spans are in the ring for good */
+     ld_profile_note_ring_highwater();
+ }
+ 
+diff --git a/libs/video/rsx_vg_span_reuse.h b/libs/video/rsx_vg_span_reuse.h
+new file mode 100644
+index 0000000..c08350b
+--- /dev/null
++++ b/libs/video/rsx_vg_span_reuse.h
+@@ -0,0 +1,136 @@
++/*
++ * R&C patch 7145: reuse of uploaded GPU-fetch spans (LD_VG_SPAN_REUSE, default off; KZ3 patch 2076's blocks).
++ *
++ * A GPU-fetch block is the 512-byte attribute table and the raw guest bytes of the merged spans (rsx_vtx_gpu.h). Many
++ * draws read different element ranges of the same large guest vertex arrays: their blocks differ as a whole (patch
++ * 7144 reuses only whole blocks), but a span of a later draw often lies inside a span an earlier draw of the same
++ * vertex-ring lap already copied. Such a span is not copied again: the table row points at the earlier ring bytes.
++ *
++ * Mechanism (no shader, root signature or pipeline change): the shader reads the table at t20 + 0 and every span byte
++ * at t20 + base + e * stride (u32, unsigned, no negative offsets), so every span a table refers to must lie at or above
++ * the table. Tables therefore go into a slab, a run of 512-byte slots reserved in the vertex ring before any span the
++ * slab's tables may refer to: the draw that opens a slab places it right after its payload and its own fresh spans
++ * after the slab; later draws take the next slot and put their fresh spans at the ring cursor, above the slab. The
++ * span index is emptied whenever a slab is opened, so it only ever holds spans that lie above the current slab.
++ *
++ * Exactness: rsx_vg_plan gives row a the base first_at - first * stride and lim first_at + (last - first) * stride, with
++ * first_at = span.dst + (stable_base - span.src) inside span s (lim lies in [s.dst, s.dst + s.bytes): the element's
++ * bytes end inside the span). When span s's bytes sit at ring offset at_s and the table at ring offset tab, adding
++ * delta = at_s - tab - s.dst (mod 2^32) to base and lim moves every address base + e * stride by delta, so for every
++ * element e in [first, last] the shader reads ring offset at_s + (stable_base - s.src) + (e - first) * stride, a real
++ * offset >= tab (no u32 wrap), which holds the guest byte stable_base + (e - first) * stride: a contained span at
++ * at = entry.off + (src - entry.src) holds the same bytes as the entry's source range at that point, the same guest
++ * bytes a fresh copy would take, as long as those bytes did not change since the upload. That last condition is the
++ * caller's (live draw: the 7144 rules, same lap, frame slot and walker pass, no guest-visible write method in
++ * between; LD_VG_SPAN_REUSE=2 also compares the ring bytes with the guest on every reuse). The clamp keeps any
++ * address at or below lim, inside the ring. With no span reused and the table inline (tab = the block start, fresh
++ * spans from tab + 512) the bytes are exactly rsx_vg_write_block's (host test).
++ * Host test: port/rc/tests/run_vg_span_reuse_test.sh.
++ */
++#ifndef PS3RECOMP_RSX_VG_SPAN_REUSE_H
++#define PS3RECOMP_RSX_VG_SPAN_REUSE_H
++
++#include "rsx_vtx_gpu.h"
++
++#define RSX_VGS_WAYS 32u            /* spans kept per index (the most recent uploads) */
++#define RSX_VGS_NONE 0xFFFFFFFFu
++
++typedef struct rsx_vgs_entry { uintptr_t src; u32 bytes; u32 off; } rsx_vgs_entry;   /* off: ring offset of src */
++typedef struct rsx_vgs_index {
++    rsx_vgs_entry e[RSX_VGS_WAYS];
++    u32 n, next;                    /* entries in use (the first n), next slot to overwrite once full */
++    u32 epoch, pass; const void* mapped;   /* the lap, walker pass and frame slot the entries belong to */
++} rsx_vgs_index;
++
++static inline void rsx_vgs_clear(rsx_vgs_index* x) { x->n = 0; x->next = 0; }
++
++/* Forget the entries when the lap, the walker pass or the frame slot moved; returns 1 when entries were dropped. */
++static inline int rsx_vgs_check(rsx_vgs_index* x, u32 epoch, u32 pass, const void* mapped)
++{
++    if (x->epoch == epoch && x->pass == pass && x->mapped == mapped) return 0;
++    const int had = x->n != 0;
++    rsx_vgs_clear(x);
++    x->epoch = epoch; x->pass = pass; x->mapped = mapped;
++    return had;
++}
++
++/* The ring offset of src's first byte when [src, src + bytes) lies inside an indexed span, else RSX_VGS_NONE. */
++static inline u32 rsx_vgs_find(const rsx_vgs_index* x, const u8* src, u32 bytes)
++{
++    const uintptr_t s = (uintptr_t)src;
++    for (u32 i = 0; i < x->n; i++) {
++        const rsx_vgs_entry* en = &x->e[i];
++        if (s >= en->src && s - en->src <= en->bytes && bytes <= en->bytes - (u32)(s - en->src))
++            return en->off + (u32)(s - en->src);
++    }
++    return RSX_VGS_NONE;
++}
++
++static inline void rsx_vgs_add(rsx_vgs_index* x, const u8* src, u32 bytes, u32 off)
++{
++    rsx_vgs_entry* en;
++    if (x->n < RSX_VGS_WAYS) en = &x->e[x->n++];
++    else { en = &x->e[x->next]; x->next = (x->next + 1u) % RSX_VGS_WAYS; }
++    en->src = (uintptr_t)src; en->bytes = bytes; en->off = off;
++}
++
++/* Where each span of a draw goes: at[i] = its ring offset when reused (fresh[i] = 0), else its offset relative to the
++ * start of the draw's fresh-span area (fresh[i] = 1; placed as rsx_vg_plan places spans after the table: 16-byte
++ * steps plus the host address mod 4). fresh_bytes: the area's size, a multiple of 16. */
++typedef struct rsx_vgs_layout {
++    u32 at[RSX_DSP_NUM_VERTEX_ATTR];
++    u8 fresh[RSX_DSP_NUM_VERTEX_ATTR];
++    u32 fresh_bytes, n_reused, reused_bytes, verify_bad;
++} rsx_vgs_layout;
++
++/* x may be NULL (nothing reused). ring != NULL (LD_VG_SPAN_REUSE=2): every contained span's ring bytes are compared
++ * with its guest bytes first; a difference is counted in verify_bad and the span is copied fresh. */
++static inline void rsx_vgs_place(const rsx_vg_draw* d, const rsx_vgs_index* x, const u8* ring, rsx_vgs_layout* L)
++{
++    u64 cursor = 0;
++    L->n_reused = 0; L->reused_bytes = 0; L->verify_bad = 0;
++    for (u32 i = 0; i < d->n_span; i++) {
++        const rsx_vg_span* sp = &d->span[i];
++        u32 at = x ? rsx_vgs_find(x, sp->src, sp->bytes) : RSX_VGS_NONE;
++        if (at != RSX_VGS_NONE && ring && memcmp(ring + at, sp->src, sp->bytes)) { L->verify_bad++; at = RSX_VGS_NONE; }
++        if (at != RSX_VGS_NONE) {
++            L->at[i] = at; L->fresh[i] = 0; L->n_reused++; L->reused_bytes += sp->bytes;
++            continue;
++        }
++        cursor = ((cursor + 15u) & ~(u64)15u) + ((uintptr_t)sp->src & 3u);
++        L->at[i] = (u32)cursor; L->fresh[i] = 1;
++        cursor += sp->bytes;
++    }
++    L->fresh_bytes = (u32)((cursor + 15u) & ~(u64)15u);
++}
++
++/* Write the draw's table at ring offset tab (rows rebased to the spans' ring offsets) and its fresh spans from ring
++ * offset fresh_off on. ring = the ring's host base. Requires every span's ring offset >= tab (see the top). */
++static inline void rsx_vgs_write(const rsx_vg_draw* d, const rsx_vgs_layout* L, u8* ring, u32 tab, u32 fresh_off)
++{
++    u32 at[RSX_DSP_NUM_VERTEX_ATTR];
++    for (u32 i = 0; i < d->n_span; i++) {
++        at[i] = L->fresh[i] ? fresh_off + L->at[i] : L->at[i];
++        if (L->fresh[i]) memcpy(ring + at[i], d->span[i].src, d->span[i].bytes);
++    }
++    rsx_vg_attr t[RSX_DSP_NUM_VERTEX_ATTR];
++    memcpy(t, d->table, sizeof t);
++    for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++) {
++        if (!t[a].fmt) continue;
++        u32 i = 0;
++        while (i + 1u < d->n_span && !(t[a].lim >= d->span[i].dst && t[a].lim - d->span[i].dst < d->span[i].bytes)) i++;
++        const u32 delta = at[i] - tab - d->span[i].dst;
++        t[a].base += delta;
++        t[a].lim += delta;
++    }
++    memcpy(ring + tab, t, sizeof t);
++}
++
++/* After the draw committed its ring bytes: index its fresh spans. */
++static inline void rsx_vgs_commit(rsx_vgs_index* x, const rsx_vg_draw* d, const rsx_vgs_layout* L, u32 fresh_off)
++{
++    for (u32 i = 0; i < d->n_span; i++)
++        if (L->fresh[i]) rsx_vgs_add(x, d->span[i].src, d->span[i].bytes, fresh_off + L->at[i]);
++}
++
++#endif /* PS3RECOMP_RSX_VG_SPAN_REUSE_H */

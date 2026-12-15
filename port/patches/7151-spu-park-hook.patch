@@ -1,0 +1,55 @@
+R&C patch 7151 (2026-12-10, diagnostic, default off): a hook around each parked SPU channel read, for RC_IGJOB_PROF's
+park / cpu split (port/rc/a4o).
+
+Why: RC_IGJOB_PROF (patch 7128's hook) times each ig job call from open to close in host QPC time. The persistent
+server jobs (igCollBroad on spu0, igCollNarrow on spu1) stay inside their job call until the PPU's per-frame quit
+flag, so each shows ~0.93 SPU-s/s: frame time, not compute. The profile needs the part of a call its SPU host thread
+spends blocked waiting for another processor.
+Where the runtime blocks [read in code]: spu_ch_wait (spu_channels.c) is the only place an SPU host thread parks on a
+channel: rdch SPU_RdInMbox / RdSigNotify1/2, and RdEventStat with a nonzero event mask (the reservation-lost wait
+0x400 and the tag-status event 0x1), once blocking reads are on (g_spu_force_ch_block, set for the igPm interpreter by
+patch 7037). DMA completes synchronously (MFC_RdTagStat never blocks), and a GETLLAR poll loop that never reads a
+blocking channel is not a park (it is host CPU time).
+What:
+- runtime/spu/spu_channels.c: g_rc_spu_park_hook(ctx, channel, phase), null by default. spu_ch_wait calls it with
+  phase 0 once the read had no input and the thread is about to block, and with phase 1 after the read got its input
+  and the lockstep token is back (so a wait for the token counts as parked). The pointer is read once per wait, so a
+  hook installed mid-wait never sees a phase 1 without its phase 0. A stop request that leaves by longjmp skips phase 1.
+Off: one load of the null pointer per parked read; a read that completes at once is unchanged. Every title links it;
+only port/rc/a4o sets it, with RC_IGJOB_PROF=1.
+Test: port/rc/tests/run_spu_park_hook_test.sh (the real spu_channels.c: a job that parks ~30 ms in a blocking
+RdInMbox read fed from another thread reports park ~30 and cpu ~wall - 30 through a4o_jobdiag.h; reads with their input
+or no event mask call nothing; mutants without phase 1 / with phase 0 before the input test fail; a tree without 7151
+does not build) and run_a4o_jobdiag_test.sh (the accumulator and the [igjob] line). Host only: not run in the game.
+
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1535,10 +1535,19 @@
+     t_ft_busy0 = t1;
+ }
+ 
++/* R&C patch 7151 (diagnostic, default off): a hook around each parked channel read, for RC_IGJOB_PROF's park/cpu split
++ * (port/rc/a4o). phase 0 = this SPU host thread is about to block (the read had no input), phase 1 = the read got its
++ * input and the thread runs again (after the lockstep token is back). A read that completes at once calls nothing.
++ * A stop request that leaves the wait by longjmp skips phase 1 (the hook's own open job is abandoned the same way).
++ * Null = off: one load per parked read, none per read that does not block. Set by title glue. */
++void (*g_rc_spu_park_hook)(spu_context* ctx, uint32_t channel, int phase) = 0;
++
+ /* Block the calling SPU host thread until `channel` is readable. */
+ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+ {
+     if (!yz_ch_block() || spu_ch_ready(ctx, channel)) return;
++    void (*const park_hook)(spu_context*, uint32_t, int) = g_rc_spu_park_hook;   /* R&C patch 7151 */
++    if (__builtin_expect(park_hook != 0, 0)) park_hook(ctx, channel, 0);
+     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+ 
+     { static unsigned long bn = 0; unsigned long n = ++bn;
+@@ -1579,6 +1588,7 @@
+         }
+     }
+     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
++    if (__builtin_expect(park_hook != 0, 0)) park_hook(ctx, channel, 1);   /* R&C patch 7151 */
+     if (ft_t0) spu_ft_wait_span(ctx, channel, ft_t0);
+     ctx->status = SPU_STATUS_RUNNING;
+     /* R&C patch 7131: the parked read got its input: progress for the SPURS stuck watcher (cellSpurs.c). */

@@ -1,0 +1,106 @@
+R&C patch 7140 (2026-12-07): vertex HALF attributes keep denormals (IEEE half -> float), no flush to zero.
+
+Problem: every vertex HALF decoder (rsx_compact_be_f16 from upstream, its branch-free twin from KZ3 2074, the GPU
+fetch vg_fetch t==3 from 2076, rsx_rd_half_be in rsx_vertex_fetch.c and ld_be_f16 in rsx_live_draw.c) turned an
+exponent-0 half into a signed zero. A4O location 1: the prompt glow's attribute 2 (one half at +6 of an 8-byte vertex)
+is the billboard's rotation and the sign that spreads V over the disc; decoded as 0, sign() gives 0, V stays 0.5 on
+every pixel row and the round glow becomes a square (probe 7139 v2, a location 1 run of 2026-12-07, and a replay of the vertex program:
+V spans 0..1 once the value is the smallest positive half denormal). The FP half decoder
+(fp_half_to_float), ld_half and pd_half already kept denormals.
+Change: exponent 0 gives man * 2^-24 with the half's sign (exact in float) in all five decoders. Host test: both CPU
+decoders equal an IEEE reference for all 65,536 inputs (NaN payloads aside) and each other bit for bit.
+Default: on (no switch; it is the format's definition). Upstream candidate (pristine rsx_vertex_compact.c,
+rsx_vertex_fetch.c and live draw flush too); KZ3/KZ2/Toro carry 2074/2076 and need the same text.
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+index 74d0d94..4d074f0 100644
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -36,9 +36,11 @@ static float rsx_compact_be_f16(const u8* p)
+     const u32 exp = (h >> 10) & 0x1F;
+     const u32 man = h & 0x3FF;
+     u32 out;
+-    if (exp == 0)
+-        out = sign;
+-    else if (exp == 31)
++    if (exp == 0) {   /* R&C patch 7140: zero and denormals = man * 2^-24 (exact in float), not flushed to zero */
++        const float d = (float)man * 5.9604644775390625e-8f;
++        memcpy(&out, &d, sizeof(out));
++        out |= sign;
++    } else if (exp == 31)
+         out = sign | 0x7F800000u | (man << 13);
+     else
+         out = sign | ((exp + 112) << 23) | (man << 13);
+@@ -51,13 +53,19 @@ static float rsx_compact_be_f16(const u8* p)
+  * 65,536 inputs (tools/smoke/test_vtx_batch.c checks every one): exponents
+  * 1-30 give (h & 0x7FFF) << 13 plus a rebias of 112 << 23, exponent 31
+  * (Inf/NaN) the rebias 224 << 23 (31 + 224 = 255), exponent 0 (zero and
+- * denormals) the sign alone, as before. Selects compile to cmov/blend. */
++ * denormals) the sign alone, as before. Selects compile to cmov/blend.
++ * R&C patch 7140: exponent 0 now gives man * 2^-24 with the sign (IEEE half), in
++ * both decoders; the flush to zero lost tiny vertex values (A4O prompt glow). */
+ static inline float rsx_compact_be_f16_nb(const u8* p)
+ {
+     const u32 h = ((u32)p[0] << 8) | p[1];
+     const u32 e = h & 0x7C00u;
+     const u32 mag = ((h & 0x7FFFu) << 13) + (e == 0x7C00u ? (224u << 23) : (112u << 23));
+-    const u32 out = ((h & 0x8000u) << 16) | (e ? mag : 0u);
++    /* R&C patch 7140: exponent 0 = man * 2^-24 (zero and denormals, exact in float), not flushed to zero */
++    const float den = (float)(h & 0x3FFu) * 5.9604644775390625e-8f;
++    u32 den_bits;
++    memcpy(&den_bits, &den, sizeof(den_bits));
++    const u32 out = ((h & 0x8000u) << 16) | (e ? mag : den_bits);
+     float f;
+     memcpy(&f, &out, sizeof(f));
+     return f;
+diff --git a/libs/video/rsx_vtx_gpu.h b/libs/video/rsx_vtx_gpu.h
+index a5c7f33..1609232 100644
+--- a/libs/video/rsx_vtx_gpu.h
++++ b/libs/video/rsx_vtx_gpu.h
+@@ -66,7 +66,11 @@ VG_FN float vg_fetch(uint base, uint stride, uint fmt, uint lim, float dflt, uin
+         uint h = vg_be16(a + c * 2u); \
+         uint x = h & 0x7C00u; \
+         uint mag = ((h & 0x7FFFu) << 13u) + (x == 0x7C00u ? (224u << 23u) : (112u << 23u)); \
+-        return asfloat(((h & 0x8000u) << 16u) | (x != 0u ? mag : 0u)); \
++        if (x == 0u) { /* R&C 7140: zero and denormals = man * 2^-24 with the sign, not flushed */ \
++            float den = (float)(h & 0x3FFu) * 5.9604644775390625e-8f; \
++            return (h & 0x8000u) != 0u ? -den : den; \
++        } \
++        return asfloat(((h & 0x8000u) << 16u) | mag); \
+     } \
+     if (t == 4u) return VG_LUT(vg_b(a + c)); \
+     if (t == 7u) return (float)vg_b(a + c); \
+diff --git a/libs/video/rsx_vertex_fetch.c b/libs/video/rsx_vertex_fetch.c
+index 7d08c22..6dab518 100644
+--- a/libs/video/rsx_vertex_fetch.c
++++ b/libs/video/rsx_vertex_fetch.c
+@@ -20,7 +20,10 @@ float rsx_rd_half_be(const u8* p)
+ {
+     u16 h = (u16)((p[0] << 8) | p[1]);
+     u32 sgn = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;
+-    if (exp == 0)        f = sgn << 31;
++    if (exp == 0) {      /* R&C patch 7140: zero and denormals = man * 2^-24, not flushed to zero */
++        const float d = (float)man * 5.9604644775390625e-8f;
++        memcpy(&f, &d, 4); f |= sgn << 31;
++    }
+     else if (exp == 31)  f = (sgn << 31) | 0x7F800000u | (man << 13);
+     else                 f = (sgn << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+     float o; memcpy(&o, &f, 4); return o;
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 23bc80c..5f3bca7 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -12177,9 +12177,11 @@ static float ld_be_f16(const u8* p)
+     const u32 exp = (h >> 10) & 0x1F;
+     const u32 man = h & 0x3FF;
+     u32 out;
+-    if (exp == 0)
+-        out = sign;
+-    else if (exp == 31)
++    if (exp == 0) {   /* R&C patch 7140: zero and denormals = man * 2^-24 (exact in float), not flushed to zero */
++        const float d = (float)man * 5.9604644775390625e-8f;
++        memcpy(&out, &d, sizeof(out));
++        out |= sign;
++    } else if (exp == 31)
+         out = sign | 0x7F800000u | (man << 13);
+     else
+         out = sign | ((exp + 112) << 23) | (man << 13);

@@ -1,0 +1,37 @@
+R&C patch 8059 (2026-12-07): the draw engine scales fragment DDX/DDY by the sample grid of an antialiased target.
+
+Problem: the shared fragment decompiler emits DDX/DDY as ddx(v) * _rsx_deriv_scale.x / ddy(v) * _rsx_deriv_scale.y
+with the scale declared (1, 1) (KZ3 2143); only the D3D12 live draw rewrites it (ld_deriv_scale_apply). The draw
+engine holds an antialiased target at its sample grid (SET_SURFACE_FORMAT antialias: aa_sx x aa_sy samples per
+pixel; ToD's and A4O's 960x704 scene is 2x1, held at 1920x704) and already rewrites WPOS to count pixels on it
+(rsx_fp_apply_wpos_grid), but not the derivatives: a host derivative spans one sample where the RSX's spans a pixel,
+so DDX came out half as large on a 2x1 target. A program that divides by fwidth (KZ2's anti-aliased menu panels,
+2143's origin) then gets twice the slope.
+Change: when the target is antialiased (wpos_scaled: the grid is already part of the pipeline key), eng_pipeline_get
+calls rsx_fp_set_deriv_scale with the grid right after the WPOS rewrite; a program without DDX/DDY is unchanged (0),
+a rewrite that does not fit fails the pipeline as the other rewrites do. No key change.
+Default: on (no switch).
+ASSUMPTION (as 2143): DDY's sign follows the window y; the bottom-origin shader window flip of the KZ2 port is not
+ported. Guess, not checked: glslang's HLSL front end turns ddx/ddy into OpDPdx/OpDPdy for the Vulkan SPIR-V path.
+Mirrors: KZ3 2143 (from KZ2 2096; D3D12 live draw ld_deriv_scale_apply). Engine-side, general.
+Host test: port/rc/tests/run_engine_parity_tests.sh (test_engp_deriv.c links the decompiler: grids 2x1, 2x2, 4x1,
+1x2 rewrite the scale, a program without derivatives is untouched, an overflow fails). Which R&C program uses
+DDX/DDY on an antialiased target is unknown; not run in a game.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2635,6 +2635,14 @@
+         if (fi > 0 && wpos_scaled &&
+             rsx_fp_apply_wpos_grid(s_ps_hlsl, sizeof s_ps_hlsl, wpos_grid[0], wpos_grid[1]) < 0)
+             fi = -1;
++        /* R&C patch 8059 (KZ3 2143): DDX/DDY in pixels of the RSX's window. The
++         * target is held at its sample grid, so a host derivative spans one
++         * sample where the RSX's spans a pixel: scale it by the samples per
++         * pixel. The grid is already in the key (wpos_scaled); a program
++         * without DDX/DDY has no scale to rewrite (0). */
++        if (fi > 0 && wpos_scaled &&
++            rsx_fp_set_deriv_scale(s_ps_hlsl, sizeof s_ps_hlsl, (float)wpos_grid[0], (float)wpos_grid[1]) < 0)
++            fi = -1;
+         if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
+                                                 (const u32 (*)[3])unnorm_dim, cube_mask,
+                                                 vol_mask) < 0)

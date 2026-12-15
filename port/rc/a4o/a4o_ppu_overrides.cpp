@@ -43,8 +43,12 @@
  * time of the whole call (the job's own SPU work plus any wait inside it). The SPU is the SPURS SPU number of the host
  * thread (spu_gcmwin_spurs_spu, patch 7128; spu7 = outside a SPURS run). Once per second, one line per job that ran:
  * "[igjob] qpc=S IndexTrim ea 00CAC780 n 30 ms 391.0 max 41.20 | spu2 10/180.2 spu3 10/110.4 spu4 10/100.4"
- * (calls, total and longest call in ms, then calls/ms per SPU), busiest first. Off: no hook, one cached getenv test
- * per job wait. */
+ * (calls, total and longest call in ms, then calls/ms per SPU), busiest first, then (2026-12-10, runtime patch 7151's
+ * park hook g_rc_spu_park_hook) "| park P cpu C waits K | spu2 p/c ...": the part of the calls' wall time the SPU host
+ * thread spent blocked in a channel read (spu_ch_wait: rdch InMbox / SigNotify / EventStat with a mask, the
+ * reservation-lost wait included, lockstep token reacquire included), cpu = wall - park (compute, spins, DMA,
+ * preemption), the parked reads, and park/cpu per SPU. A persistent server job (igCollBroad, igCollNarrow) parked for
+ * work shows its frame time as park. Off: no hook, one cached getenv test per job wait. */
 #include "ppu_recomp.h"
 #include "ppu_overrides.h"
 #include "a4o_jobdiag.h"
@@ -70,6 +74,7 @@ struct spu_context;
 extern void (*g_rc_spu_bisl_hook)(struct spu_context* ctx, uint32_t return_pc, int phase);   /* runtime patch 7128 */
 void rc_spu_bisl_hook_ctx(const struct spu_context* ctx, int32_t* image_id, uint32_t* host_depth, const uint8_t** ls);
 int spu_gcmwin_spurs_spu(void);                            /* runtime patch 7128 */
+extern void (*g_rc_spu_park_hook)(struct spu_context* ctx, uint32_t channel, int phase);   /* runtime patch 7151 */
 }
 
 #ifdef PPU_OVERRIDE_007733F0
@@ -162,6 +167,7 @@ void ig_prof_hook(struct spu_context* sctx, uint32_t rp, int phase)
     if (phase == 1 && !t_ig_open.open) return;
     int32_t img; uint32_t depth; const uint8_t* ls;
     rc_spu_bisl_hook_ctx(sctx, &img, &depth, &ls);
+    img = rc_igjob_code_image_at(sctx, rp - 4);             /* the kernel's resident span (ctx image is -1 in igPm) */
     const long long now = rsx_perf_now();
     if (phase == 0) { rcjd::ig_open(&t_ig_open, img, rp, depth, ls, now); return; }
     const long long dt = rcjd::ig_close(&t_ig_open, rp, depth, now);
@@ -170,7 +176,7 @@ void ig_prof_hook(struct spu_context* sctx, uint32_t rp, int phase)
     static const double freq = perf_freq();
     if (!t_ig_snap) t_ig_snap = new rcjd::IgTab();          /* once per SPU host thread, only with RC_IGJOB_PROF=1 */
     const int r = rcjd::ig_shared_close(&g_ig, &g_ig_lock, freq, t_ig_open.code_ea, t_ig_open.name_ea, spu, dt, now,
-                                        t_ig_snap);
+                                        t_ig_snap, t_ig_open.park, t_ig_open.waits);
     /* the formatting and the stderr writes run after the lock is released */
     if (r & rcjd::IG_CLOSE_FIRST) {   /* proof that the hook matched the kernel's job call */
         char name[rcjd::NAME_MAX_LEN + 1];
@@ -180,6 +186,13 @@ void ig_prof_hook(struct spu_context* sctx, uint32_t rp, int phase)
     }
     if (r & rcjd::IG_CLOSE_REPORT) rcjd::ig_report(t_ig_snap, vm_base, (double)now / freq, 1000.0 / freq, stderr);
 }
+/* Runtime patch 7151: a parked channel read on this SPU host thread; counted only inside an open job call. */
+void (*g_ig_prev_park_hook)(struct spu_context*, uint32_t, int);
+void ig_park_hook(struct spu_context* sctx, uint32_t ch, int phase)
+{
+    if (g_ig_prev_park_hook) g_ig_prev_park_hook(sctx, ch, phase);
+    if (t_ig_open.open) rcjd::ig_park(&t_ig_open, phase, rsx_perf_now());
+}
 void ig_prof_arm()
 {
     static int armed = 0;
@@ -187,7 +200,10 @@ void ig_prof_arm()
     armed = 1;
     g_ig_prev_hook = g_rc_spu_bisl_hook;
     g_rc_spu_bisl_hook = ig_prof_hook;
-    fprintf(stderr, "[igjob] RC_IGJOB_PROF armed: kernel image %u job call return 0x%05X (runtime patch 7128 hook)\n",
+    g_ig_prev_park_hook = g_rc_spu_park_hook;
+    g_rc_spu_park_hook = ig_park_hook;
+    fprintf(stderr, "[igjob] RC_IGJOB_PROF armed: kernel image %u job call return 0x%05X (runtime patch 7128 hook, "
+            "7151 park hook)\n",
             (unsigned)rcjd::IG_KERNEL_IMAGE, (unsigned)rcjd::IG_JOBCALL_RET);
 }
 }   // namespace

@@ -1,0 +1,334 @@
+R&C patch 7142 (2026-12-07): live-draw surfaces keep the guest colour format's bytes per pixel; the window, gather
+and containment lookups use it instead of 4.
+
+Problem: A4O location 4 draws into a 960x704 target at pitch 960 that is CELL_GCM_SURFACE_B8 (format 9, 1 byte per
+pixel; measured in a location 1 draw dump of 2026-11-30, frame 12950 draw 5528, loc-4's
+0x1AD3180 inferred from it), and binds a 240x176 A8R8G8B8 texture at 0x1B00580 (pitch 960), its own post target
+inside the B8 buffer's footprint. ld_color_dxgi maps every colour format but FP16 / F_X32 to R8G8B8A8, surface_t kept
+no guest format, and every guest-byte to host-pixel step divided by 4: ld_colour_window windowed the texture at
+'(16,193)' of the B8 surface ('[alias-subrect] ... surface[14] 960x704 pitch=960 (4 B/texel)'), and 7129's
+'w * 4 > pitch' check refused it only by accident (evidence: the pitch review of 2026-12-07).
+Change (rsx_live_draw.c, new rsx_surface_bpp.h; needs 7141's rsx_window_offset.h table):
+1. surface_t.gbpp: the guest bytes per pixel of the colour format (B8 1; X1R5G5B5, R5G6B5, G8B8 2; X8R8G8B8,
+   A8R8G8B8, F_X32, X8B8G8R8, A8B8G8R8 4; FP16 8; FP32x4 16), set wherever surface_get takes a colour format:
+   current_surface, the MRT draw targets and the MRT clear targets (the latest declaration of a slot wins, as its
+   pitch does). 0 = unknown (surfaces made by copies and resolves): ld_surf_bytes falls back to the host format
+   (FP16 8, else 4), the old rule.
+2. ld_colour_window (7005/7129): the window rule is the pure rsx_ld_window_fit: candidate only when the texture's
+   texel bytes equal the surface's bytes per pixel, x = (byte in row) / bytes, unknown pitch = w * bytes, 7129's
+   refusals with the surface's bytes (host row wider than the pitch, wrap past the pitch, past the last row).
+3. ld_tex_gather (7134): sources with 4 bytes per pixel only (the A8R8G8B8 texture's).
+4. surface_containing (GPU blits) picks the closest base among the surfaces that hold the start pixel in their own
+   bytes (row and column: tiles side by side in one pitch are told apart), then refuses it unless it has the
+   blit's bytes per pixel and the rect fits it (rsx_ld_blit_pick). The resolve blit's source picks the closest base
+   whose rows reach the start row (row range, as before 7142), then refuses it unless it has the blit's bytes per
+   pixel (rsx_ld_resolve_pick). Refuters no fall-through to an older 4-byte surface lower down. The NV3089 blits that reach live draw are 4-byte: cellGcmSys.c
+   computes their addresses with 4 bytes per pixel. surface_containing took the first surface holding the rect before;
+   it now takes the closest base, as the resolve already did; a new blit destination is sized by its
+   source's bytes and takes its gbpp.
+5. surface_window (sub-rect alias): the surface's bytes (was 8 for FP16, else 4), so a 16-bit texture smaller than
+   an R5G6B5 surface of its pitch now gets its top-left window instead of the whole surface.
+6. Guest validation (patch 2017, ld_gv_geometry) refuses a surface whose guest bytes per pixel are not its 4/8-byte
+   host texel: its rows are not A8R8G8B8 / FP16 texels to decode.
+7141's present composition uses the same ld_surf_bytes, so a B8 surface inside a display buffer is not composed.
+Base-offset alias (texture at a surface's base, any format): checked, not changed. Same bytes per pixel (an R5G6B5
+target read as an R5G6B5 texture, the case named in the verdict) binds the surface texel for pixel: correct. Different
+bytes per pixel at the same base are format reinterpretations that other patches serve on purpose (2065: a
+Y16X16_FLOAT read of an FP16 surface); refusing them here would send those reads to guest bytes.
+Log: none new ('[surf-pitch] reject' as before, now with the surface's bytes; an A8R8G8B8 texture inside a B8 surface
+is skipped without a line, it is not a candidate).
+Default on, no switch (a correctness fix of the rule 7005/7129/7134 already apply; LD_CWIN=0, LD_SURF_PITCH_STRICT=0
+and LD_TEX_GATHER=0 still turn those lookups off).
+ASSUMPTION: no 16- or 8-bit NV3089 blit reaches the live-draw copies (they would need their bytes passed in).
+ASSUMPTION: loc-4's 0x1AD3180 target is B8 as in the loc-1 drawdump (strong; no loc-4 dump). Engine patch 8061's
+rsx_colour_window.h has the same 4-byte rule (fixed there by 8081).
+Host test: port/rc/tests/run_surf_bpp_test.sh (test_surf_bpp.c: 19 checks of the bytes table and rsx_ld_window_fit;
+the blit and resolve picks incl. 's and 's closest-base refusals and 's side-by-side tiles; static checks of the glue; 7 mutants caught). Not run in the game yet.
+
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -399,6 +399,7 @@
+     rsx_ui_provenance ui; /* always-on scheduled UI-transform ownership */
+     ID3D12Resource* fb_tex;   /* feedback copy, see surface_feedback_srv */
+     u32 pitch;                /* guest row pitch of colour target 0 (bytes), 0 = unknown */
++    u32 gbpp;                 /* R&C patch 7142: guest bytes per pixel of its colour format (B8 1 .. FP32x4 16), 0 = unknown */
+     u32 winoff;               /* R&C patch 7141: last declared through a non-zero window offset (gates the present compose) */
+     /* Top-left windows of the surface for smaller aliasing textures (see surface_window). */
+     struct { ID3D12Resource* tex; ID3D12Resource* src; u32 w, h, wgen, used; } swin[LD_SWIN_PER];
+@@ -5686,6 +5687,7 @@
+     const u32 t = s->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
+     const u32 p = s->pitch ? s->pitch : s->w * t;
+     if (!s->tex || !s->w || !s->h || p < s->w * t) return 0;
++    if (s->gbpp && s->gbpp != t) return 0;   /* R&C patch 7142: a B8 / 16-bit target's rows are not 4-byte texels */
+     *texel = t; *gp = p;
+     return 1;
+ }
+@@ -6625,9 +6627,13 @@
+ }
+ 
+ #include "rsx_window_offset.h"   /* R&C patch 7141 */
+-/* R&C patch 7141: guest bytes per pixel of a live surface, by its host format (FP16 8, everything else 4). */
++#include "rsx_surface_bpp.h"     /* R&C patch 7142 */
++/* R&C patch 7141: guest bytes per pixel of a live surface. Patch 7142: the guest colour format's, kept per surface
++ * (every colour format but FP16 and F_X32 shares the RGBA8 host format, so the host format cannot tell B8 from
++ * A8R8G8B8); unknown (a surface made by a copy or a resolve): by its host format, FP16 8, everything else 4. */
+ static u32 ld_surf_bytes(const surface_t* s)
+ {
++    if (s->gbpp) return s->gbpp;
+     return s->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
+ }
+ 
+@@ -6795,7 +6801,7 @@
+     if (!ld_swin_on() || !s->tex || !w || !h) return -1;
+     if (w == s->w && h == s->h) return -1;           /* exact-size alias: the whole surface, unchanged */
+     if (w > s->w || h > s->h) return -1;
+-    const u32 sb = s->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;   /* the surface formats live-draw creates */
++    const u32 sb = ld_surf_bytes(s);   /* R&C patch 7142: the guest colour format's bytes (was 8 for FP16, else 4) */
+     const u32 tb = ld_tex_texel_bytes(t->format);
+     if (t->dimension != 2u || t->cubemap || !(t->format & TEX_FMT_LINEAR) || !s->pitch ||
+         t->pitch != s->pitch || tb != sb) {
+@@ -6927,18 +6933,32 @@
+     return SRV_FEEDBACK_BASE + slot;
+ }
+ 
++/* R&C patch 7142: bytes per pixel of every NV3089 blit and resolve that reaches live draw: cellGcmSys.c computes the
++ * source and destination addresses it passes with 4 bytes per pixel (u0 * 4, out_x * 4). ASSUMPTION: a blit of a
++ * 16-bit or 8-bit format does not reach these copies in a title (not decoded; it would need its bpp passed in). */
++#define LD_BLIT_BYTES 4u
++
+ /* Find the live surface whose guest rows (at `pitch`) contain byte `abs`, with
+- * room for a w x h rect there. Returns the slot and the rect's origin. */
+-static int surface_containing(u32 location, u32 abs, u32 pitch, u32 w, u32 h,
+-                              u32* ox, u32* oy)
++ * room for a w x h rect there. Returns the slot and the rect's origin.
++ * R&C patch 7142: only a surface with the blit's bytes per pixel (`bpp`) matches: the blit's x counts its own pixels,
++ * and a surface of another size would place the rect at the wrong column and copy the wrong texels. */
++static rsx_ld_bsurf s_ld_bsurf[MAX_SURFACES];   /* R&C patch 7142 */
++static int ld_bsurf_fill(u32 location)
+ {
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         const surface_t* s = &g.surfaces[i];
+-        if (!s->tex || s->location != location || abs < s->offset) continue;
+-        const u32 d = abs - s->offset, y = d / pitch, x = (d % pitch) / 4u;
+-        if (x + w <= s->w && y + h <= s->h) { *ox = x; *oy = y; return (int)i; }
++        s_ld_bsurf[i].offset = s->offset; s_ld_bsurf[i].bytes = ld_surf_bytes(s);
++        s_ld_bsurf[i].w = s->w; s_ld_bsurf[i].h = s->h;
++        s_ld_bsurf[i].valid = s->tex && s->location == location;
+     }
+-    return -1;
++    return (int)g.n_surfaces;
++}
++static int surface_containing(u32 location, u32 abs, u32 pitch, u32 w, u32 h, u32 bpp,
++                              u32* ox, u32* oy)
++{
++    /* R&C patch 7142: the closest base holding the rect, refused unless its bytes per pixel are the blit's (x in the
++     * blit's pixels; was the first surface holding it, / 4 for every surface) */
++    return rsx_ld_blit_pick(s_ld_bsurf, ld_bsurf_fill(location), abs, pitch, w, h, bpp, ox, oy);
+ }
+ 
+ /* R&C patch 7005: a colour texture whose offset lies inside a live colour surface, not at its base.
+@@ -6992,19 +7012,19 @@
+     if (strict && target < g.n_surfaces && g.surfaces[target].location == t->location &&
+         g.surfaces[target].offset == t->offset) return -1;
+     int src = -1; u32 dx = 0, dy = 0;
++    const u32 tb = ld_tex_texel_bytes(t->format);   /* 4: A8R8G8B8 only (checked above) */
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         const surface_t* s = &g.surfaces[i];
+         if (!s->tex || s->location != t->location || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM) continue;
+-        const u32 gp = s->pitch ? s->pitch : s->w * 4u;
+-        if (gp != t->pitch || t->offset <= s->offset) continue;
+-        const u32 d = t->offset - s->offset, y = d / gp, x = (d % gp) / 4u;
+-        if ((d % gp) % 4u || y >= s->h || x >= s->w) continue;
+-        /* 7129: host texel (x,y) is guest byte y*gp + x*4 only when the host row fits the guest pitch; a window that
+-         * runs past the pitch would wrap into the next guest row, one past h would leave the surface. */
+-        if (strict && (s->w * 4u > gp || x + t->width > gp / 4u || y + t->height > s->h)) {
+-            ld_surf_pitch_reject(t, i, gp);
+-            continue;
+-        }
++        /* R&C patch 7142: texel (x,y) is surface pixel (x,y) only when both have the same guest bytes per pixel (A4O
++         * loc-4's 960x704 pitch-960 target is B8, 1 byte per pixel; 7129 refused it only by accident of w * 4).
++         * 7129: and only when the host row fits the guest pitch; a window that runs past the pitch would wrap into the
++         * next guest row, one past h would leave the surface (rsx_surface_bpp.h). */
++        u32 x = 0, y = 0;
++        const int fit = rsx_ld_window_fit(tb, t->offset, t->pitch, t->width, t->height, s->offset, s->pitch, s->w,
++                                          s->h, ld_surf_bytes(s), strict, &x, &y);
++        if (fit < 0) ld_surf_pitch_reject(t, i, s->pitch ? s->pitch : s->w * ld_surf_bytes(s));
++        if (fit <= 0) continue;
+         if (src < 0 || s->colour_gen > g.surfaces[src].colour_gen) { src = (int)i; dx = x; dy = y; }   /* the newest colour */
+     }
+     if (src < 0) return -1;
+@@ -7144,6 +7164,7 @@
+     for (u32 i = 0; i < g.n_surfaces && n < TG_MAX_SRC; i++) {
+         const surface_t* s = &g.surfaces[i];
+         if (!s->tex || s->location != t->location || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !s->colour_gen) continue;
++        if (ld_surf_bytes(s) != 4u) continue;   /* R&C patch 7142: same bytes per pixel as the A8R8G8B8 texture only */
+         const u32 gp = s->pitch ? s->pitch : s->w * 4u;
+         if (gp != t->pitch) continue;   /* 7129: a surface of another pitch never holds this texture's texels */
+         if ((u64)s->offset >= t_end || (u64)s->offset + (u64)gp * s->h <= t->offset) continue;
+@@ -7346,7 +7367,7 @@
+       if (!(s_csv_file && s_csv_gate_open)) n = 0;
+       else if (dir && r == 1 && n < 4) {
+           u32 dx, dy;
+-          const int di = surface_containing(dst_loc, dst_abs, dst_pitch, w, h, &dx, &dy);
++          const int di = surface_containing(dst_loc, dst_abs, dst_pitch, w, h, LD_BLIT_BYTES, &dx, &dy);
+           if (di >= 0) {
+               char path[MAX_PATH * 2];
+               snprintf(path, sizeof(path), "%s\\blit_f%06u_%u_dst%08X.ppm", dir, g_ld_frames, n,
+@@ -7652,15 +7673,10 @@
+     /* The CLOSEST base at or below the address: surfaces' guest ranges
+      * overlap (a stale surface at 0x0 "contains" 0x12804 too), and taking the
+      * first match copied every 0x10000 tile out of that black surface. */
+-    int si = -1; u32 gx = 0, gy = 0;
+-    for (u32 i = 0; i < g.n_surfaces; i++) {
+-        const surface_t* s = &g.surfaces[i];
+-        if (!s->tex || s->location != src_loc || src_abs < s->offset) continue;
+-        const u32 d = src_abs - s->offset;
+-        if (d / src_pitch >= 2u * s->h) continue;
+-        if (si >= 0 && g.surfaces[si].offset > s->offset) continue;
+-        si = (int)i; gx = (d % src_pitch) / 4u; gy = d / src_pitch;
+-    }
++    /* R&C patch 7142: refused when that surface is not 4 bytes per pixel (the resolve copies 4-byte pixels; no
++     * fall-through to a lower one) */
++    u32 gx = 0, gy = 0;
++    const int si = rsx_ld_resolve_pick(s_ld_bsurf, ld_bsurf_fill(src_loc), src_abs, src_pitch, LD_BLIT_BYTES, &gx, &gy);
+     if (si < 0) return 0;
+     /* Destination: the display buffer this tile writes into. */
+     int bi = -1;
+@@ -7763,14 +7779,15 @@
+ {
+     if (!g.ready || !src_pitch || !dst_pitch || !w || !h) return 0;
+     u32 sx, sy, dx = 0, dy = 0;
+-    const int si = surface_containing(src_loc, src_abs, src_pitch, w, h, &sx, &sy);
++    const int si = surface_containing(src_loc, src_abs, src_pitch, w, h, LD_BLIT_BYTES, &sx, &sy);
+     if (si < 0) return -1;            /* source is not a live surface */
+-    int di = surface_containing(dst_loc, dst_abs, dst_pitch, w, h, &dx, &dy);
++    int di = surface_containing(dst_loc, dst_abs, dst_pitch, w, h, LD_BLIT_BYTES, &dx, &dy);
+     if (di < 0) {
+-        const u32 slot = surface_get(dst_loc, dst_abs, dst_pitch / 4u, h,
++        const u32 slot = surface_get(dst_loc, dst_abs, dst_pitch / ld_surf_bytes(&g.surfaces[si]), h,   /* 7142 */
+                                      g.surfaces[si].fmt);
+         if (slot == LD_INVALID_SURFACE) return -2;
+         di = (int)slot;
++        if (!g.surfaces[di].gbpp) g.surfaces[di].gbpp = g.surfaces[si].gbpp;   /* 7142 */
+         if (w > g.surfaces[di].w || h > g.surfaces[di].h) return -3;
+     }
+     if (di == si) return -4;
+@@ -7814,6 +7831,7 @@
+     if (slot != LD_INVALID_SURFACE) {
+         g.surfaces[slot].pitch = sf.color_pitch[0];
+         g.surfaces[slot].winoff = sf.win_shifted & 1u;   /* R&C patch 7141 */
++        g.surfaces[slot].gbpp = rsx_surface_color_bytes(sf.color_format);   /* R&C patch 7142 */
+     }
+     return slot;
+ }
+@@ -16892,6 +16910,7 @@
+             if (s == LD_INVALID_SURFACE || s == target) break;
+             g.surfaces[s].pitch = msf.color_pitch[r];
+             g.surfaces[s].winoff = (msf.win_shifted >> r) & 1u;   /* R&C patch 7141 */
++            g.surfaces[s].gbpp = rsx_surface_color_bytes(msf.color_format);   /* R&C patch 7142 */
+             mrt[n_mrt++] = s;
+         }
+     }
+@@ -18071,6 +18090,7 @@
+               if (s == LD_INVALID_SURFACE || s == target) break;
+               g.surfaces[s].pitch = msf.color_pitch[rt];
+               g.surfaces[s].winoff = (msf.win_shifted >> rt) & 1u;   /* R&C patch 7141 */
++              g.surfaces[s].gbpp = rsx_surface_color_bytes(msf.color_format);   /* R&C patch 7142 */
+               g.list->lpVtbl->ClearRenderTargetView(g.list, rtv_handle(LD_SWAP_BUFFERS + s), col,
+                                                     n_crect, n_crect ? &crect : NULL);
+               ld_surface_note_write(s, LD_SURFACE_WRITE_CLEAR);
+--- /dev/null
++++ b/libs/video/rsx_surface_bpp.h
+@@ -0,0 +1,92 @@
++/* R&C patch 7142: live-draw colour windows by the surface's guest bytes per pixel.
++ *
++ * Live draw renders every colour format but FP16 and F_X32 into an RGBA8 host surface, so the host format cannot tell
++ * a B8 target (1 byte per pixel) from an A8R8G8B8 one (4). The window lookups (7005 ld_colour_window, 7129's checks)
++ * turned guest bytes into host pixels with a fixed 4: A4O location 4's 960x704 B8 target (pitch 960) looked like a
++ * 240-pixel-wide surface, and only 7129's 'w * 4 > pitch' test kept a 240x176 A8R8G8B8 texture inside its footprint
++ * from being windowed into it (pitch review, 2026-12-07). The surface now keeps its guest bytes per pixel
++ * (rsx_surface_color_bytes, rsx_window_offset.h) and the window rule uses them.
++ *
++ * Pure function so the host test can check it. */
++#ifndef RSX_SURFACE_BPP_H
++#define RSX_SURFACE_BPP_H
++
++#include <stdint.h>
++
++/* Whether a linear texture of `tex_bytes` guest bytes per texel at `tex_offset` (pitch `tex_pitch`, tw x th) reads a
++ * window of a colour surface at `s_offset` (guest pitch `s_pitch`, 0 = unknown, then s_w * s_bytes; host size
++ * s_w x s_h; `s_bytes` guest bytes per pixel), same location (the caller checks it), starting after its base.
++ * Returns 1 and the window's top-left pixel (*dx, *dy) when host pixel (x, y) of the surface is guest byte
++ * y * pitch + x * s_bytes and the texture lies inside it; 0 when the surface is not a candidate (other bytes per pixel,
++ * other pitch, at or before its base, not on a pixel, starting outside it); -1 when it is a candidate that 7129's
++ * checks (`strict`) refuse: the host row is wider than the pitch, the window would wrap past the pitch or run past
++ * the last row. */
++static inline int rsx_ld_window_fit(uint32_t tex_bytes, uint32_t tex_offset, uint32_t tex_pitch, uint32_t tw,
++                                    uint32_t th, uint32_t s_offset, uint32_t s_pitch, uint32_t s_w, uint32_t s_h,
++                                    uint32_t s_bytes, int strict, uint32_t* dx, uint32_t* dy)
++{
++    if (!tex_bytes || !s_bytes || tex_bytes != s_bytes || !tw || !th || !tex_pitch || !s_w || !s_h) return 0;
++    const uint32_t gp = s_pitch ? s_pitch : s_w * s_bytes;
++    if (gp != tex_pitch || tex_offset <= s_offset) return 0;
++    const uint32_t d = tex_offset - s_offset, y = d / gp, x = (d % gp) / s_bytes;
++    if ((d % gp) % s_bytes || y >= s_h || x >= s_w) return 0;
++    if (strict && ((uint64_t)s_w * s_bytes > gp || (uint64_t)x + tw > gp / s_bytes || (uint64_t)y + th > s_h))
++        return -1;
++    *dx = x;
++    *dy = y;
++    return 1;
++}
++
++/* The surfaces a blit or resolve can read from or write into: guest base, bytes per pixel, host size; valid = 0 for a
++ * slot that is empty or in another location (the caller's index is the slot). */
++typedef struct {
++    uint32_t offset, bytes, w, h;
++    int valid;
++} rsx_ld_bsurf;
++
++/* The live surface a blit rect lies in (w x h pixels of `bpp` bytes, at guest byte `abs`, row pitch `pitch`). First
++ * the surface: the closest base at or below `abs` that holds the start pixel in its own bytes, row and column (the
++ * first on a tie). The column matters: surfaces side by side in one pitch (tiles at base + k * tile bytes) all hold
++ * the start row, and the tile to the right has the closer base (refuter ). It is refused (-1) when its bytes per pixel are not the blit's (the
++ * blit's columns count its own pixels, so the origin and the copied texels would be wrong) or when the rect does not
++ * fit in it; a lower surface is never taken instead, it holds older, unrelated pixels (refuters 
++ * 2026-12-07/08). Returns the index and the origin. */
++static inline int rsx_ld_blit_pick(const rsx_ld_bsurf* s, int n, uint32_t abs, uint32_t pitch, uint32_t w, uint32_t h,
++                                   uint32_t bpp, uint32_t* x, uint32_t* y)
++{
++    if (!pitch || !bpp) return -1;
++    int best = -1;
++    for (int i = 0; i < n; i++) {
++        if (!s[i].valid || abs < s[i].offset) continue;
++        const uint32_t d = abs - s[i].offset;
++        if (d / pitch >= s[i].h || (uint64_t)(d % pitch) >= (uint64_t)s[i].w * s[i].bytes) continue;
++        if (best < 0 || s[i].offset > s[best].offset) best = i;
++    }
++    if (best < 0 || s[best].bytes != bpp) return -1;
++    const uint32_t d = abs - s[best].offset, ry = d / pitch, rx = (d % pitch) / bpp;
++    if ((uint64_t)rx + w > s[best].w || (uint64_t)ry + h > s[best].h) return -1;
++    *x = rx; *y = ry;
++    return best;
++}
++
++/* The source surface of a scaled resolve at guest byte `abs` (row pitch `pitch`): the closest base at or below it
++ * whose rows reach that row (within twice its host height: an antialiased source's rows), the last on a tie; refused
++ * (-1) when its bytes per pixel are not the resolve's `bpp` (no fall-through to a lower surface). */
++static inline int rsx_ld_resolve_pick(const rsx_ld_bsurf* s, int n, uint32_t abs, uint32_t pitch, uint32_t bpp,
++                                      uint32_t* x, uint32_t* y)
++{
++    if (!pitch || !bpp) return -1;
++    int best = -1;
++    for (int i = 0; i < n; i++) {
++        if (!s[i].valid || abs < s[i].offset) continue;
++        if ((abs - s[i].offset) / pitch >= 2u * s[i].h) continue;
++        if (best >= 0 && s[best].offset > s[i].offset) continue;
++        best = i;
++    }
++    if (best < 0 || s[best].bytes != bpp) return -1;
++    const uint32_t d = abs - s[best].offset;
++    *x = (d % pitch) / bpp; *y = d / pitch;
++    return best;
++}
++
++#endif

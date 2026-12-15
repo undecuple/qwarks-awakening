@@ -101,7 +101,8 @@ author's sister ports. Each patch header names its source.
   [#47](https://github.com/JonathanDC64/ps3recomp/pull/47) (from the Demon's Souls port), adapted in patches 1111 and
   2085: PPU stores that stay coherent with SPU lock-line reservations, and colour-mask writes with reserved bits.
 - **soyjxck:** [soyjxck/ps3recomp](https://github.com/soyjxck/ps3recomp) (from the Drakengard 3 port): patch 1091's
-  inline guest loads follow its per-page access byte (`ppu_vm_page.h`).
+  inline guest loads follow its per-page access byte (`ppu_vm_page.h`); commit 6b371aee reported the fragment
+  decoder's saturate-before-abs order that patch 2124 follows (fix written by the Killzone 3 port, no code copied).
 - **robbe1912:** [robbe1912/ps3recomp](https://github.com/robbe1912/ps3recomp) commit 0d03c8b5 (patch 2057, from the
   MotorStorm: Monument Valley port): the fragment decoder's third-source absolute modifier.
 - **feanor-noldorin:** item E1 of [issue #457](https://github.com/sp00nznet/ps3recomp/issues/457), the report that
@@ -134,6 +135,8 @@ translated game code, no assets and no keys. Players supply their own copy of ea
 - **No circumvention tools.** This repository ships no decryption or copy-protection circumvention tools, no keys
   and no instructions for decrypting game files. The port only reads a decrypted executable that players make
   themselves from their own copy of the game.
+- **Screenshots.** The images `assets/screen-*.jpg` are screenshots of this port running the games. The game imagery
+  in them belongs to Sony Interactive Entertainment and Insomniac Games and is shown only to illustrate the port.
 - **Contact.** If you hold rights in material you believe is in this repository, report it privately through this
   repository's *Security* tab (*Report a vulnerability*). Anything identified as infringing is removed while it is
   checked.

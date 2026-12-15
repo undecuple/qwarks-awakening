@@ -2,8 +2,8 @@
 
 > Ratchet & Clank (PS3) // Unofficial PC Port (static recompilation): an unofficial fan port that turns the PS3 games into native Windows programs, built from your own copy.
 
-Status: early work, not playable yet. Version 0.4.2: All 4 One runs faster and draws its
-fourth location without ghost frames, and the games' code moves to ps3recomp 0.19.0 (CHANGELOG).
+Status: early work, not playable yet. Version 0.4.3: the launcher accepts a disc folder under any name and
+says why it skips a disc image, and a game that cannot load its program says why (CHANGELOG).
 The launcher builds the games on your PC from your own copy. The project tested the Windows programs under Proton
 on Linux. A contributor reported a native Windows source build and Tools of Destruction boot (see the
 status table). The current focus is Ratchet & Clank: All 4 One. A scripted save run recorded movement

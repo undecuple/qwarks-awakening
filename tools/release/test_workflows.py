@@ -31,6 +31,21 @@ ports' tools/release/test_workflows.py (same author, MIT).
     --launcher on the native launcher that the launcher-linux job builds) and fetch_toolchain.py --check --strict,
     prepares the patched toolkit on native Windows, and cross-compiles the launcher (launcher-build) with the pinned
     Linux llvm-mingw and checks its imports;
+  - release.yml build provenance (0.4.3, 2026-12-11 review F1): a separate attest job (needs launcher, installer and
+    linux; launcher tags and the dry run) with no checkout and no run step downloads only their three artifacts
+    (actions/download-artifact, no GitHub token) and runs actions/attest-build-provenance (ATTEST_PIN, a 40-hex commit
+    with its tag in a comment) once, its subject-path naming exactly the six files publish releases (no glob);
+    the permission table PERMS is exact for every job: attest alone holds `id-token: write` and `attestations:
+    write`, the two publish jobs alone `contents: write`, the build jobs are back to their 0.4.2 permissions, nothing
+    else writes; publish needs attest; the docs tell players how to run `gh attestation verify`;
+  - release.yml tag on main (0.4.3, 2026-12-11 review F5): the launcher, linux and game-notes jobs (every job that
+    checks out code; publish and game-publish need them) run the same "Tag on main" step as their first step after the
+    checkout, before any build; run here against a fixture repository: a tag on main's head and on an older main commit
+    pass (one commit deep, as the checkout; main fetched as the step does), a tag on a side branch fails, a dispatch on a branch is not checked;
+  - the Windows host-test list (0.4.3; Project Helghast 0.1.13): release.yml's launcher job and ci.yml's release-tools-windows job
+    run the same script on tools/release/windows-tests.txt (every listed test exists, tools/release/test_*.py, once);
+    the ci job sets up as the launcher job does (windows-latest, LF, submodules, python3, PYTHONUTF8, bash) with
+    contents: read only; the script is run here on a fixture list (pass, a failing test named, an empty list, CRLF);
   - dependabot.yml: github-actions updates, weekly, grouped.
 
     python3 tools/release/test_workflows.py
@@ -52,6 +67,21 @@ if not os.path.isdir(GH):
 WF = os.path.join(GH, "workflows")
 FAILS = []
 USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)(.*)$")
+# actions/attest-build-provenance v4.2.2 (tag v4.2.2 = commit 4d101475..., read with gh api on 2026-12-14; the
+# sibling ports pin the same commit). A Dependabot bump changes both the pin and this line.
+ATTEST_PIN = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
+DOWNLOAD_PIN = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"   # v8.0.2 (gh api, 2026-12-14)
+# The exact permission block of every release.yml job, in order (F1: attest alone signs: the publish jobs alone
+# write contents; the build jobs as in 0.4.2).
+PERMS = {
+    "launcher": [("contents", "read")],
+    "linux": [("contents", "read")],
+    "installer": [("contents", "read"), ("actions", "read")],
+    "attest": [("contents", "read"), ("id-token", "write"), ("attestations", "write")],
+    "publish": [("contents", "write"), ("actions", "read")],
+    "game-notes": [("contents", "read")],
+    "game-publish": [("contents", "write"), ("actions", "read")],
+}
 
 
 def check(cond, what, detail=""):
@@ -108,12 +138,226 @@ def upload_paths(job):
     return [ln.strip() for ln in m.group(1).splitlines()] if m else []
 
 
+def job_perms(job):
+    """-> [(scope, level)] of a job's own `permissions:` block (comments after a value are ignored)."""
+    perms = re.search(r"^    permissions:\n((?:      [^\n]*\n)+)", job, re.M)
+    return re.findall(r"^      (\w[\w-]*):\s*(\w+)", perms.group(1), re.M) if perms else []
+
+
+def test_attest(js):
+    """F1 (2026-12-11 review): provenance for every published file, signed by a job that runs no build code."""
+    t = read(os.path.join(WF, "release.yml"))
+    top = re.search(r"^permissions:\n((?:  [^\n]*\n)+)", t, re.M)
+    tp = re.findall(r"^  (\w[\w-]*):\s*(\w+)", top.group(1), re.M) if top else []
+    check(tp == [("contents", "read")], "release.yml: top-level permissions are contents: read only", tp)
+    check(set(js) == set(PERMS), "release.yml: the permission table covers every job", sorted(js))
+    for job, body in js.items():
+        check(job_perms(body) == PERMS.get(job), f"release.yml: job {job} permissions are exactly {PERMS.get(job)}",
+              job_perms(body))
+    # every `: write` of the file sits in those blocks (none in a step, a with: or a second permissions block)
+    allw = re.findall(r"^\s+[\w-]+:\s*write\b", code(t), re.M)
+    check(len(allw) == sum(lv == "write" for v in PERMS.values() for _, lv in v) and "write-all" not in t,
+          "release.yml: no write permission outside the job permission blocks", allw)
+    signers = [j for j, b in js.items() if {("id-token", "write"), ("attestations", "write")} & set(job_perms(b))]
+    check(signers == ["attest"], "release.yml: attest is the only job with id-token: write or attestations: write", signers)
+    at = js.get("attest", "")
+    check("needs: [launcher, installer, linux]\n" in at
+          and "if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'launcher-v')" in at,
+          "release.yml: attest runs after the three build jobs, on launcher tags and the dry run")
+    steps = re.findall(r"^      - (?:name: [^\n]*\n        )?(uses|run): ?(\S*)", at, re.M)
+    check(steps == [("uses", DOWNLOAD_PIN)] * 3 + [("uses", ATTEST_PIN)],
+          "release.yml: attest is three artifact downloads, then one attest step; no checkout, no run step", steps)
+    check("actions/checkout" not in at and "run:" not in code(at) and "github-token" not in at and "secrets." not in at
+          and "GH_TOKEN" not in at and "env:" not in at,
+          "release.yml: attest checks out nothing, runs no script and passes no token (the actions' defaults only)")
+    names = re.findall(r"^          name: ([^\n]+)", at, re.M)
+    check(names == ["${{ needs.launcher.outputs.artifact }}", "${{ needs.installer.outputs.artifact }}",
+                    "${{ needs.linux.outputs.artifact }}"]
+          and at.count("path: ${{ runner.temp }}/release-assets\n") == 3,
+          "release.yml: attest downloads only the launcher, installer and linux artifacts, outside any checkout", names)
+    a = at.find(ATTEST_PIN)
+    w = re.search(r"subject-path: \|\n((?:            \S[^\n]*\n)+)", at[a:]) if a >= 0 else None
+    subj = [ln.strip() for ln in w.group(1).splitlines()] if w else []
+    # the files publish releases (all but SHA256SUMS, which publish makes from them), each by its job output
+    pub = js.get("publish", "")
+    cmd = re.search(r"gh release create ((?:[^\n]*\\\n)*[^\n]*)", code(pub))
+    rel = re.findall(r'"\$(\w+)"', re.sub(r"\\\n\s*", " ", cmd.group(1))) if cmd else []
+    env = dict(re.findall(r"^          (\w+): \$\{\{ (needs\.[\w.-]+) \}\}", pub, re.M))
+    want = ["${{ runner.temp }}/release-assets/${{ " + env.get(v, "?") + " }}" for v in rel if v != "GITHUB_REF_NAME"]
+    check(len(want) == 6 and subj == want and all("*" not in s for s in subj),
+          "release.yml: attest names exactly the six files publish releases (named by the jobs' outputs, no glob)",
+          (subj, want))
+    # each subject is a file its job uploads: the launcher zips, the setup exe, the tarball and the AppImage
+    up = {"launcher": upload_paths(js.get("launcher", "")), "linux": upload_paths(js.get("linux", ""))}
+    for s in subj:
+        m = re.search(r"needs\.(\w+)\.outputs\.(\w+)", s)
+        job, out = m.groups() if m else ("?", "?")
+        if out == "setup_exe":
+            ok = "path: build/release-out/${{ needs.launcher.outputs.setup_exe }}" in js.get("installer", "")
+        else:
+            ok = f"build/release-out/${{{{ steps.ver.outputs.{out} }}}}" in up.get(job, [])
+        check(ok, f"release.yml: attest subject {out} is a file its job uploads", s)
+    check("needs: [launcher, installer, linux, attest]" in pub,
+          "release.yml: publish needs attest (nothing is published unattested)")
+    for job in ("launcher", "linux", "installer", "publish", "game-notes", "game-publish"):
+        check("attest-build-provenance" not in js.get(job, ""), f"release.yml: {job} signs nothing")
+    docs = os.path.join(os.path.dirname(GH), "docs", "KNOWN_ISSUES.md")
+    check(os.path.isfile(docs) and "gh attestation verify FILE -R undecuple/qwarks-awakening" in read(docs),
+          "docs/KNOWN_ISSUES.md: players are told how to verify a download (gh attestation verify)")
+
+
+def tag_on_main_script(body):
+    m = re.search(r"- name: Tag on main[^\n]*\n\s+run: \|\n((?:          [^\n]*\n|\n)+)", body)
+    return textwrap.dedent(m.group(1)) if m else None
+
+
+def test_tag_on_main(js):
+    """F5 (2026-12-11 review): a release tag's commit must be on main, checked before anything is built."""
+    scripts = {}
+    for job in ("launcher", "linux", "game-notes"):
+        body = js.get(job, "")
+        steps = re.findall(r"^      - (?:name: ([^\n]+)|uses: (\S+))", body, re.M)
+        names = [n or u.split("@")[0] for n, u in steps]
+        i = next((k for k, n in enumerate(names) if n.startswith("Tag on main")), -1)
+        check(names.count(names[i]) == 1 if i >= 0 else False, f"release.yml: {job} has one Tag on main step", names)
+        check(i >= 0 and [n for n in names[:i] if n != "Line endings as committed"] == ["actions/checkout"],
+              f"release.yml: {job} checks the tag right after the checkout, before any other step", names[:i + 1])
+        s = tag_on_main_script(body)
+        check(s is not None and "git merge-base --is-ancestor \"$GITHUB_SHA\" origin/main" in s
+              and "+refs/heads/main:refs/remotes/origin/main" in s and '[ "$GITHUB_REF_TYPE" = tag ]' in s,
+              f"release.yml: {job} fetches main and refuses a tag whose commit is not on origin/main", s)
+        scripts[job] = s
+    check(len(set(scripts.values())) == 1, "release.yml: the three Tag on main steps are the same script")
+    check("needs: launcher" in js.get("installer", "") and "needs: [launcher, installer, linux, attest]" in js.get("publish", "")
+          and "needs: game-notes" in js.get("game-publish", ""),
+          "release.yml: every job that builds or publishes needs a job that ran Tag on main")
+    s = scripts.get("launcher")
+    bash, git = shutil.which("bash"), shutil.which("git")
+    check(bool(s and bash and git), "release.yml Tag on main: script, bash and git found for the run", (bash, git))
+    if not (s and bash and git):
+        return
+    with tempfile.TemporaryDirectory() as d:
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid", GIT_TERMINAL_PROMPT="0")
+
+        def g(*a, cwd):
+            r = subprocess.run([git, "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *a], cwd=cwd, env=env,
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode:
+                raise RuntimeError(f"git {a}: {r.stderr}")
+            return r.stdout.strip()
+
+        src, bare = os.path.join(d, "src"), os.path.join(d, "origin.git")
+        os.makedirs(src)
+        g("-c", "init.defaultBranch=main", "init", "-q", cwd=src)
+        sha = {}
+        for n in ("m1", "m2", "m3"):
+            g("commit", "-q", "--allow-empty", "-m", n, cwd=src)
+            sha[n] = g("rev-parse", "HEAD", cwd=src)
+        g("checkout", "-q", "-b", "side", sha["m1"], cwd=src)
+        g("commit", "-q", "--allow-empty", "-m", "s1", cwd=src)
+        sha["s1"] = g("rev-parse", "HEAD", cwd=src)
+        for tag, c in (("launcher-v9.9.9", "m3"), ("launcher-v9.9.8", "m2"), ("launcher-v9.9.7", "s1")):
+            g("tag", "-a", "-m", tag, tag, sha[c], cwd=src)
+        g("clone", "-q", "--bare", src, bare, cwd=d)
+
+        def run(tag, ref_type="tag", commit=None):
+            w = tempfile.mkdtemp(dir=d)
+            g("init", "-q", cwd=w)
+            g("remote", "add", "origin", bare, cwd=w)
+            # as actions/checkout: the one commit, one deep
+            g("fetch", "-q", "--no-tags", "--depth", "1", "origin", f"+refs/tags/{tag}:refs/tags/{tag}", cwd=w)
+            g("checkout", "-q", "--detach", tag, cwd=w)
+            # inside .git (not a work-tree file) and named relative to cwd, as test_version_step does on Windows
+            sp = os.path.join(w, ".git", "step.sh")
+            with open(sp, "w", newline="\n") as f:
+                f.write(s)
+            r = subprocess.run([bash, "-e", ".git/step.sh"], cwd=w, capture_output=True, text=True, timeout=120,
+                               env=dict(env, GITHUB_REF_TYPE=ref_type, GITHUB_REF_NAME=tag,
+                                        GITHUB_SHA=commit or g("rev-parse", "HEAD", cwd=w)))
+            fetched = subprocess.run([git, "rev-parse", "-q", "--verify", "origin/main"], cwd=w, env=env,
+                                     capture_output=True, text=True).returncode == 0
+            return r.returncode, r.stdout + r.stderr, fetched
+
+        rc, out, _ = run("launcher-v9.9.9")
+        check(rc == 0 and "is on origin/main" in out, "release.yml Tag on main: a tag on main's head passes", out)
+        rc, out, _ = run("launcher-v9.9.8")
+        check(rc == 0 and "is on origin/main" in out,
+              "release.yml Tag on main: a tag on an older main commit passes (one commit deep, main fetched)", out)
+        rc, out, _ = run("launcher-v9.9.7")
+        check(rc != 0 and "not on main" in out and sha["s1"] in out,
+              "release.yml Tag on main: a tag on a side branch fails with a clear error", out)
+        rc, out, fetched = run("launcher-v9.9.7", ref_type="branch")
+        check(rc == 0 and not fetched, "release.yml Tag on main: a dispatch on a branch is not checked (nothing fetched)",
+              out)
+
+
+WINLIST = "tools/release/windows-tests.txt"
+
+
+def host_tests_script(body):
+    m = re.search(r"- name: Host tests of the release tools\n(?:\s+#[^\n]*\n)*\s+run: \|\n((?:          [^\n]*\n)+)", body)
+    return textwrap.dedent(m.group(1)) if m else None
+
+
+def test_windows_tests(lj, cw):
+    """One list of Windows host tests, run by release.yml at a tag and by ci.yml on every push (Project Helghast 0.1.13)."""
+    lp = os.path.join(ROOT, *WINLIST.split("/"))
+    with open(lp, encoding="utf-8") as f:
+        listed = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+    check(listed and len(set(listed)) == len(listed) and all(re.fullmatch(r"tools/release/test_\w+\.py", x) for x in listed),
+          f"{WINLIST}: tools/release/test_*.py paths, each once", listed)
+    missing = [x for x in listed if not os.path.isfile(os.path.join(ROOT, *x.split("/")))]
+    check(not missing, f"{WINLIST}: every listed test exists", missing)
+    check("tools/release/test_workflows.py" in listed, f"{WINLIST}: lists test_workflows.py (it failed on Windows at the "
+          "0.4.2 tag)")
+    rs, cs = host_tests_script(lj), host_tests_script(cw)
+    check(rs is not None and WINLIST in rs and "for t in test_" not in rs,
+          f"release.yml: the launcher job's host tests come from {WINLIST}", rs)
+    check(cs is not None and cs == rs, "ci.yml: release-tools-windows runs release.yml's host-test script unchanged", (rs, cs))
+    check("runs-on: windows-latest" in cw and "runs-on: windows-latest" in lj and job_perms(cw) == [("contents", "read")]
+          and 'PYTHONUTF8: "1"' in cw and "shell: bash" in cw
+          and "git config --global core.autocrlf false" in cw and cw.index("core.autocrlf") < cw.index("actions/checkout")
+          and "git submodule update --init --depth 1 third_party/imgui third_party/ps3recomp" in cw
+          and "exec python" in cw and "pull_request" in read(os.path.join(WF, "ci.yml")).split("\njobs:")[0],
+          "ci.yml: release-tools-windows sets up as the launcher job (windows-latest, LF, submodules, python3, "
+          "PYTHONUTF8, bash), contents: read only, on push and pull_request")
+    if rs is None or not shutil.which("bash"):
+        check(False, "release.yml host-test script found and bash present for the run")
+        return
+    py = sys.executable.replace("\\", "/")
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "tools", "release"))
+        for n, body in {"test_a.py": "print('a ok')", "test_b.py": "print('b ok')",
+                        "test_bad.py": "raise SystemExit(1)"}.items():
+            with open(os.path.join(d, "tools", "release", n), "w") as f:
+                f.write(body + "\n")
+
+        def run(lines, crlf=False):
+            with open(os.path.join(d, *WINLIST.split("/")), "w", newline="\r\n" if crlf else "\n") as f:
+                f.write("\n".join(lines) + "\n")
+            with open(os.path.join(d, "step.sh"), "w", newline="\n") as f:
+                f.write(rs.replace("python3 ", f'"{py}" '))
+            r = subprocess.run([shutil.which("bash"), "-e", "step.sh"], cwd=d, capture_output=True, text=True, timeout=120)
+            return r.returncode, r.stdout + r.stderr
+
+        rc, out = run(["# c", "", "tools/release/test_a.py", "tools/release/test_b.py"])
+        check(rc == 0 and "a ok" in out and "b ok" in out and "2 Windows host tests passed" in out,
+              "host-test script: every listed test runs, comments and blank lines skipped", out)
+        rc, out = run(["tools/release/test_a.py", "tools/release/test_bad.py", "tools/release/test_b.py"])
+        check(rc != 0 and "test_bad.py" in out and "b ok" in out,
+              "host-test script: a failing test fails the step at the end and is named; the rest still run", out)
+        rc, out = run(["# nothing"])
+        check(rc != 0 and "no test listed" in out, "host-test script: an empty list fails", out)
+        rc, out = run(["tools/release/test_a.py"], crlf=True)
+        check(rc == 0 and "a ok" in out, "host-test script: a CRLF list still runs", out)
+
+
 def test_installer_job(ij, pub):
     """The installer job (0.3.1)."""
     check("needs: launcher" in ij and "if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'launcher-v')" in ij,
           "release.yml: installer runs after the launcher job, on launcher tags and the dry run")
-    perms = re.search(r"^    permissions:\n((?:      [^\n]*\n)+)", ij, re.M)
-    pl = re.findall(r"^      (\w[\w-]*):\s*(\w+)", perms.group(1), re.M) if perms else []
+    pl = job_perms(ij)
     check(sorted(pl) == [("actions", "read"), ("contents", "read")],
           "release.yml: installer is read-only (contents: read, actions: read for gh run download)", pl)
     check("runs-on: windows-2022" in ij and "core.autocrlf false" in ij and ij.index("core.autocrlf") < ij.index("actions/checkout"),
@@ -146,8 +390,7 @@ def test_linux_job(lx, pub):
     """The Linux launcher job (0.4.0, linux-launcher-plan.md s.6)."""
     check("if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'launcher-v')" in lx,
           "release.yml: linux runs on launcher tags and the dry run only")
-    perms = re.search(r"^    permissions:\n((?:      [^\n]*\n)+)", lx, re.M)
-    pl = re.findall(r"^      (\w[\w-]*):\s*(\w+)", perms.group(1), re.M) if perms else []
+    pl = job_perms(lx)
     check(pl == [("contents", "read")], "release.yml: linux is read-only", pl)
     check("runs-on: ubuntu-22.04" in lx, "release.yml: linux on ubuntu-22.04 (the oldest hosted Ubuntu: glibc 2.35)")
     check('[ "$v" != "$want" ]' in lx and "names.VERSION" in lx and "bump_version.py --agree" in lx,
@@ -228,16 +471,19 @@ def test_release():
     check(re.search(r"^concurrency:\n  group: release-\$\{\{ github\.ref \}\}\n  cancel-in-progress: false", t, re.M)
           is not None, "release.yml: one run per ref, never cancelled half-way")
     js = jobs(t)
-    check(set(js) == {"launcher", "linux", "installer", "publish", "game-notes", "game-publish"},
-          "release.yml: launcher, linux, installer, publish, game-notes and game-publish jobs", list(js))
+    check(set(js) == {"launcher", "linux", "installer", "attest", "publish", "game-notes", "game-publish"},
+          "release.yml: launcher, linux, installer, attest, publish, game-notes and game-publish jobs", list(js))
     for job, body in js.items():
         check(re.search(r"^    permissions:", body, re.M) is not None, f"release.yml: job {job} sets its own permissions")
-    writers = [j for j, b in js.items() if re.search(r"contents:\s*write", b)]
-    check(sorted(writers) == ["game-publish", "publish"], "release.yml: only the two publish jobs can write", writers)
+    writers = [j for j, b in js.items() if ("contents", "write") in job_perms(b)]
+    check(sorted(writers) == ["game-publish", "publish"], "release.yml: only the two publish jobs can write contents",
+          writers)
     lj, pub = js.get("launcher", ""), js.get("publish", "")
-    check("contents: write" not in lj and "actions: write" not in lj, "release.yml: the build job is read-only")
+    check(job_perms(lj) == [("contents", "read")], "release.yml: the build job is read-only", job_perms(lj))
+    test_attest(js)
+    test_tag_on_main(js)
     check("if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'launcher-v')" in pub
-          and "actions/checkout" not in pub and "needs: [launcher, installer, linux]" in pub,
+          and "actions/checkout" not in pub and "needs: [launcher, installer, linux, attest]" in pub,
           "release.yml: publish runs on launcher tag pushes only, after the build, with no checkout")
     check("if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'launcher-v')" in lj,
           "release.yml: the launcher builds on a launcher tag or the dry run only (a game tag builds nothing)")
@@ -328,7 +574,7 @@ def test_release():
           "release.yml: the launcher is built with its debug file split off and the symbols zip is packed from it")
     check("--python work/release/toolchain-cache/trees/python" in lj and "Python Software Foundation" in t[:t.index("\nname:")],
           "release.yml: the zip bundles the pinned Python embeddable package, credited to the PSF in the header")
-    check("for t in test_names" in lj and "test_workflows" in lj, "release.yml: host tests of the release tools run")
+    test_windows_tests(lj, jobs(read(os.path.join(WF, "ci.yml"))).get("release-tools-windows", ""))
 
 
 def test_game_jobs(gn, gp):
@@ -432,10 +678,12 @@ def test_ci():
     # never tested anything in CI. Now run-host-tests.sh in strict mode; the navigation test runs where a launcher is.
     rt = jobs(t).get("release-tools", "")
     check("RC_HOST_TESTS_STRICT=1 nix develop .#ci --command bash tools/run-host-tests.sh" in rt
-          and "ls tools/release/test_*.py" in rt and "git submodule update --init --depth 1 third_party/imgui" in rt,
+          and "for t in tools/release/test_*.py; do" in rt and "ls tools/release" not in rt
+          and "git submodule update --init --depth 1 third_party/imgui" in rt,
           "ci.yml: release-tools runs every release test through run-host-tests.sh in strict mode (SKIP fails)")
-    excl = re.findall(r"grep -vxF ((?:-e )?tools/release/test_\w+\.py(?: \\\n\s*-e tools/release/test_\w+\.py)*)", rt)
-    check(excl and re.findall(r"tools/release/test_\w+\.py", excl[0]) == ["tools/release/test_launcher_navigation.py"],
+    # (a glob loop, not `ls | grep`: shellcheck SC2010, 2026-12-14)
+    excl = re.findall(r'\[ "\$t" = (tools/release/test_\w+\.py) \] \|\| echo "\$t"', rt)
+    check(excl == ["tools/release/test_launcher_navigation.py"],
           "ci.yml: release-tools leaves out only the launcher navigation test", excl)
     allow = re.findall(r"#:allow-skip (\S+) (.+?)\"", rt)
     check([a for a, _ in allow] == ["tools/release/test_pe_imports.py"] and all(len(r) > 20 for _, r in allow),
