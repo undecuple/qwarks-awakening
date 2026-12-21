@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **This build is frozen.** Launcher 0.4.3 is the last release: there will be no more releases or fixes for it.
+> Work goes on as a new native port: the games' code recompiled to run in the Godot engine, built on your PC from your own disc, with no emulation. It is not public yet and has no date.
+> Every existing release stays downloadable. Issues stay open for help with the current build. Details: [#64](https://github.com/undecuple/qwarks-awakening/issues/64).
+
 <div align="center">
 
 <picture>
