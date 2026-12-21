@@ -8,12 +8,12 @@
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner.png, assets/banner@2x.png 2x">
   <img src="assets/banner.webp" srcset="assets/banner@2x.webp 2x" width="1280"
-       alt="Qwark's Awakening. Ratchet &amp; Clank (PS3) // Unofficial PC Port (static recompilation), built on your PC from your own game">
+       alt="Qwark's Awakening. Ratchet &amp; Clank (PS3) // Unofficial PC Port (moving to Godot), built on your PC from your own game">
 </picture>
 
 # Qwark's Awakening
 
-**Ratchet & Clank (PS3) // Unofficial PC Port (static recompilation): an unofficial fan port that turns the PS3 games into native Windows programs, built from your own copy.**
+**Ratchet & Clank (PS3) // Unofficial PC Port (moving to Godot): an unofficial fan port that is moving to the Godot engine, where the PS3 games' recompiled code will run, built on your PC from your own copy; the design goal is no emulation.**
 
 [![Release](https://img.shields.io/github/v/release/undecuple/qwarks-awakening?include_prereleases&filter=launcher-v*&style=flat-square&label=release&labelColor=0C101A&color=EAB75C)](https://github.com/undecuple/qwarks-awakening/releases)
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?style=flat-square&logo=discord&logoColor=white&labelColor=0C101A)](https://discord.gg/W8fMT78Q7k)
@@ -24,8 +24,8 @@
 [![Issues](https://img.shields.io/github/issues/undecuple/qwarks-awakening?style=flat-square&label=issues&labelColor=0C101A&color=A78BFA)](https://github.com/undecuple/qwarks-awakening/issues)
 <br>
 [![Status: early work](https://img.shields.io/badge/status-early%20work-EAB75C?style=flat-square&labelColor=0C101A)](#status)
-[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-64DCE8?style=flat-square&labelColor=0C101A)](#what-you-need)
-[![Renderer: Direct3D 12](https://img.shields.io/badge/renderer-Direct3D%2012-64DCE8?style=flat-square&labelColor=0C101A)](#how-it-works)
+[![Earlier builds: Windows x64](https://img.shields.io/badge/earlier%20builds-Windows%20x64-64DCE8?style=flat-square&labelColor=0C101A)](#what-you-need)
+[![Earlier builds' renderer: Direct3D 12](https://img.shields.io/badge/earlier%20builds%20renderer-Direct3D%2012-64DCE8?style=flat-square&labelColor=0C101A)](#how-it-works)
 [![CI](https://img.shields.io/github/actions/workflow/status/undecuple/qwarks-awakening/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0C101A&color=64DCE8)](https://github.com/undecuple/qwarks-awakening/actions/workflows/ci.yml)
 
 **[Download](https://github.com/undecuple/qwarks-awakening/releases/latest)** · **[Installing](#install)** · **[Known issues](docs/KNOWN_ISSUES.md)** · **[Report an issue](https://github.com/undecuple/qwarks-awakening/issues/new/choose)** · **[Building](docs/BUILDING.md)** · **[Linux](docs/LINUX.md)**
@@ -40,15 +40,16 @@
 *Qwark's Awakening* is a fan project's name, after a character from the series. It is not official and not
 affiliated with or endorsed by Sony Interactive Entertainment or Insomniac Games.
 
-**Status: early work, not playable yet.** Version <!-- version -->0.4.3<!-- /version -->: the launcher accepts a disc folder under any name and
-says why it skips a disc image, and a game that cannot load its program says why ([CHANGELOG](CHANGELOG.md)).
-The launcher builds the games on your PC from your own copy. The project tested the Windows programs under Proton
-on Linux. A contributor reported a native Windows source build and *Tools of Destruction* boot (see the
-[status table](#status)). The current focus is *Ratchet & Clank: All 4 One*. A scripted save run recorded movement
-in Luminopolis on 2026-11-24, and scripted save starts had reached locations 1–8 by 2026-11-30. *Tools of Destruction*,
-the earlier focus, was played by hand from its first level, with known bugs. Its work continues in another port effort
-and its results stay recorded here. Nobody has played either through. How far each other game gets in scripted runs is in the [status table](#status). No game is
-online yet ([ONLINE.md](docs/ONLINE.md)).
+**Status: early work, not playable yet.** The port is moving to a new route: the games' recompiled code will run in
+the Godot engine, built on your PC from your own disc dump and your own decrypted executable; the design goal is no
+emulation.
+*Ratchet & Clank*, the first game of the PS3 *Ratchet & Clank Collection*, comes first. Its main-CPU code is lifted,
+and the library built from it loads in Godot. No level boots in Godot yet; the new route is work in progress, not
+public yet, and has no release or date ([ROADMAP](docs/ROADMAP.md)). The earlier Windows builds, made with the previous
+approach, are frozen: launcher <!-- version -->0.4.3<!-- /version --> was the last release ([CHANGELOG](CHANGELOG.md)),
+and there will be no more releases or fixes for them. Every existing release stays downloadable.
+How far each game got with them is in the [status table](#status); nobody played a game through. No game is online yet
+([ONLINE.md](docs/ONLINE.md)).
 
 <div align="center">
 
@@ -65,6 +66,10 @@ Contents: [Install](#install) · [Status](#status) · [Settings, controllers and
 <p align="center"><img src="assets/divider-plate.png" width="900" alt=""></p>
 
 ## Install
+
+The Godot route is not public yet and has no release. What you can install today is the earlier Windows builds'
+launcher: launcher 0.4.3 was the last release, and there will be no more releases or fixes for it. Every existing
+release stays downloadable.
 
 The launcher lists the games, finds your files, builds a game from your own copy and starts it. The full Windows
 setup includes Python and the compiler. On Linux you need system Python and a Vulkan driver for games. The launcher
@@ -171,7 +176,8 @@ follow [docs/BUILDING.md](docs/BUILDING.md) (native Windows or Linux with Nix).
 
 | Claim | Proof |
 |---|---|
-| Native code, not an emulator: the game's main-CPU (PPU) code and its SPU programs are recompiled to C ahead of time | [How it works](#how-it-works), [BUILDING.md](docs/BUILDING.md) |
+| The new route will run the recompiled game code in the Godot engine, built on your PC from your own copy; the design goal is that nothing is emulated. In progress: the main-CPU code of *Ratchet & Clank* is lifted and its library loads in Godot; no level boots yet | [ROADMAP](docs/ROADMAP.md), [How it works](#how-it-works) |
+| Earlier Windows builds: native code, not an emulator: the game's main-CPU (PPU) code and its SPU programs are recompiled to C ahead of time | [How it works](#how-it-works), [BUILDING.md](docs/BUILDING.md) |
 | One runtime and one set of tools for the whole PS3 series, one program per game | [Status](#status), [FEATURE-PARITY.md](docs/FEATURE-PARITY.md) |
 | Insomniac's SPU job code runs recompiled: *A Crack in Time*'s loading screen went from about 3 to about 17 frames per second (scripted runs, 2026-11-04; a loading screen, not play) | [CHANGELOG 0.2.1](CHANGELOG.md) |
 | Built from your own copy; no game code or data is shipped or downloaded (the launcher's cover-art switch, opt-in and not wired yet, will fetch cover images from IGDB.com) | [NOTICE.md](NOTICE.md), [requirements.md](docs/requirements.md) |
@@ -181,6 +187,10 @@ follow [docs/BUILDING.md](docs/BUILDING.md) (native Windows or Linux with Nix).
 <p align="center"><img src="assets/divider-orbit.png" width="900" alt=""></p>
 
 ## Status
+
+The Godot route has no game runs yet: *Ratchet & Clank*'s library loads in Godot, and the next step is its first
+level ([ROADMAP](docs/ROADMAP.md)). Everything below is the earlier Windows builds, the previous approach: every existing
+release stays downloadable, but there will be no more releases or fixes for them (launcher 0.4.3 was the last). In their tables, "first target" is *All 4 One*, their last focus.
 
 | Platform | How it runs | Renderer | State | Tested on |
 |---|---|---|---|---|
@@ -226,11 +236,11 @@ What a release means: [docs/RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
 
 Planned work ([ROADMAP](docs/ROADMAP.md)):
 
-- first, *All 4 One*: verify combat, complete levels and play through by hand;
-- an in-game settings menu;
-- fill the gaps in the other games;
-- a native Linux build with Vulkan;
-- online play through [re-psn](docs/ONLINE.md);
+- first, *Ratchet & Clank* on the Godot route: its first level boots in Godot, without audio or online;
+- then its pictures, audio and saves, and play by hand;
+- then the other games on the same route;
+- PC options such as display settings and rebindable controls in a menu;
+- online play, later on the same route ([ONLINE.md](docs/ONLINE.md));
 - if it proves possible, an optional co-op mode in the style of *All 4 One* for the single-player games.
 
 Gameplay changes stay optional.
@@ -239,7 +249,7 @@ Gameplay changes stay optional.
 
 ## Settings and known issues
 
-There is no in-game settings menu yet. Each game keeps its own `keybinds.ini`, `display.ini` and `settings.ini`.
+In the earlier Windows builds there is no in-game settings menu. Each game keeps its own `keybinds.ini`, `display.ini` and `settings.ini`.
 Display and control settings for all games go in `shared/display.ini` and `shared/keybinds.ini` in the data folder. A
 key in a game's own file wins. Alt+Enter toggles fullscreen, and each game remembers its window's place and size.
 
@@ -250,7 +260,7 @@ Controllers: pads are read through SDL3.
 - Mouse look: off unless `[mouse] look = on` is set in `keybinds.ini`; checked in scripted runs only.
 - Other pads SDL3 supports (Xbox, DualSense, Switch Pro and others): not tested.
 
-Known issues in *Tools of Destruction*:
+Known issues in *Tools of Destruction* (earlier Windows builds):
 
 - The picture flickers inside one cave on Fastoon.
 - Level loads stall while graphics pipelines are built; the game's own graphics-stall notice can show during them.
@@ -296,6 +306,20 @@ donations in this project's name is not us.
 
 ## How it works
 
+**The Godot route** (work in progress, *Ratchet & Clank* first; not public yet):
+
+- PPU (main CPU code): lifted to C ahead of time from the decrypted executable and built into a library that the
+  Godot engine loads; the build checks the executable by its hash. Done for *Ratchet & Clank*: the library loads in
+  Godot. For players, this build is planned to run on your own PC from your own copy.
+- SPU (Cell co-processor code): the game's SPU jobs become native code (planned).
+- System software: the PS3 libraries the game calls become native services of the port (planned).
+- Graphics: the game's drawing is taken above the PS3's graphics command stream and drawn with Godot's renderer
+  (planned).
+- The design goal is no emulator and no keys, needed or shipped: you supply your own disc dump and the decrypted
+  executable made from your own copy.
+
+**The earlier Windows builds** (the launcher and its releases; launcher 0.4.3 was the last release, with no more releases or fixes):
+
 - PPU (main CPU code): lifted to C ahead of time by [ps3recomp](https://github.com/sp00nznet/ps3recomp) and
   compiled into the Windows program. No CPU emulator runs for the main game code at play time.
 - SPU (Cell co-processor code): the build finds the game's SPU programs in your `EBOOT.elf` and lifts them to C
@@ -335,7 +359,7 @@ Bug reports, fixes and questions are welcome through this repository's issues; s
 
 ### Related projects
 
-[ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT): the recompiler and runtime this port is built on.
+[ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT): the recompiler and runtime the earlier Windows builds are built on.
 
 Sister ports, by the same maintainer and made the same way:
 [Project Helghast](https://github.com/undecuple/project-helghast) (Killzone 3) and

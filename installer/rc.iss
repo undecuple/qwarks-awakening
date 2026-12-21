@@ -37,7 +37,7 @@
 #define AppDirName "Qwark's Awakening"
 ; the same name for Pascal string literals in [Code] (the apostrophe doubled)
 #define AppDirNameP StringChange(AppDirName, "'", "''")
-#define AppDescription "Ratchet & Clank (PS3) // Unofficial PC Port (static recompilation)"
+#define AppDescription "Ratchet & Clank (PS3) // Unofficial PC Port (moving to Godot)"
 #define AssetStem "Qwarks-Awakening"
 #define LauncherExe "Qwarks-Awakening-launcher.exe"
 #define RepoURL "https://github.com/undecuple/qwarks-awakening"

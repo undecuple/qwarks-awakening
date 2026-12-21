@@ -1,16 +1,17 @@
 # Qwark's Awakening
 
-> Ratchet & Clank (PS3) // Unofficial PC Port (static recompilation): an unofficial fan port that turns the PS3 games into native Windows programs, built from your own copy.
+> Ratchet & Clank (PS3) // Unofficial PC Port (moving to Godot): an unofficial fan port that is moving to the Godot engine, where the PS3 games' recompiled code will run, built on your PC from your own copy; the design goal is no emulation.
 
-Status: early work, not playable yet. Version 0.4.3: the launcher accepts a disc folder under any name and
-says why it skips a disc image, and a game that cannot load its program says why (CHANGELOG).
-The launcher builds the games on your PC from your own copy. The project tested the Windows programs under Proton
-on Linux. A contributor reported a native Windows source build and Tools of Destruction boot (see the
-status table). The current focus is Ratchet & Clank: All 4 One. A scripted save run recorded movement
-in Luminopolis on 2026-11-24, and scripted save starts had reached locations 1–8 by 2026-11-30. Tools of Destruction,
-the earlier focus, was played by hand from its first level, with known bugs. Its work continues in another port effort
-and its results stay recorded here. Nobody has played either through. How far each other game gets in scripted runs is in the status table. No game is
-online yet (ONLINE.md).
+Status: early work, not playable yet. The port is moving to a new route: the games' recompiled code will run in
+the Godot engine, built on your PC from your own disc dump and your own decrypted executable; the design goal is no
+emulation.
+Ratchet & Clank, the first game of the PS3 Ratchet & Clank Collection, comes first. Its main-CPU code is lifted,
+and the library built from it loads in Godot. No level boots in Godot yet; the new route is work in progress, not
+public yet, and has no release or date (ROADMAP). The earlier Windows builds, made with the previous
+approach, are frozen: launcher 0.4.3 was the last release (CHANGELOG),
+and there will be no more releases or fixes for them. Every existing release stays downloadable.
+How far each game got with them is in the status table; nobody played a game through. No game is online yet
+(ONLINE.md).
 
 Qwark's Awakening is a fan project's name, after a character from the series. It is not official and not
 affiliated with or endorsed by Sony Interactive Entertainment or Insomniac Games.

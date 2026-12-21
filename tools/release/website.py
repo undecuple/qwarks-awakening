@@ -44,23 +44,27 @@ REPO = names.REPO_URL
 BLOB = REPO + "/blob/main/"
 
 # Words the page adds itself (everything else is taken from the public files).
-NAV = [("status", "Status", "How far each game gets, from the README's own tables."),
-       ("screens", "Screens", "Scripted runs of Tools of Destruction, whole frames."),
+NAV = [("status", "Status", "Where the Godot route stands, and how far the earlier builds got."),
+       ("screens", "Screens", "The earlier Windows build: scripted runs of Tools of Destruction."),
        ("about", "About", "What this is, how it works, and how AI was used."),
        ("changelog", "Changelog", "The newest release notes."),
-       ("objectives", "Objectives", "What is planned, in rough order. No dates."),
-       ("install", "Install", "The launcher builds each game from your own copy."),
+       ("objectives", "Objectives", "The Godot route first, in rough order. No dates."),
+       ("install", "Install", "The earlier Windows builds' launcher: frozen, 0.4.3 was the last release."),
        ("requirements", "Requirements", "What you need to build and run the port."),
        ("channels", "Official channels", "Where releases and help come from.")]
 INTRO = {
     "status": "What the README says today, word for word.",
-    "screens": ("Tools of Destruction running in the port: the Windows program under Proton on Linux, in scripted runs of "
-                "November 2026, none played by hand. The box at the top left of each shot is the frame "
-                "rate (frames presented per second, a 10-second average); the bar at the bottom names the shot."),
+    "screens": ("The Godot route has no pictures yet: shots of it come once it draws the game. These are the earlier "
+                "Windows build, made with the previous approach: Tools of Destruction as a Windows program under "
+                "Proton on Linux, in scripted runs of November 2026, none played by hand. The box at the top left of "
+                "each shot is the frame rate (frames presented per second, a 10-second average); the bar at the bottom "
+                "names the shot."),
     "about": "",
     "changelog": "Newest first. The full file is on GitHub.",
-    "objectives": "What is planned, in rough order. No dates.",
-    "install": "No game program is released: the launcher builds it on your PC from your own copy of the game.",
+    "objectives": "The Godot route first, then the rest, in rough order. No dates.",
+    "install": ("The Godot route is not public yet and has no release. The launcher here belongs to the earlier "
+                "Windows builds, which are frozen: launcher 0.4.3 was the last release, with no more releases or fixes; "
+                "every existing release stays downloadable. It builds each game on your PC from your own copy."),
     "requirements": "What you need to build and run the port.",
     "channels": "",
 }
@@ -68,26 +72,26 @@ CREDIT = ("Game imagery © Sony Interactive Entertainment. <em>Ratchet &amp; Cla
           "developed by Insomniac Games.")
 FONT_NOTE = ('Fonts: Adwaita Sans and Adwaita Mono, under the <a href="fonts/OFL-adwaita.txt">SIL Open Font License</a>, '
              'served from this site: the page makes no request to any other site.')
-# Objectives > The other games: the per-game table lives in Status (from the README); the page points there once.
-OTHER_GAMES_POINTER = 'The state of every game is in the <a href="#status">Status</a> table.'
+# Objectives > The earlier Windows builds > The other games: the per-game table lives in Status (from the README); the page points there once.
+OTHER_GAMES_POINTER = 'How far every game got with the earlier builds is in the <a href="#status">Status</a> table.'
 GALLERY = [  # (file in public/assets, caption, alt)
-    ("screen-metropolis.jpg", "Metropolis, the first level, after the glow fix (a new game, scripted, no input, 2026-11-10)",
+    ("screen-metropolis.jpg", "Earlier Windows build: Metropolis, the first level, after the glow fix (a new game, scripted, no input, 2026-11-10)",
      "Ratchet in a sunlit Metropolis plaza among trees and planters, a domed tower and airships behind"),
-    ("screen-fight-festival.jpg", "The Imperial Fight Festival, started directly with the game's developer level option, scripted, no input, 2026-11-13",
+    ("screen-fight-festival.jpg", "Earlier Windows build: the Imperial Fight Festival, started directly with the game's developer level option, scripted, no input, 2026-11-13",
      "Ratchet on the arena's platforms in the rain, a giant wheel and purple and yellow towers behind"),
-    ("screen-apogee.jpg", "Apogee Space Station, started directly with the game's developer level option, scripted, no input, 2026-11-13",
+    ("screen-apogee.jpg", "Earlier Windows build: Apogee Space Station, started directly with the game's developer level option, scripted, no input, 2026-11-13",
      "Ratchet on a dark asteroid below the space station, blue crystals and a round pod nearby"),
-    ("screen-space-combat.jpg", "The first space combat, started directly with the game's developer level option, scripted, no input, 2026-11-13",
+    ("screen-space-combat.jpg", "Earlier Windows build: the first space combat, started directly with the game's developer level option, scripted, no input, 2026-11-13",
      "Ratchet's ship among asteroids and purple clouds, enemy fighters ahead and a tutorial message on the auto-lock"),
-    ("screen-sargasso.jpg", "Sargasso, started directly with the game's developer level option, scripted, no input, 2026-11-13",
+    ("screen-sargasso.jpg", "Earlier Windows build: Sargasso, started directly with the game's developer level option, scripted, no input, 2026-11-13",
      "Ratchet in a swamp meadow under a large moon, the Smuggler beside him"),
-    ("screen-pirate-base.jpg", "The pirate base, started directly with the game's developer level option, scripted, no input, 2026-11-13",
+    ("screen-pirate-base.jpg", "Earlier Windows build: the pirate base, started directly with the game's developer level option, scripted, no input, 2026-11-13",
      "Ratchet near his ship in a dark jungle cove, a domed building among the trees"),
 ]  # docs/checkpoints shots whole: every public image keeps the overlay bar (commit, what, link); the fps box is optional
 GAUGE_TICKS = 24   # ticks around the progress dial
 # Status label shown beside a game's State text in the Status table (label, glyph); picked from the State text.
 # The last value picks the pill: accent for work done or under way, neutral for work not started.
-GAME_LABELS = [("first target", "In progress", "▶", True), ("ppu code lifted", "Lifted", "◐", True),
+GAME_LABELS = [("first target", "Last focus", "◐", False), ("ppu code lifted", "Lifted", "◐", True),
                ("planned", "Planned", "○", False), ("last", "Last", "○", False)]
 ROADMAP_LABELS = {"done": ("Done", "✓", True), "in progress": ("In progress", "▶", True), "planned": ("Planned", "○", False)}
 # The site palette (an original gadget-panel scheme, not an official colour specification): dark navy space grounds,
@@ -421,7 +425,8 @@ def first_changelog(md):
 
 
 # ---------------------------------------------------------------- page
-ROADMAP_FIRST = "1. Ratchet & Clank: All 4 One (first target)"
+ROADMAP_FIRST = "1. Ratchet & Clank on the Godot route (first target)"
+ROADMAP_EARLIER = "6. The earlier Windows builds (frozen)"
 
 
 def roadmap_progress(rm):
@@ -489,20 +494,38 @@ def section_bodies(f, root, viewer):
         out.append("</tbody></table></div>")
         return "".join(out)
 
+    def mixed(md):
+        """Prose through blocks(), each Done / Planned table as a roadmap table with status chips."""
+        out, run, tbl = [], [], None
+        for x in md.split("\n") + [""]:
+            is_row = x.startswith("|")
+            if tbl is not None and not is_row:
+                out.append(roadmap_table("\n".join(tbl)))
+                tbl = None
+            if is_row:
+                if run:
+                    out.append(bl("\n".join(run)))
+                    run = []
+                tbl = (tbl or []) + [x]
+            else:
+                run.append(x)
+        if any(x.strip() for x in run):
+            out.append(bl("\n".join(run)))
+        return "\n".join(o for o in out if o)
+
     road = []
-    for title in (ROADMAP_FIRST, "1b. Ratchet & Clank Future: Tools of Destruction (earlier work)", "2. PC options",
-                  "3. The other games", "4. Native Linux build with Vulkan", "5. Online play through re-psn",
-                  "6. Co-op for the single-player games (optional)", "Not planned"):
+    for title in (ROADMAP_FIRST, "2. The other games on the Godot route", "3. PC options", "4. Online play",
+                  "5. Co-op for the single-player games (optional)", ROADMAP_EARLIER, "Not planned"):
         body = section(rm, title)
         h = re.sub(r"^\d[a-z]?\.\s*", "", title)
-        lines = body.split("\n")
-        if title.startswith("1."):
-            tbl = "\n".join(x for x in lines if x.startswith("|"))
-            road.append('<article class="roadmap-item roadmap-primary"><h3>%s</h3>\n%s</article>' % (inline(h), roadmap_table(tbl)))
-        elif title.startswith("3."):
+        if title == ROADMAP_FIRST:
+            road.append('<article class="roadmap-item roadmap-primary"><h3>%s</h3>\n%s</article>' % (inline(h), mixed(body)))
+        elif title == ROADMAP_EARLIER:
             # The README's per-game table is already in Status; repeating the roadmap's copy here showed every game twice.
-            prose = "\n".join(x for x in lines if not x.startswith("|"))
-            road.append('<article class="roadmap-item"><h3>%s</h3>\n%s\n<p>%s</p></article>' % (inline(h), bl(prose), OTHER_GAMES_POINTER))
+            before, _sep, other = body.partition("### The other games")
+            prose = "\n".join(x for x in other.split("\n") if not x.startswith("|"))
+            road.append('<article class="roadmap-item"><h3>%s</h3>\n%s\n<h4>The other games</h4>\n%s\n<p>%s</p></article>'
+                        % (inline(h), mixed(before), bl(prose), OTHER_GAMES_POINTER))
         else:
             road.append('<article class="roadmap-item"><h3>%s</h3>\n%s</article>' % (inline(h), bl(body)))
     road_intro = paragraphs(rm.split("\n", 1)[1])[0]
@@ -528,7 +551,7 @@ def section_bodies(f, root, viewer):
          % (inline(ver_title), bl(ver_body), BLOB)),
         ("objectives", "Objectives", '%s\n<div class="roadmap-grid">%s</div>\n<p><a href="%sdocs/ROADMAP.md">Roadmap on GitHub</a></p>' % (
             bl(road_intro), "\n".join(road), BLOB)),
-        ("install", "Install", "%s\n%s\n%s\n<p class=\"cta\"><a class=\"button suggested\" href=\"%s/releases\">Download the launcher preview</a> "
+        ("install", "Install", "%s\n%s\n%s\n<p class=\"cta\"><a class=\"button suggested\" href=\"%s/releases\">Download the earlier launcher (frozen, last release 0.4.3)</a> "
          "<a class=\"button\" href=\"%sdocs/BUILDING.md\">Build from source</a> "
          "<a class=\"button\" href=\"%sdocs/ONLINE.md\">Online play</a></p>"
          % (bl(download), bl(where_data), bl(online), REPO, BLOB, BLOB)),
@@ -612,7 +635,7 @@ def build_html(f, root):
 <header class="headerbar">
 <div class="header-inner">
 <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true">QA</span><span><strong>{esc(f["name"])}</strong><span class="brand-caption">Unofficial PC port</span></span></a>
-<nav class="header-links" aria-label="Project links"><a href="plain.html">Plain page</a><a href="{REPO}">Repository</a><a class="button" href="#install">Get the launcher <span aria-hidden="true">↗</span></a></nav>
+<nav class="header-links" aria-label="Project links"><a href="plain.html">Plain page</a><a href="{REPO}">Repository</a><a class="button" href="#install">Earlier builds <span aria-hidden="true">↗</span></a></nav>
 </div>
 </header>
 <main id="main">
@@ -623,7 +646,7 @@ def build_html(f, root):
 <h1>{esc(f["name"])}</h1>
 <p class="intro-description">{esc(tagline_description(f))}</p>
 <p class="intro-status"><span class="chip purple">{esc(word)}</span><span class="chip gold">Version {esc(version_of(f))}</span><span>{esc(f["status_text"][:1].upper() + f["status_text"][1:])}.</span></p>
-<p class="cta"><a class="button suggested" href="{REPO}/releases">Launcher downloads <span aria-hidden="true">↗</span></a><a class="button" href="#status">Check game status</a></p>
+<p class="cta"><a class="button suggested" href="#objectives">Godot route roadmap</a><a class="button" href="#status">Check game status</a><a class="button" href="{REPO}/releases">Earlier Windows builds <span aria-hidden="true">↗</span></a></p>
 </div>
 <div class="hero-side">
 <div class="dial">{gauge}<p class="dial-cap">{esc(gauge_label)}</p></div>

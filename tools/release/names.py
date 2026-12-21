@@ -17,7 +17,7 @@ UPDATE_VERSION = None                               # no update PKG is applied (
 
 PRODUCT = "Qwark's Awakening"                       # every title a player reads (art, later installer and launcher)
 TAG = "Ratchet & Clank (PS3) // Unofficial PC Port"   # the "GAME // UNOFFICIAL PC PORT" tag (art: upper case)
-DESCRIPTION = f"{TAG} (static recompilation)"        # public/README.md's second line
+DESCRIPTION = f"{TAG} (moving to Godot)"        # public/README.md's second line
 WORDMARK = ("QWARK'S", "AWAKENING")                 # the art's wordmark: gold word, steel word
 OWNER = "undecuple"
 REPO_SLUG = "qwarks-awakening"                       # github.com/OWNER/REPO_SLUG
